@@ -7,6 +7,7 @@ import type { Context, Config } from "@netlify/functions";
 import { env } from "../../src/lib/store";
 import { lookupKey } from "../../src/lib/keys";
 import { checkRateLimit } from "../../src/lib/ratelimit";
+import { effectiveTier } from "../../src/lib/stripe";
 import { getEstate, newAppName, resolveRoute } from "../../src/lib/estates";
 import { estateOrigin } from "../../src/lib/fly";
 import {
@@ -60,7 +61,7 @@ export default async (req: Request, _context: Context): Promise<Response> => {
   const { user, ref } = found;
 
   // --- Rate limit (Declared, approximate fixed windows — not an Enforced hard cap). ---
-  const rl = await checkRateLimit(ref.hash, user.tier);
+  const rl = await checkRateLimit(ref.hash, effectiveTier(user));
   if (!rl.allowed) {
     const retryAfter = String(rl.retry_after_s ?? 60);
     return err(

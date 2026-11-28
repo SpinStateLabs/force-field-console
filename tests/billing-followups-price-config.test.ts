@@ -9,6 +9,9 @@ import { createUser, getUserById } from "../src/lib/users";
 import { issueSession, sessionCookie } from "../src/lib/session";
 import { sharedPriceIds, signPayload, stripeConfig, tierForPrice } from "../src/lib/stripe";
 
+// billing actions and test events in these tests need the test setting (src/lib/stripe.ts)
+process.env.STRIPE_TEST_CHECKOUT = "true";
+
 const ctx = {} as any;
 const ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
 const EXTRA = ["STRIPE_PRICE_OPERATOR_ACCEPTED", "STRIPE_PRICE_SOVEREIGN_ACCEPTED"];

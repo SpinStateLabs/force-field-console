@@ -4,6 +4,7 @@
 import type { Context, Config } from "@netlify/functions";
 import { createUser, verifyUser, BadEmail, WeakPassword, EmailTaken } from "../../src/lib/users";
 import { issueSession, sessionCookie, clearSessionCookie } from "../../src/lib/session";
+import { effectiveTier } from "../../src/lib/stripe";
 
 function json(status: number, body: unknown, headers?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -64,7 +65,7 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       return err(401, "invalid_credentials", "Email or password is incorrect.");
     }
     const token = await issueSession(user.id);
-    return json(200, { email: user.email, tier: user.tier }, { "set-cookie": sessionCookie(token) });
+    return json(200, { email: user.email, tier: effectiveTier(user) }, { "set-cookie": sessionCookie(token) });
   }
 
   return err(404, "not_found", "Unknown auth endpoint.");

@@ -8,6 +8,9 @@ import { signPayload, stripeConfig } from "../src/lib/stripe";
 import { STALE_CLAIM_MS, alreadyProcessed, claimEvent, handleStripeEvent, markProcessed, retryPendingSuspend } from "../src/lib/billing";
 import { getEstate, queueEstate, saveEstate } from "../src/lib/estates";
 
+// billing actions and test events in these tests need the test setting (src/lib/stripe.ts)
+process.env.STRIPE_TEST_CHECKOUT = "true";
+
 const ctx = {} as any;
 const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
 

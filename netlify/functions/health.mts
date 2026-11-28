@@ -6,7 +6,7 @@
 // deployment is configured for.
 import type { Context, Config } from "@netlify/functions";
 import { env, portalStore, storeScope } from "../../src/lib/store";
-import { sharedPriceIds, stripeConfig } from "../../src/lib/stripe";
+import { checkoutOpen, sharedPriceIds, stripeConfig } from "../../src/lib/stripe";
 import { BILLING_FLAGS_KEY, TEST_MODE_PROVISIONING_VAR } from "../../src/lib/billing";
 import { flyConfig } from "../../src/lib/fly";
 
@@ -75,6 +75,8 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       unmatched_events: unmatchedEvents,
       estate_attached: Boolean(env("ESTATE_URL")),
       billing_configured: billingCfg !== null,
+      // whether billing actions are available here (src/lib/stripe.ts); null when billing is not configured.
+      checkout_open: billingCfg ? checkoutOpen(billingCfg.secret_key) : null,
       // A Stripe price id is configured for both tiers (it maps to no tier until STRIPE_PRICE_* is fixed); null when billing is not configured.
       price_config_shared: billingCfg ? sharedPriceIds(billingCfg).length > 0 : null,
       provisioning_configured: flyConfig() !== null,

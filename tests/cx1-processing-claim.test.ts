@@ -9,6 +9,9 @@ import { createUser, getUserById, type User } from "../src/lib/users";
 import { signPayload } from "../src/lib/stripe";
 import { STALE_CLAIM_MS, alreadyProcessed, claimEvent } from "../src/lib/billing";
 
+// billing actions and test events in these tests need the test setting (src/lib/stripe.ts)
+process.env.STRIPE_TEST_CHECKOUT = "true";
+
 const ctx = {} as any;
 const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
 

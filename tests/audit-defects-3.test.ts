@@ -15,6 +15,9 @@ import { FlyError } from "../src/lib/fly";
 import { advanceSubscriptionMark, claimCheckout, handleStripeEvent, releaseCheckout, retryPendingSuspend, withSubscriptionLock } from "../src/lib/billing";
 import { clearSuspendPending, getEstate, queueEstate, saveEstate, suspendEstate, type Estate } from "../src/lib/estates";
 
+// billing actions and test events in these tests need the test setting (src/lib/stripe.ts)
+process.env.STRIPE_TEST_CHECKOUT = "true";
+
 const ctx = {} as any;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };

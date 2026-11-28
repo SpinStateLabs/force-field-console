@@ -11,7 +11,9 @@ import { env } from "../../src/lib/store";
 import {
   GRANTING_STATUSES,
   StripeError,
+  checkoutOpen,
   createCheckoutSession,
+  eventAccepted,
   createPortalSession,
   stripeConfig,
   tierForPrice,
@@ -29,6 +31,7 @@ function err(status: number, code: string, message: string): Response {
 }
 
 const NOT_CONFIGURED = "Payments are not configured on this deployment yet; paid tiers are not for sale here.";
+const NOT_OPEN = "Paid plans are not open on this deployment yet.";
 
 async function requireUser(req: Request): Promise<User | null> {
   const userId = await readSession(req);
@@ -65,6 +68,8 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     if (typeof event?.id !== "string" || typeof event?.type !== "string") {
       return err(400, "bad_event", "Webhook body is not a Stripe event.");
     }
+    // An event this deployment does not apply is acknowledged (so it is not sent again) and changes nothing.
+    if (!eventAccepted(event.livemode)) return json(200, { received: true, ignored: true });
     // Create-only claim: a redelivery (or a concurrent delivery) of the same event id is a no-op.
     if (!(await claimEvent(event.id, event.type))) {
       // Only a "done" record is a duplicate. A claim still "processing" may belong to a delivery
@@ -110,6 +115,9 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       if (tierForPrice(cfg, cfg.prices[tier as "operator" | "sovereign"]) !== tier) {
         return err(501, "billing_not_configured", NOT_CONFIGURED);
       }
+      if (!checkoutOpen(cfg.secret_key)) {
+        return err(501, "billing_not_open", NOT_OPEN);
+      }
       if (user.billing?.subscription_id && GRANTING_STATUSES.has(user.billing.status)) {
         return err(409, "already_subscribed", "You already have a subscription; use Manage billing to change plans.");
       }
@@ -138,6 +146,9 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     }
 
     if (pathname === "/api/billing/portal") {
+      if (!checkoutOpen(cfg.secret_key)) {
+        return err(501, "billing_not_open", NOT_OPEN);
+      }
       if (!user.billing?.customer_id) {
         return err(404, "no_billing_account", "No billing account yet; start a subscription first.");
       }

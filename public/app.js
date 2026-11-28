@@ -196,7 +196,7 @@ function renderBilling(me) {
   }
   $("billing-summary").textContent = summary;
 
-  const configured = flags ? flags.billing_configured === true : null;
+  const configured = flags ? flags.billing_configured === true && flags.checkout_open !== false : null;
   const note = $("billing-note");
   if (configured === false) {
     note.textContent = "Paid checkout is not enabled on this deployment; paid tiers are not for sale here.";

@@ -5,6 +5,7 @@ import type { Context, Config } from "@netlify/functions";
 import { readSession } from "../../src/lib/session";
 import { getUserById } from "../../src/lib/users";
 import { TIERS } from "../../src/lib/tiers";
+import { effectiveTier } from "../../src/lib/stripe";
 import { getEstate } from "../../src/lib/estates";
 
 function err(status: number, code: string, message: string): Response {
@@ -25,19 +26,20 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     return err(401, "unauthenticated", "Sign in to access this endpoint.");
   }
 
-  const tier = TIERS[user.tier];
+  const usable = effectiveTier(user);
+  const tier = TIERS[usable];
   const estate = await getEstate(user.id);
   return new Response(
     JSON.stringify({
       email: user.email,
-      tier: user.tier,
+      tier: usable,
       tier_label: tier.label,
       created_at: user.created_at,
       limits: { rpm: tier.rpm, rpd: tier.rpd },
       billing: user.billing
         ? {
             status: user.billing.status,
-            tier: user.billing.tier,
+            tier: effectiveTier({ tier: user.billing.tier, billing: user.billing }),
             current_period_end: user.billing.current_period_end,
             has_customer: Boolean(user.billing.customer_id),
           }

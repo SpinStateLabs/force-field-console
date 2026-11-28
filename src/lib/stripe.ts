@@ -285,3 +285,21 @@ export function signPayload(rawBody: string, secret: string, tS: number): string
   const v1 = createHmac("sha256", secret).update(`${tS}.${rawBody}`).digest("hex");
   return `t=${tS},v1=${v1}`;
 }
+
+/** Setting used by our own billing test runs; it is not set on the public site. */
+export const TEST_CHECKOUT_VAR = "STRIPE_TEST_CHECKOUT";
+
+/** Whether billing actions are available on this deployment: a live-mode secret key, or the test setting. */
+export function checkoutOpen(secretKey: string | null | undefined): boolean {
+  return /^(?:sk|rk)_live_/.test(secretKey ?? "") || env(TEST_CHECKOUT_VAR) === "true";
+}
+
+/** Whether a Stripe event is applied on this deployment: a live-mode event, or the test setting. */
+export function eventAccepted(livemode: unknown): boolean {
+  return livemode === true || env(TEST_CHECKOUT_VAR) === "true";
+}
+
+/** The tier an account may use, from its stored record and this deployment's billing mode. The record is not rewritten. */
+export function effectiveTier(user: { tier: Tier; billing?: { test_mode?: true } | null }): Tier {
+  return user.billing?.test_mode === true && env(TEST_CHECKOUT_VAR) !== "true" ? "sandbox" : user.tier;
+}
