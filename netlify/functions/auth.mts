@@ -5,6 +5,9 @@ import type { Context, Config } from "@netlify/functions";
 import { createUser, verifyUser, BadEmail, WeakPassword, EmailTaken } from "../../src/lib/users";
 import { issueSession, sessionCookie, clearSessionCookie } from "../../src/lib/session";
 import { effectiveTier } from "../../src/lib/stripe";
+import { takeAttempt } from "../../src/lib/authlimit";
+import { env } from "../../src/lib/store";
+import { SIGNUP_VAR, signupOpen } from "../../src/lib/signup";
 
 function json(status: number, body: unknown, headers?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -17,7 +20,7 @@ function err(status: number, code: string, message: string): Response {
   return json(status, { error: { code, message } });
 }
 
-export default async (req: Request, _context: Context): Promise<Response> => {
+export default async (req: Request, context: Context): Promise<Response> => {
   const pathname = new URL(req.url).pathname;
 
   if (req.method !== "POST") {
@@ -39,6 +42,23 @@ export default async (req: Request, _context: Context): Promise<Response> => {
   }
   const email = typeof body?.email === "string" ? body.email : "";
   const password = typeof body?.password === "string" ? body.password : "";
+
+  if (pathname === "/api/auth/register" && !signupOpen(env(SIGNUP_VAR))) {
+    return err(403, "signup_closed", "Registration is closed for now.");
+  }
+
+  // Counted before any user read or password work. No address from the platform: one shared count.
+  if (pathname === "/api/auth/register" || pathname === "/api/auth/login") {
+    const kind = pathname === "/api/auth/login" ? "login" : "register";
+    const attempt = await takeAttempt(kind, context?.ip || "unknown", email);
+    if (!attempt.allowed) {
+      return json(
+        429,
+        { error: { code: "too_many_attempts", message: "Too many attempts. Wait a while and try again." } },
+        { "retry-after": String(attempt.retry_after_s) },
+      );
+    }
+  }
 
   if (pathname === "/api/auth/register") {
     try {
