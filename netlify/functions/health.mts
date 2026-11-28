@@ -6,6 +6,7 @@
 // deployment is configured for.
 import type { Context, Config } from "@netlify/functions";
 import { env, portalStore, storeScope } from "../../src/lib/store";
+import { SIGNUP_VAR, signupOpen } from "../../src/lib/signup";
 import { checkoutOpen, sharedPriceIds, stripeConfig } from "../../src/lib/stripe";
 import { BILLING_FLAGS_KEY, TEST_MODE_PROVISIONING_VAR } from "../../src/lib/billing";
 import { flyConfig } from "../../src/lib/fly";
@@ -87,6 +88,8 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       // Which blob store this invocation uses: "site" on production, "deploy" elsewhere.
       // "deploy" on the production URL means records will not survive the next deploy.
       store_scope: storeScope(),
+      // true only when the registration setting is "open" (src/lib/signup.ts).
+      signup_open: signupOpen(env(SIGNUP_VAR)),
       version: PORTAL_VERSION,
     }),
     { status: 200, headers: { "content-type": "application/json" } },
