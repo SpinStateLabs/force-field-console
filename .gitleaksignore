@@ -1,0 +1,2 @@
+# Made-up test values reported by the scanner. One fingerprint per line: commit:file:rule:line.
+f5eb54e396ed59cbf28ecdf8fe5ff506691d0a66:tests/health-guard-fields.test.ts:stripe-access-token:39
