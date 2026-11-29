@@ -15,7 +15,7 @@ import { stripeConfig } from "../src/lib/stripe";
 import { handleStripeEvent, retryPendingSuspend } from "../src/lib/billing";
 import { advanceEstate, autoRetryFailedEstate, getEstate, queueEstate, saveEstate } from "../src/lib/estates";
 
-const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 const FLY_ENV = { FLY_API_TOKEN: "fo1_test", FLY_ORG_SLUG: "personal", FLY_ESTATE_IMAGE: "registry.fly.io/x:y", ESTATE_SECRET_MASTER: "master-0123456789" };
 const OPT_IN = "STRIPE_TEST_MODE_PROVISIONING";
 
@@ -51,7 +51,7 @@ function subEvent(livemode: unknown, over: Record<string, unknown> = {}) {
         status: "active",
         customer: "cus_1",
         items: { data: [{ price: { id: "price_op" }, current_period_end: 1_800_000_000 }] },
-        metadata: { user_id: user.id },
+        metadata: { app: "force-field-console", user_id: user.id },
         ...over,
       },
     },
