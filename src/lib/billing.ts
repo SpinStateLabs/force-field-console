@@ -1,7 +1,7 @@
 // Force-Field Console — billing state transitions driven by Stripe webhooks.
 //
 // The webhook is the ONLY writer of user.tier for paid tiers. A subscription
-// in a granting status (active / trialing / past_due) with a known price sets
+// in a granting status (active / past_due) with a known price sets
 // the tier and queues a dedicated estate; anything else drops the tier back to
 // sandbox and suspends the estate (stopped, data kept — never destroyed here).
 // Every event id is recorded after successful handling so redeliveries are no-ops.
@@ -15,6 +15,7 @@ import {
   GRANTING_STATUSES,
   KEEP_ON_UNKNOWN_PRICE_STATUSES,
   getSubscription,
+  isOurs,
   listCustomerSubscriptions,
   subscriptionPeriodEnd,
   subscriptionPriceId,
@@ -36,6 +37,8 @@ export type WebhookDeps = {
    * livemode (provisioningAllowed); anything other than true holds (fail closed).
    */
   provision?: boolean;
+  /** The event's livemode, stored on the billing record. Set by handleStripeEvent. */
+  livemode?: boolean;
 };
 
 /** Opt-in for Fly provisioning on Stripe TEST-mode events. Only the exact value "true" enables it; default off. */
@@ -247,6 +250,19 @@ export async function claimCheckout(userId: string, now: Date = new Date()): Pro
   return (await store.setJSONIfMatch(key, claim, read.etag)) ? token : null;
 }
 
+/** The user's last Checkout Session: "checkout_sessions/<user id>". At most one session may be payable. */
+export type CheckoutRecord = { id: string; livemode: boolean; created_at: string };
+
+export async function lastCheckout(userId: string): Promise<CheckoutRecord | null> {
+  const store = await portalStore();
+  return (await store.get("checkout_sessions/" + userId, { type: "json" })) as CheckoutRecord | null;
+}
+
+export async function rememberCheckout(userId: string, id: string, livemode: boolean, now: Date = new Date()): Promise<void> {
+  const store = await portalStore();
+  await store.setJSON("checkout_sessions/" + userId, { id, livemode, created_at: now.toISOString() });
+}
+
 export async function releaseCheckout(userId: string, token: string): Promise<void> {
   const store = await portalStore();
   const key = "checkout_claims/" + userId;
@@ -279,7 +295,7 @@ export async function userForSubscription(sub: StripeSubscription, deps?: Pick<W
   const siblings = await listCustomerSubscriptions(deps.cfg, String(sub.customer), deps.fetchImpl);
   const named = new Set<string>();
   for (const s of siblings) {
-    if (String(s.customer) === String(sub.customer) && s.metadata?.user_id) named.add(s.metadata.user_id);
+    if (isOurs(s) && String(s.customer) === String(sub.customer) && s.metadata?.user_id) named.add(s.metadata.user_id);
   }
   if (named.size !== 1) {
     if (named.size > 1) console.warn("billing: customer", sub.customer, "names more than one portal user; subscription", sub.id, "not resolved");
@@ -299,7 +315,7 @@ export async function applySubscription(user: User, sub: StripeSubscription, dep
   const granting = paidTier !== null && GRANTING_STATUSES.has(sub.status);
   // Audit H1: a subscription in a granting status on a price id no tier maps to (a price changed in env, another
   // interval, a Portal plan switch) is flagged and alerted. If it is the subscription that already gives this user
-  // a paid tier and it is active/trialing, that tier is KEPT and the estate is left alone: a paying customer is never
+  // a paid tier and it is active, that tier is KEPT and the estate is left alone: a paying customer is never
   // suspended because of our configuration. An unknown price never GRANTS a tier (fail closed).
   const unmatched = paidTier === null && GRANTING_STATUSES.has(sub.status);
   const prior = user.billing;
@@ -335,6 +351,7 @@ export async function applySubscription(user: User, sub: StripeSubscription, dep
     tier,
     current_period_end: periodEnd ? new Date(periodEnd * 1000).toISOString() : null,
     updated_at: now.toISOString(),
+    livemode: (sub.livemode ?? deps.livemode) === true,
     ...(Object.keys(carried).length ? { other_subs: carried } : {}),
     ...(unmatched ? { price_unmatched: true as const } : {}),
     ...(deps.provision === true ? {} : { test_mode: true as const }),
@@ -520,7 +537,7 @@ async function applyOrdered(
         // The candidate must belong to this customer and this user (never adopt a stranger's subscription).
         const sameCustomer = String(cand.customer) === String(cur.customer_id);
         const sameUser = !cand.metadata?.user_id || cand.metadata.user_id === fresh.id;
-        if (!(sameCustomer && sameUser)) {
+        if (!(sameCustomer && sameUser && isOurs(cand))) {
           console.warn("billing: hand-over candidate", id, "does not belong to this customer/user; skipped");
           continue;
         }
@@ -536,13 +553,37 @@ async function applyOrdered(
   });
 }
 
+/** "ops/foreign_events": how many events of other products in the shared account were acknowledged and ignored. */
+export const FOREIGN_EVENTS_KEY = "ops/foreign_events";
+
+/**
+ * An event for an object without our tag: acknowledged, counted, nothing read or changed for any user. One carrying
+ * one of OUR prices is alerted, because money may have been taken for it outside our checkout.
+ */
+async function ignoreForeign(event: any, type: string, sub: StripeSubscription | null, deps: WebhookDeps): Promise<WebhookOutcome> {
+  if (sub && tierForPrice(deps.cfg, subscriptionPriceId(sub, deps.cfg)) !== null) {
+    console.error("ALERT untagged_own_price", JSON.stringify({ key: "untagged_own_price", event_id: String(event?.id ?? ""), event_type: type, subscription_id: sub.id }));
+  }
+  try {
+    const store = await portalStore();
+    for (let i = 0; i < 4; i++) {
+      const read = await store.getWithEtag(FOREIGN_EVENTS_KEY);
+      const next = { count: Number(read?.data?.count ?? 0) + 1 };
+      if (read ? await store.setJSONIfMatch(FOREIGN_EVENTS_KEY, next, read.etag) : await store.setJSONIfNew(FOREIGN_EVENTS_KEY, next)) break;
+    }
+  } catch (err: any) {
+    console.error("billing: could not count an ignored event -", String(err?.message ?? err).slice(0, 200));
+  }
+  return { handled: false, note: `ignored ${type}: not an object of this service` };
+}
+
 /**
  * Dispatch one verified Stripe event. Unknown types and unknown users are acknowledged, not retried; an unknown
  * user on a checkout/subscription event is alerted and recorded (audit H3, recordUnmatchedEvent).
  */
 export async function handleStripeEvent(event: any, baseDeps: WebhookDeps): Promise<WebhookOutcome> {
   // Decided from the EVENT only (a caller cannot widen it): see provisioningAllowed.
-  const deps: WebhookDeps = { ...baseDeps, provision: provisioningAllowed(event?.livemode) };
+  const deps: WebhookDeps = { ...baseDeps, provision: provisioningAllowed(event?.livemode), livemode: event?.livemode === true };
   const type = String(event?.type ?? "");
   const obj = event?.data?.object ?? {};
 
@@ -550,6 +591,7 @@ export async function handleStripeEvent(event: any, baseDeps: WebhookDeps): Prom
     if (obj.mode !== "subscription" || !obj.subscription) {
       return { handled: false, note: "checkout session is not a subscription" };
     }
+    if (!isOurs(obj)) return ignoreForeign(event, type, null, deps);
     const userId = obj.client_reference_id ?? obj.metadata?.user_id;
     const user = userId ? await getUserById(String(userId)) : null;
     if (!user) {
@@ -557,6 +599,7 @@ export async function handleStripeEvent(event: any, baseDeps: WebhookDeps): Prom
       return { handled: false, note: "no portal user on the session" };
     }
     const sub = await getSubscription(deps.cfg, String(obj.subscription), deps.fetchImpl);
+    if (!isOurs(sub)) return ignoreForeign(event, type, sub, deps);
     if (!sub.metadata?.user_id) sub.metadata = { ...(sub.metadata ?? {}), user_id: user.id };
     const r = await applyOrdered(user, sub, event, deps, true);
     if (!r.applied) return { handled: false, note: r.reason === "other_subscription" ? `checkout.session.completed for ${sub.id} ignored (not the user's current subscription)` : `stale checkout.session.completed for ${sub.id} ignored (out of order)` };
@@ -566,6 +609,7 @@ export async function handleStripeEvent(event: any, baseDeps: WebhookDeps): Prom
   if (type === "customer.subscription.created" || type === "customer.subscription.updated" || type === "customer.subscription.deleted") {
     const sub = obj as StripeSubscription;
     if (!sub?.id || !sub?.customer) return { handled: false, note: "subscription event without id/customer" };
+    if (!isOurs(sub)) return ignoreForeign(event, type, sub, deps);
     const user = await userForSubscription(sub, deps);
     if (!user) {
       await recordUnmatchedEvent(String(event?.id ?? ""), type, String(sub.id), deps.now ? deps.now() : new Date());

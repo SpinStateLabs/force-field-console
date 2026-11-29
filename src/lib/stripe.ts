@@ -20,6 +20,16 @@ export const SIGNATURE_TOLERANCE_S = 300;
 
 export type PaidTier = Exclude<Tier, "sandbox">;
 
+/**
+ * The Stripe account is shared with other products. Every object this service creates carries
+ * metadata[app]=APP_TAG, and only objects that carry it are acted on.
+ */
+export const APP_TAG = "force-field-console";
+
+export function isOurs(obj: { metadata?: Record<string, string> | null } | null | undefined): boolean {
+  return obj?.metadata?.app === APP_TAG;
+}
+
 export type StripeConfig = {
   secret_key: string;
   webhook_secret: string;
@@ -31,6 +41,12 @@ export type StripeConfig = {
    * comma separated. Never used for Checkout.
    */
   accepted?: Record<PaidTier, string[]>;
+  /**
+   * This service's own customer portal configuration (STRIPE_PORTAL_CONFIGURATION), passed on every portal
+   * session: the account's default configuration is shared with other products and is never used. Without it
+   * nothing is sold and no portal is opened.
+   */
+  portal_configuration?: string;
 };
 
 function priceList(raw: string | undefined): string[] {
@@ -61,6 +77,8 @@ export function stripeConfig(): StripeConfig | null {
   const cfg: StripeConfig = { secret_key, webhook_secret, prices: { operator, sovereign } };
   const accepted = { operator: priceList(env("STRIPE_PRICE_OPERATOR_ACCEPTED")), sovereign: priceList(env("STRIPE_PRICE_SOVEREIGN_ACCEPTED")) };
   if (accepted.operator.length || accepted.sovereign.length) cfg.accepted = accepted;
+  const portal = env("STRIPE_PORTAL_CONFIGURATION");
+  if (portal) cfg.portal_configuration = portal;
   const shared = sharedPriceIds(cfg);
   if (shared.length && !sharedPriceAlerted.has(shared.join(","))) {
     sharedPriceAlerted.add(shared.join(","));
@@ -168,9 +186,16 @@ export async function createCheckoutSession(
     "metadata[tier]": args.tier,
     "subscription_data[metadata][user_id]": args.user_id,
     "subscription_data[metadata][tier]": args.tier,
+    "metadata[app]": APP_TAG,
+    "subscription_data[metadata][app]": APP_TAG,
+    // Tax is calculated on every sale, which needs the billing address.
+    "automatic_tax[enabled]": "true",
+    billing_address_collection: "required",
   };
-  if (args.customer_id) params.customer = args.customer_id;
-  else params.customer_email = args.email;
+  if (args.customer_id) {
+    params.customer = args.customer_id;
+    params["customer_update[address]"] = "auto";
+  } else params.customer_email = args.email;
   const session = await stripeRequest(cfg, "POST", "/v1/checkout/sessions", params, fetchImpl, args.idempotency_key);
   if (!session?.url || !session?.id) {
     throw new StripeError(502, "stripe_bad_response", "Stripe returned a Checkout Session without a URL.");
@@ -185,12 +210,26 @@ export async function createPortalSession(
   return_url: string,
   fetchImpl: FetchLike = fetch,
 ): Promise<{ url: string }> {
-  const s = await stripeRequest(cfg, "POST", "/v1/billing_portal/sessions", { customer: customer_id, return_url }, fetchImpl);
+  if (!cfg.portal_configuration) throw new StripeError(501, "billing_not_configured", "No portal configuration is set.");
+  const params = { customer: customer_id, return_url, configuration: cfg.portal_configuration };
+  const s = await stripeRequest(cfg, "POST", "/v1/billing_portal/sessions", params, fetchImpl);
   if (!s?.url) throw new StripeError(502, "stripe_bad_response", "Stripe returned a portal session without a URL.");
   return { url: s.url };
 }
 
+export type StripeCheckoutSession = { id: string; status?: string; subscription?: string | null };
+
+export async function getCheckoutSession(cfg: StripeConfig, id: string, fetchImpl: FetchLike = fetch): Promise<StripeCheckoutSession> {
+  return (await stripeRequest(cfg, "GET", `/v1/checkout/sessions/${encodeURIComponent(id)}`, undefined, fetchImpl)) as StripeCheckoutSession;
+}
+
+/** Close an open Checkout Session so that it can no longer be paid. */
+export async function expireCheckoutSession(cfg: StripeConfig, id: string, fetchImpl: FetchLike = fetch): Promise<void> {
+  await stripeRequest(cfg, "POST", `/v1/checkout/sessions/${encodeURIComponent(id)}/expire`, {}, fetchImpl);
+}
+
 export type StripeSubscription = {
+  livemode?: boolean;
   id: string;
   status: string;
   customer: string;
@@ -231,15 +270,15 @@ export function subscriptionPeriodEnd(sub: StripeSubscription): number | null {
   return typeof item === "number" ? item : null;
 }
 
-/** Statuses under which the paid tier is granted (past_due rides Stripe's retry window). */
-export const GRANTING_STATUSES = new Set(["active", "trialing", "past_due"]);
+/** Statuses under which the paid tier is granted (past_due rides Stripe's retry window). There is no trial. */
+export const GRANTING_STATUSES = new Set(["active", "past_due"]);
 
 /**
  * Statuses under which a subscription on an UNKNOWN price keeps the tier the user already has
  * (audit H1). Narrower than GRANTING_STATUSES on purpose (fail closed): an unknown price never
  * grants a tier, and past_due on an unknown price is not kept.
  */
-export const KEEP_ON_UNKNOWN_PRICE_STATUSES = new Set(["active", "trialing"]);
+export const KEEP_ON_UNKNOWN_PRICE_STATUSES = new Set(["active"]);
 
 export function parseSignatureHeader(header: string | null): { t: number; v1: string[] } | null {
   if (!header) return null;
@@ -289,9 +328,22 @@ export function signPayload(rawBody: string, secret: string, tS: number): string
 /** Setting used by our own billing test runs; it is not set on the public site. */
 export const TEST_CHECKOUT_VAR = "STRIPE_TEST_CHECKOUT";
 
-/** Whether billing actions are available on this deployment: a live-mode secret key, or the test setting. */
+/** Whether billing actions are available on this deployment: a RESTRICTED live-mode key, or the test setting. */
 export function checkoutOpen(secretKey: string | null | undefined): boolean {
-  return /^(?:sk|rk)_live_/.test(secretKey ?? "") || env(TEST_CHECKOUT_VAR) === "true";
+  return /^rk_live_/.test(secretKey ?? "") || env(TEST_CHECKOUT_VAR) === "true";
+}
+
+/** Whether the deployed key works on live-mode objects. */
+export function liveKey(secretKey: string | null | undefined): boolean {
+  return /^(?:sk|rk)_live_/.test(secretKey ?? "");
+}
+
+/**
+ * Whether a stored billing record belongs to the mode this deployment works in. A record of the other mode is
+ * treated as absent. A record with no stored mode was written before the mode was kept: it counts in test mode only.
+ */
+export function sameMode(billing: { livemode?: boolean } | null | undefined, secretKey: string | null | undefined): boolean {
+  return Boolean(billing) && (billing!.livemode === true) === liveKey(secretKey);
 }
 
 /** Whether a Stripe event is applied on this deployment: a live-mode event, or the test setting. */
@@ -300,6 +352,7 @@ export function eventAccepted(livemode: unknown): boolean {
 }
 
 /** The tier an account may use, from its stored record and this deployment's billing mode. The record is not rewritten. */
-export function effectiveTier(user: { tier: Tier; billing?: { test_mode?: true } | null }): Tier {
+export function effectiveTier(user: { tier: Tier; billing?: { test_mode?: true; livemode?: boolean } | null }): Tier {
+  if (user.billing && liveKey(env("STRIPE_SECRET_KEY")) && user.billing.livemode !== true) return "sandbox";
   return user.billing?.test_mode === true && env(TEST_CHECKOUT_VAR) !== "true" ? "sandbox" : user.tier;
 }

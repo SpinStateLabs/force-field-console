@@ -35,6 +35,7 @@ export type Billing = {
    * The event applied last was not a live-mode Stripe event (livemode false, missing or not a boolean) and the
    * test-mode opt-in was not set: the tier is granted, but nothing starts, resumes or provisions on Fly for it.
    */
+  livemode?: boolean;
   test_mode?: true;
 };
 

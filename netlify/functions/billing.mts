@@ -15,11 +15,15 @@ import {
   createCheckoutSession,
   eventAccepted,
   createPortalSession,
+  expireCheckoutSession,
+  getCheckoutSession,
+  liveKey,
+  sameMode,
   stripeConfig,
   tierForPrice,
   verifyStripeSignature,
 } from "../../src/lib/stripe";
-import { checkoutIdempotencyKey, claimCheckout, claimEvent, eventDone, handleStripeEvent, markProcessed, releaseCheckout, releaseEvent } from "../../src/lib/billing";
+import { checkoutIdempotencyKey, claimCheckout, claimEvent, eventDone, handleStripeEvent, lastCheckout, markProcessed, rememberCheckout, releaseCheckout, releaseEvent } from "../../src/lib/billing";
 import { flyClientOrNull } from "../../src/lib/fly";
 
 function json(status: number, body: unknown): Response {
@@ -118,7 +122,11 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       if (!checkoutOpen(cfg.secret_key)) {
         return err(501, "billing_not_open", NOT_OPEN);
       }
-      if (user.billing?.subscription_id && GRANTING_STATUSES.has(user.billing.status)) {
+      // A buyer must be able to cancel: without our own portal configuration nothing is sold.
+      if (!cfg.portal_configuration) return err(501, "billing_not_configured", NOT_CONFIGURED);
+      // A record of the other Stripe mode (a rehearsal) neither blocks nor serves a purchase.
+      const billing = sameMode(user.billing, cfg.secret_key) ? user.billing! : null;
+      if (billing?.subscription_id && GRANTING_STATUSES.has(billing.status)) {
         return err(409, "already_subscribed", "You already have a subscription; use Manage billing to change plans.");
       }
       // Create-only, short-TTL claim per user: two concurrent requests (a double click, two tabs)
@@ -128,15 +136,29 @@ export default async (req: Request, _context: Context): Promise<Response> => {
         return err(409, "checkout_in_progress", "A checkout for this account was just started; finish it, or try again in a minute.");
       }
       try {
+        // At most one payable session per account: close the open one; refuse while a paid one is not yet applied.
+        // A failing read refuses the sale (StripeError, 502).
+        const last = await lastCheckout(user.id);
+        if (last && last.livemode === liveKey(cfg.secret_key)) {
+          const prev = await getCheckoutSession(cfg, last.id);
+          if (prev.status === "open") await expireCheckoutSession(cfg, last.id);
+          else if (prev.status !== "expired" && !(prev.status === "complete" && billing?.subscription_id === prev.subscription)) {
+            console.error("ALERT checkout_unresolved", JSON.stringify({ key: "checkout_unresolved", user_id: user.id, session_id: last.id, status: prev.status ?? null }));
+            await releaseCheckout(user.id, claim).catch(() => {});
+            return err(409, "payment_pending", "A payment for this account is still being processed; contact support if your plan does not appear.");
+          }
+        }
         const session = await createCheckoutSession(cfg, {
           user_id: user.id,
           email: user.email,
-          customer_id: user.billing?.customer_id ?? null,
+          customer_id: billing?.customer_id ?? null,
           tier,
           success_url: origin + "/app.html?checkout=success",
           cancel_url: origin + "/app.html?checkout=cancelled",
-          idempotency_key: checkoutIdempotencyKey(user.id, tier, user.billing?.customer_id ?? null),
+          // one key per attempt: a replayed key would hand back a session that has just been closed
+          idempotency_key: checkoutIdempotencyKey(user.id, tier, billing?.customer_id ?? null) + "-" + claim,
         });
+        await rememberCheckout(user.id, session.id, liveKey(cfg.secret_key));
         return json(200, { url: session.url });
       } catch (e) {
         // No session was created: free the claim so the user can retry at once.
@@ -149,10 +171,12 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       if (!checkoutOpen(cfg.secret_key)) {
         return err(501, "billing_not_open", NOT_OPEN);
       }
-      if (!user.billing?.customer_id) {
+      if (!cfg.portal_configuration) return err(501, "billing_not_configured", NOT_CONFIGURED);
+      const record = sameMode(user.billing, cfg.secret_key) ? user.billing! : null;
+      if (!record?.customer_id) {
         return err(404, "no_billing_account", "No billing account yet; start a subscription first.");
       }
-      const portal = await createPortalSession(cfg, user.billing.customer_id, origin + "/app.html");
+      const portal = await createPortalSession(cfg, record.customer_id, origin + "/app.html");
       return json(200, { url: portal.url });
     }
   } catch (e: any) {
