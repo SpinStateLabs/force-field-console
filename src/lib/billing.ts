@@ -14,6 +14,7 @@ import { getUserById, saveUser, type User, type Tier } from "./users";
 import {
   GRANTING_STATUSES,
   KEEP_ON_UNKNOWN_PRICE_STATUSES,
+  getCheckoutSession,
   getSubscription,
   isOurs,
   listCustomerSubscriptions,
@@ -278,6 +279,16 @@ export async function holdsCheckout(userId: string, token: string): Promise<bool
   const store = await portalStore();
   const read = await store.getWithEtag("checkout_claims/" + userId);
   return read?.data?.token === token;
+}
+
+/** "ops/unapplied_purchases/<session id>": paid purchases that ended without ever being applied; a person settles each. */
+export const UNAPPLIED_PURCHASES_PREFIX = "ops/unapplied_purchases/";
+
+/** Alert and list such a purchase. A store failure throws: the next sale is not allowed without the record. */
+export async function recordUnappliedPurchase(userId: string, sessionId: string, subscriptionId: string, now: Date = new Date()): Promise<void> {
+  console.error("ALERT purchase_ended_unapplied", JSON.stringify({ key: "purchase_ended_unapplied", user_id: userId, session_id: sessionId, subscription_id: subscriptionId }));
+  const store = await portalStore();
+  await store.setJSONIfNew(UNAPPLIED_PURCHASES_PREFIX + sessionId, { user_id: userId, session_id: sessionId, subscription_id: subscriptionId, at: now.toISOString() });
 }
 
 export async function releaseCheckout(userId: string, token: string): Promise<void> {
@@ -602,6 +613,160 @@ async function ignoreForeign(event: any, type: string, sub: StripeSubscription |
     console.error("billing: could not count an ignored event -", String(err?.message ?? err).slice(0, 200));
   }
   return { handled: false, note: `ignored ${type}: not an object of this service` };
+}
+
+/**
+ * "ops/webhook_check": proof for the live check that an event reached this deployment AND passed signature
+ * verification: sha-256 of the id of each recent check event (a session expiry), newest last.
+ */
+export const WEBHOOK_CHECK_KEY = "ops/webhook_check";
+export const WEBHOOK_CHECK_TYPE = "checkout.session.expired";
+
+export async function recordWebhookCheck(eventId: string, now: Date = new Date()): Promise<void> {
+  const store = await portalStore();
+  const hash = createHash("sha256").update(eventId).digest("hex");
+  for (let i = 0; i < 8; i++) {
+    const read = await store.getWithEtag(WEBHOOK_CHECK_KEY);
+    const seen: string[] = Array.isArray(read?.data?.seen) ? read!.data.seen : [];
+    if (seen.includes(hash)) return;
+    const next = { seen: [...seen, hash].slice(-8), at: now.toISOString() };
+    if (read ? await store.setJSONIfMatch(WEBHOOK_CHECK_KEY, next, read.etag) : await store.setJSONIfNew(WEBHOOK_CHECK_KEY, next)) return;
+  }
+  throw new Error("webhook check record kept changing; the event will be redelivered");
+}
+
+/** "ops/reconcile": the run in progress or the last one: where it is and what it did. */
+export const RECONCILE_KEY = "ops/reconcile";
+
+export type ReconcileResult = { checked: number; applied: number; failed: number; cursor: string | null };
+
+/** Purchase states that are final in Stripe. */
+const ENDED_STATUSES = new Set(["canceled", "incomplete_expired"]);
+
+/**
+ * Whether the estate disagrees with the stored plan: a change that was saved on the account and then failed at the
+ * estate is not repaired by any later event (the ordering mark has moved) nor visible in the record comparison.
+ */
+async function estateOutOfStep(user: User): Promise<boolean> {
+  const estate = await getEstate(user.id);
+  if (isGrantingUser(user)) return !estate || (estate.status === "suspended" && !estate.resume_pending);
+  return Boolean(estate && !estate.suspend_pending && (estate.status === "ready" || estate.status === "provisioning" || estate.status === "error"));
+}
+
+/**
+ * One account against Stripe's live answer: its current subscription, and the subscription of its last Checkout
+ * Session. What differs, in the record or at the estate, is applied through the same ordered path as a webhook, and
+ * alerted. Only objects of this service, of this deployment's mode, naming this account (or no account) are used.
+ * A read that fails changes nothing for that object; the others are still checked and the failure is then thrown.
+ */
+export async function reconcileUser(userId: string, baseDeps: WebhookDeps): Promise<number> {
+  const user = await getUserById(userId);
+  if (!user) return 0;
+  const liveHere = liveKey(baseDeps.cfg.secret_key);
+  const deps: WebhookDeps = { ...baseDeps, provision: provisioningAllowed(liveHere), livemode: liveHere };
+  const current = user.billing && (user.billing.livemode === true) === liveHere ? user.billing : null;
+  const ids: string[] = [];
+  let failure: unknown = null;
+  if (current?.subscription_id) ids.push(current.subscription_id);
+  const last = await lastCheckout(userId);
+  let bought: string | null = null;
+  if (last && last.livemode === liveHere) {
+    try {
+      const session = await getCheckoutSession(deps.cfg, last.id, deps.fetchImpl);
+      if (session.status === "complete" && session.subscription) bought = session.subscription;
+      if (bought && !ids.includes(bought)) ids.push(bought);
+    } catch (err) {
+      failure = err; // the current subscription is still checked
+    }
+  }
+  let applied = 0;
+  for (const id of ids) {
+    try {
+      // taken BEFORE the read, one second back: a webhook for anything that happens from the read on is newer and wins
+      const readAt = Math.floor((deps.now ? deps.now() : new Date()).getTime() / 1000) - 1;
+      const sub = await getSubscription(deps.cfg, id, deps.fetchImpl);
+      if (sub?.id !== id || !isOurs(sub) || (sub.metadata?.user_id && sub.metadata.user_id !== userId)) continue;
+      const now = (await getUserById(userId)) ?? user;
+      const mirror = now.billing && (now.billing.livemode === true) === liveHere ? now.billing : null;
+      let kind = "reconcile_applied";
+      if (mirror?.subscription_id === id) {
+        if (mirror.status === sub.status && mirror.price_id === subscriptionPriceId(sub, deps.cfg)) {
+          if (!(await estateOutOfStep(now))) continue;
+          kind = "reconcile_repaired";
+        }
+      } else if (!grantsTier(deps, sub)) {
+        // a purchase that ended without ever being applied: nothing to give or take, but a person settles it
+        if (id === bought && last && ENDED_STATUSES.has(sub.status) && !(await unappliedRecorded(last.id))) {
+          await recordUnappliedPurchase(userId, last.id, id);
+        }
+        continue;
+      }
+      if (!sub.metadata?.user_id) sub.metadata = { ...(sub.metadata ?? {}), user_id: userId };
+      const r = await applyOrdered(now, sub, { id: `reconcile-${id}-${readAt}`, created: readAt, livemode: liveHere }, deps, true);
+      if (r.applied) {
+        applied += 1;
+        console.error("ALERT " + kind, JSON.stringify({ key: kind, user_id: userId, subscription_id: id, status: sub.status }));
+      }
+    } catch (err) {
+      failure = err;
+    }
+  }
+  if (failure) throw failure;
+  return applied;
+}
+
+async function unappliedRecorded(sessionId: string): Promise<boolean> {
+  const store = await portalStore();
+  return Boolean(await store.get(UNAPPLIED_PURCHASES_PREFIX + sessionId, { type: "json" }));
+}
+
+function within<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`not finished within ${ms} ms`)), ms); });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * A bounded round over every Stripe customer pointer and checkout record, starting after the key the last round
+ * reached. Progress is saved BEFORE each account, and each account has its own time bound, so a run that is cut off
+ * or an account that never answers cannot hold back the others. A run found unfinished is alerted.
+ */
+export async function reconcileBilling(deps: WebhookDeps, opts: { limit?: number; budgetMs?: number; accountMs?: number } = {}): Promise<ReconcileResult> {
+  const started = Date.now();
+  const nowIso = () => (deps.now ? deps.now() : new Date()).toISOString();
+  const store = await portalStore();
+  const prior = (await store.get(RECONCILE_KEY, { type: "json" })) as { cursor?: string | null; running?: boolean; started_at?: string } | null;
+  if (prior?.running) console.error("ALERT reconcile_unfinished", JSON.stringify({ key: "reconcile_unfinished", started_at: prior.started_at ?? null }));
+  // keys only: nothing is read for an account before its turn
+  const all = [
+    ...(await store.list({ prefix: "checkout_sessions/" })).blobs,
+    ...(await store.list({ prefix: "stripe_customers/" })).blobs,
+  ].map((x) => x.key).sort();
+  const from = prior?.cursor ? all.findIndex((k) => k > prior.cursor!) : 0;
+  const order = from > 0 ? [...all.slice(from), ...all.slice(0, from)] : all;
+  const startedAt = nowIso();
+  const result: ReconcileResult = { checked: 0, applied: 0, failed: 0, cursor: prior?.cursor ?? null };
+  const done = new Set<string>();
+  for (const key of order) {
+    if (result.checked >= (opts.limit ?? 25) || Date.now() - started > (opts.budgetMs ?? 20_000)) break;
+    result.cursor = key;
+    await store.setJSON(RECONCILE_KEY, { ...result, running: true, started_at: startedAt, at: nowIso() });
+    try {
+      const id = key.startsWith("checkout_sessions/")
+        ? key.slice("checkout_sessions/".length)
+        : ((await store.get(key, { type: "json" })) as { user_id?: string } | null)?.user_id;
+      if (!id || done.has(id)) continue;
+      done.add(id);
+      result.checked += 1;
+      result.applied += await within(reconcileUser(id, deps), opts.accountMs ?? 8_000);
+    } catch (err: any) {
+      result.failed += 1;
+      console.error("billing reconcile: an account could not be checked:", String(err?.message ?? err).slice(0, 200));
+    }
+  }
+  if (result.failed) console.error("ALERT reconcile_failed", JSON.stringify({ key: "reconcile_failed", failed: result.failed, checked: result.checked }));
+  await store.setJSON(RECONCILE_KEY, { ...result, running: false, started_at: startedAt, at: nowIso() });
+  return result;
 }
 
 /**
