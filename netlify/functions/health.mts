@@ -8,7 +8,7 @@ import type { Context, Config } from "@netlify/functions";
 import { env, portalStore, storeScope } from "../../src/lib/store";
 import { SIGNUP_VAR, signupOpen } from "../../src/lib/signup";
 import { checkoutOpen, sharedPriceIds, stripeConfig } from "../../src/lib/stripe";
-import { BILLING_FLAGS_KEY, TEST_MODE_PROVISIONING_VAR, WEBHOOK_CHECK_KEY } from "../../src/lib/billing";
+import { BILLING_FLAGS_KEY, RECONCILE_KEY, TEST_MODE_PROVISIONING_VAR, WEBHOOK_CHECK_KEY } from "../../src/lib/billing";
 import { flyConfig } from "../../src/lib/fly";
 
 /** 0.2.3: the first version that carries the Stripe test-mode guard (PR 21) and reports it below. */
@@ -73,6 +73,18 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     webhookCheckSeen = null;
   }
 
+  // The scheduled reconcile: when it last wrote, and whether that run failed on anything. null = never ran or unreadable.
+  let reconcileAt: string | null = null;
+  let reconcileFailed: boolean | null = null;
+  try {
+    const rec = (await (await portalStore()).get(RECONCILE_KEY, { type: "json" })) as { at?: string; failed?: number } | null;
+    reconcileAt = rec?.at ?? null;
+    reconcileFailed = rec ? Number(rec.failed ?? 0) > 0 : null;
+  } catch {
+    reconcileAt = null;
+    reconcileFailed = null;
+  }
+
   const billingCfg = stripeConfig();
   return new Response(
     JSON.stringify({
@@ -84,6 +96,8 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       unmatched_price: unmatchedPrice,
       unmatched_events: unmatchedEvents,
       webhook_check_seen: webhookCheckSeen,
+      reconcile_at: reconcileAt,
+      reconcile_failed: reconcileFailed,
       estate_attached: Boolean(env("ESTATE_URL")),
       billing_configured: billingCfg !== null,
       // whether billing actions are available here (src/lib/stripe.ts); null when billing is not configured.
