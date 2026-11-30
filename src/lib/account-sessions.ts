@@ -1,9 +1,13 @@
 // Force-Field Console — server-side session records.
 //
 // "auth/<user id>" holds the account's credential version; "sessions/<user id>/<sha256(session id)>" holds one
-// record per signed-in browser. A session is good only while its record exists, is within both time limits and
+// record per signed-in browser. A session is good only while its record is a live one, is within both time limits and
 // carries the current version. These records are separate from the user record, so a billing or key write of that
 // record can never bring an ended session back.
+//
+// Ending one session OVERWRITES its record with an ended one; it does not remove it. A write made from an earlier
+// read (recording use) then fails because the record changed, without relying on how the store treats a conditional
+// write to a missing key. Ended and expired records are removed later, at a sign-in.
 
 import { createHash, randomBytes } from "node:crypto";
 import bcrypt from "bcryptjs";
@@ -16,10 +20,14 @@ export const IDLE_MS = 24 * 60 * 60_000;
 export const TOUCH_MS = 10 * 60_000;
 /** Live sessions kept per account; a further sign-in ends the one unused longest. */
 export const MAX_SESSIONS = 20;
+/** An ended record is kept at least this long, far longer than any request that may have read it can run. */
+export const ENDED_KEEP_MS = 60 * 60_000;
 const WRITE_TRIES = 8;
 
 export type AuthRecord = { cred_version: number };
 type SessionRecord = { created_at: string; expires_at: string; last_seen: string; cred_version: number };
+type EndedRecord = { ended_at: string };
+type StoredSession = SessionRecord | EndedRecord;
 
 const authKey = (userId: string) => "auth/" + userId;
 const sessionPrefix = (userId: string) => "sessions/" + userId + "/";
@@ -31,9 +39,12 @@ export async function readAuth(userId: string): Promise<AuthRecord> {
   return rec ?? { cred_version: 0 };
 }
 
-function alive(rec: SessionRecord, version: number, now: number): boolean {
+const ended = (): EndedRecord => ({ ended_at: new Date().toISOString() });
+
+function alive(rec: StoredSession, version: number, now: number): rec is SessionRecord {
   // Written so that an unreadable time counts as expired.
   return (
+    !("ended_at" in rec) &&
     rec.cred_version === version &&
     now < Date.parse(rec.expires_at) &&
     now - Date.parse(rec.last_seen) < IDLE_MS
@@ -63,7 +74,7 @@ const NO_ACCOUNT_ID = "00000000-0000-0000-0000-000000000000";
 // A hash of random bytes at the cost createUser uses; nothing matches it.
 const NO_ACCOUNT_HASH = bcrypt.hashSync(randomBytes(32).toString("base64url"), 10);
 
-/** Store a new session and return its id. Also removes this account's dead records and holds it to MAX_SESSIONS. */
+/** Store a new session and return its id. Also sweeps this account's old records and holds it to MAX_SESSIONS. */
 export async function createSession(userId: string, credVersion?: number): Promise<string> {
   const store = await portalStore();
   const current = (await readAuth(userId)).cred_version;
@@ -72,13 +83,13 @@ export async function createSession(userId: string, credVersion?: number): Promi
   const { blobs } = await store.list({ prefix: sessionPrefix(userId) });
   const live: { key: string; lastSeen: number }[] = [];
   for (const { key } of blobs) {
-    const rec = (await store.get(key, { type: "json" })) as SessionRecord | null;
+    const rec = (await store.get(key, { type: "json" })) as StoredSession | null;
     if (!rec) continue;
     if (alive(rec, current, now)) live.push({ key, lastSeen: Date.parse(rec.last_seen) });
-    else await store.delete(key);
+    else if (!("ended_at" in rec) || !(now - Date.parse(rec.ended_at) < ENDED_KEEP_MS)) await store.delete(key);
   }
   live.sort((a, b) => a.lastSeen - b.lastSeen);
-  for (const { key } of live.slice(0, Math.max(0, live.length - MAX_SESSIONS + 1))) await store.delete(key);
+  for (const { key } of live.slice(0, Math.max(0, live.length - MAX_SESSIONS + 1))) await store.setJSON(key, ended());
 
   const sid = randomBytes(32).toString("base64url");
   const at = new Date(now).toISOString();
@@ -92,19 +103,16 @@ export async function createSession(userId: string, credVersion?: number): Promi
   return sid;
 }
 
-/** True while the session is good. Records use; never re-creates a record that is gone. Store errors are thrown. */
+/** True while the session is good. Records use; never creates or removes a record. Store errors are thrown. */
 export async function checkSession(userId: string, sid: string): Promise<boolean> {
   const store = await portalStore();
   const key = sessionKey(userId, sid);
   for (let i = 0; i < WRITE_TRIES; i++) {
     const read = await store.getWithEtag(key);
     if (!read) return false;
-    const rec = read.data as SessionRecord;
+    const rec = read.data as StoredSession;
     const now = Date.now();
-    if (!alive(rec, (await readAuth(userId)).cred_version, now)) {
-      await store.delete(key).catch(() => {});
-      return false;
-    }
+    if (!alive(rec, (await readAuth(userId)).cred_version, now)) return false;
     if (now - Date.parse(rec.last_seen) < TOUCH_MS) return true;
     // Conditional on the record still being the one read: another request may have written it, or ended it.
     if (await store.setJSONIfMatch(key, { ...rec, last_seen: new Date(now).toISOString() }, read.etag)) return true;
@@ -112,9 +120,10 @@ export async function checkSession(userId: string, sid: string): Promise<boolean
   return false;
 }
 
+/** End one session: its record is overwritten, never removed here. */
 export async function endSessionRecord(userId: string, sid: string): Promise<void> {
   const store = await portalStore();
-  await store.delete(sessionKey(userId, sid));
+  await store.setJSON(sessionKey(userId, sid), ended());
 }
 
 /**

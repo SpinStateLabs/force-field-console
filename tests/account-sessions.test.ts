@@ -6,7 +6,7 @@ import auth from "../netlify/functions/auth.mts";
 import account from "../netlify/functions/account.mts";
 import me from "../netlify/functions/me.mts";
 import { issueSession, readSession, sessionCookie } from "../src/lib/session";
-import { ABSOLUTE_MS, IDLE_MS, MAX_SESSIONS, TOUCH_MS, endAllSessions, readAuth, verifyLogin } from "../src/lib/account-sessions";
+import { ABSOLUTE_MS, ENDED_KEEP_MS, IDLE_MS, MAX_SESSIONS, TOUCH_MS, endAllSessions, readAuth, verifyLogin } from "../src/lib/account-sessions";
 import { setStoreForTesting } from "../src/lib/store";
 import { createUser, emailKey } from "../src/lib/users";
 import { freshStore, type MemStore } from "./helpers";
@@ -34,6 +34,12 @@ const pair = (setCookie: string) => setCookie.split(";")[0];
 const cookieFor = async (userId: string, credVersion?: number) => pair(sessionCookie(await issueSession(userId, credVersion)));
 const read = (cookie: string) => readSession(new Request(ORIGIN + "/api/me", { headers: { cookie } }));
 const sessionKeys = async (userId: string) => (await store.list({ prefix: `sessions/${userId}/` })).blobs.map((b) => b.key);
+const isEnded = async (key: string) => Boolean((await store.get(key))?.ended_at);
+const openKeys = async (userId: string) => {
+  const keys = await sessionKeys(userId);
+  const ended = await Promise.all(keys.map(isEnded));
+  return keys.filter((_, i) => !ended[i]);
+};
 
 function post(path: string, body: unknown, headers: Record<string, string> = {}) {
   const handler = path.startsWith("/api/account/") ? account : auth;
@@ -149,7 +155,7 @@ describe("ending sessions", () => {
   it("a logout the store could not record says so and still clears the cookie", async () => {
     const u = await createUser("a@example.com", PASS);
     const cookie = await cookieFor(u.id);
-    vi.spyOn(store, "delete").mockRejectedValue(new Error("store down"));
+    vi.spyOn(store, "setJSON").mockRejectedValue(new Error("store down"));
     vi.spyOn(console, "error").mockImplementation(() => {});
     const r = await post("/api/auth/logout", {}, { cookie });
     expect(r.status).toBe(503);
@@ -211,7 +217,6 @@ describe("expiry", () => {
     const cookie = await cookieFor(u.id);
     later(IDLE_MS + 1000);
     expect(await read(cookie)).toBeNull();
-    expect(await sessionKeys(u.id)).toHaveLength(0);
   });
 
   it("use keeps it alive, but not past seven days", async () => {
@@ -238,17 +243,52 @@ describe("expiry", () => {
     expect(write).toHaveBeenCalledTimes(1);
   });
 
-  it("writing down use never brings back a session ended meanwhile", async () => {
+  it("writing down use never brings back a session logged out between its read and its write", async () => {
     const u = await createUser("a@example.com", PASS);
     const cookie = await cookieFor(u.id);
     const real = store.setJSONIfMatch.bind(store);
     vi.spyOn(store, "setJSONIfMatch").mockImplementation(async (key, value, etag) => {
-      await store.delete(key); // logout lands between the read and the write
+      await post("/api/auth/logout", {}, { cookie }); // logout lands between the read and the write
       return real(key, value, etag);
     });
     later(TOUCH_MS + 1000);
     expect(await read(cookie)).toBeNull();
-    expect(await sessionKeys(u.id)).toHaveLength(0);
+    expect(await openKeys(u.id)).toHaveLength(0);
+  });
+
+  it("logout leaves an ended record in place of the session", async () => {
+    const u = await createUser("a@example.com", PASS);
+    const cookie = await cookieFor(u.id);
+    const [key] = await sessionKeys(u.id);
+    const remove = vi.spyOn(store, "delete");
+    expect((await post("/api/auth/logout", {}, { cookie })).status).toBe(204);
+    expect(remove).not.toHaveBeenCalled();
+    expect(await sessionKeys(u.id)).toEqual([key]);
+    expect(await isEnded(key)).toBe(true);
+    expect(await read(cookie)).toBeNull();
+    expect(await isEnded(key)).toBe(true); // reading it removes nothing
+  });
+
+  it("an ended record is swept at a later sign-in, and not before it has aged", async () => {
+    const u = await createUser("a@example.com", PASS);
+    const cookie = await cookieFor(u.id);
+    const [key] = await sessionKeys(u.id);
+    await post("/api/auth/logout", {}, { cookie });
+    later(ENDED_KEEP_MS - 1000);
+    await cookieFor(u.id);
+    expect(await sessionKeys(u.id)).toContain(key);
+    later(2000);
+    await cookieFor(u.id);
+    expect(await sessionKeys(u.id)).not.toContain(key);
+  });
+
+  it("checking a session never removes a record", async () => {
+    const u = await createUser("a@example.com", PASS);
+    const cookie = await cookieFor(u.id);
+    const remove = vi.spyOn(store, "delete");
+    later(IDLE_MS + 1000);
+    expect(await read(cookie)).toBeNull();
+    expect(remove).not.toHaveBeenCalled();
   });
 
   it("a new sign-in sweeps the account's dead records", async () => {
@@ -280,7 +320,8 @@ describe("sessions per account", () => {
     later(TOUCH_MS);
     expect(await read(cookies[0])).toBe(u.id); // the first one is used again, so the second is now the stalest
     const extra = await cookieFor(u.id);
-    expect(await sessionKeys(u.id)).toHaveLength(MAX_SESSIONS);
+    expect(await openKeys(u.id)).toHaveLength(MAX_SESSIONS);
+    expect(await sessionKeys(u.id)).toHaveLength(MAX_SESSIONS + 1); // the evicted one stays as an ended record
     expect(await read(extra)).toBe(u.id);
     expect(await read(cookies[0])).toBe(u.id);
     expect(await read(cookies[1])).toBeNull();
@@ -291,7 +332,7 @@ describe("sessions per account", () => {
     const u = await createUser("a@example.com", PASS);
     await Promise.all(Array.from({ length: MAX_SESSIONS + 5 }, () => cookieFor(u.id)));
     await cookieFor(u.id);
-    expect(await sessionKeys(u.id)).toHaveLength(MAX_SESSIONS);
+    expect(await openKeys(u.id)).toHaveLength(MAX_SESSIONS);
   });
 
   it("do not count against another account", async () => {
