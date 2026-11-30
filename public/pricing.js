@@ -18,7 +18,7 @@
   var billing = flags.billing_configured === true && !notOpen;
   var prov = flags.provisioning_configured === true;
   if (notOpen) {
-    note.textContent = "Paid plans are not for sale yet. Register on Sandbox and we will follow up.";
+    note.textContent = "Paid plans are not for sale yet. Contact support@spinstatelabs.ca.";
   } else if (billing && prov) {
     note.textContent =
       "Checkout runs through Stripe. After checkout a dedicated estate is provisioned automatically on Fly.io " +
@@ -31,11 +31,14 @@
       "paid accounts get their dedicated estate by hand from Spin State Labs and the dashboard shows it as pending until then.";
   } else {
     note.textContent =
-      "Honest note: paid checkout is not enabled on this deployment yet, and dedicated estates are provisioned manually. " +
-      "Register on Sandbox and we will follow up — no instant paid activation is promised.";
+      "Honest note: paid checkout is not enabled on this deployment yet, and dedicated estates are provisioned manually. Contact support@spinstatelabs.ca.";
   }
   var ctas = document.querySelectorAll("[data-upgrade]");
   for (var i = 0; i < ctas.length; i++) {
-    ctas[i].textContent = billing ? "Upgrade" : "Talk to us";
+    ctas[i].classList.toggle("hidden", !billing);
+  }
+  var notes = document.querySelectorAll("[data-not-on-sale]");
+  for (var j = 0; j < notes.length; j++) {
+    notes[j].classList.toggle("hidden", billing);
   }
 })();
