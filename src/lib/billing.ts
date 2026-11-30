@@ -540,11 +540,11 @@ async function applyOrdered(
     if (!(await advanceSubscriptionMark(sub.id, event?.created, sub.status, String(event?.id ?? ""), resolveTie))) return { applied: false, reason: "stale" as const };
     if (tie.live) sub = tie.live;
     const stored = (await getUserById(user.id)) ?? user; // the user may have changed while we waited for the lock
-    // A record of the other Stripe mode (a rehearsal) counts as absent: it never outranks this subscription and
-    // nothing is carried over from it. A test-mode subscription is never applied on a live-mode deployment.
-    const eventLive = (sub.livemode ?? deps.livemode) === true;
-    if (!eventLive && liveKey(deps.cfg.secret_key)) return { applied: false, reason: "other_subscription" as const };
-    const fresh: User = stored.billing && (stored.billing.livemode === true) !== eventLive ? { ...stored, billing: undefined } : stored;
+    // On a live-mode deployment a test-mode subscription is never applied, and a stored record of one (a rehearsal)
+    // counts as absent: it never outranks a live subscription and nothing is carried over from it.
+    const liveHere = liveKey(deps.cfg.secret_key);
+    if (liveHere && (sub.livemode ?? deps.livemode) !== true) return { applied: false, reason: "other_subscription" as const };
+    const fresh: User = liveHere && stored.billing && stored.billing.livemode !== true ? { ...stored, billing: undefined } : stored;
     const cur = fresh.billing;
     if (cur?.subscription_id && cur.subscription_id !== sub.id && !(grantsTier(deps, sub) && !GRANTING_STATUSES.has(cur.status))) {
       const others = { ...(cur.other_subs ?? {}) };

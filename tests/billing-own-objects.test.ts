@@ -127,6 +127,8 @@ describe("the sale", () => {
   it("a paid session that is not applied yet refuses another sale, and so does an unreadable one", async () => {
     await buy();
     sessions.cs_1 = { status: "complete", subscription: "sub_1" };
+    const answer = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init?: any) => (url.endsWith("/v1/subscriptions/sub_1") ? ok({ id: "sub_1", status: "active" }) : answer(url, init))) as typeof fetch;
     expect((await buy()).status).toBe(409);
     delete sessions.cs_1;
     globalThis.fetch = (async () => new Response("{}", { status: 500 })) as typeof fetch;
