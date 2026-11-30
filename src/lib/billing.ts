@@ -14,6 +14,7 @@ import { getUserById, saveUser, type User, type Tier } from "./users";
 import {
   GRANTING_STATUSES,
   KEEP_ON_UNKNOWN_PRICE_STATUSES,
+  getCheckoutSession,
   getSubscription,
   isOurs,
   listCustomerSubscriptions,
@@ -612,6 +613,85 @@ async function ignoreForeign(event: any, type: string, sub: StripeSubscription |
     console.error("billing: could not count an ignored event -", String(err?.message ?? err).slice(0, 200));
   }
   return { handled: false, note: `ignored ${type}: not an object of this service` };
+}
+
+/** "ops/reconcile": where the last run stopped and what it did. */
+export const RECONCILE_KEY = "ops/reconcile";
+
+export type ReconcileResult = { checked: number; applied: number; failed: number; cursor: string | null };
+
+/**
+ * One account against Stripe's live answer: its current subscription, and the subscription of its last Checkout
+ * Session. What differs is applied through the same ordered path as a webhook, and alerted: it means an event never
+ * arrived or was never applied. Only objects of this service, of this deployment's mode, naming this account (or no
+ * account) are used. A read that fails throws and changes nothing for that subscription.
+ */
+export async function reconcileUser(userId: string, baseDeps: WebhookDeps): Promise<number> {
+  const user = await getUserById(userId);
+  if (!user) return 0;
+  const liveHere = liveKey(baseDeps.cfg.secret_key);
+  const deps: WebhookDeps = { ...baseDeps, provision: provisioningAllowed(liveHere), livemode: liveHere };
+  const current = user.billing && (user.billing.livemode === true) === liveHere ? user.billing : null;
+  const ids: string[] = [];
+  if (current?.subscription_id) ids.push(current.subscription_id);
+  const last = await lastCheckout(userId);
+  if (last && last.livemode === liveHere) {
+    const session = await getCheckoutSession(deps.cfg, last.id, deps.fetchImpl);
+    if (session.status === "complete" && session.subscription && !ids.includes(session.subscription)) ids.push(session.subscription);
+  }
+  let applied = 0;
+  for (const id of ids) {
+    // taken BEFORE the read, one second back: a webhook for anything that happens from the read on is newer and wins
+    const readAt = Math.floor((deps.now ? deps.now() : new Date()).getTime() / 1000) - 1;
+    const sub = await getSubscription(deps.cfg, id, deps.fetchImpl);
+    if (sub?.id !== id || !isOurs(sub) || (sub.metadata?.user_id && sub.metadata.user_id !== userId)) continue;
+    const now = (await getUserById(userId)) ?? user;
+    const mirror = now.billing && (now.billing.livemode === true) === liveHere ? now.billing : null;
+    if (mirror?.subscription_id === id) {
+      if (mirror.status === sub.status && mirror.price_id === subscriptionPriceId(sub, deps.cfg)) continue;
+    } else if (!grantsTier(deps, sub)) continue; // an ended purchase that was never applied: nothing to give or take
+    if (!sub.metadata?.user_id) sub.metadata = { ...(sub.metadata ?? {}), user_id: userId };
+    const r = await applyOrdered(now, sub, { id: `reconcile-${id}-${readAt}`, created: readAt, livemode: liveHere }, deps, true);
+    if (r.applied) {
+      applied += 1;
+      console.error("ALERT reconcile_applied", JSON.stringify({ key: "reconcile_applied", user_id: userId, subscription_id: id, status: sub.status }));
+    }
+  }
+  return applied;
+}
+
+/**
+ * A bounded round over every account that has a Stripe customer or a checkout record, starting after the account the
+ * last round stopped at, so every account is reached however many there are.
+ */
+export async function reconcileBilling(deps: WebhookDeps, opts: { limit?: number; budgetMs?: number } = {}): Promise<ReconcileResult> {
+  const started = Date.now();
+  const store = await portalStore();
+  const ids = new Set<string>();
+  for (const b of (await store.list({ prefix: "checkout_sessions/" })).blobs) ids.add(b.key.slice("checkout_sessions/".length));
+  for (const b of (await store.list({ prefix: "stripe_customers/" })).blobs) {
+    const ptr = (await store.get(b.key, { type: "json" })) as { user_id?: string } | null;
+    if (ptr?.user_id) ids.add(ptr.user_id);
+  }
+  const all = [...ids].sort();
+  const prior = (await store.get(RECONCILE_KEY, { type: "json" })) as { cursor?: string | null } | null;
+  const from = prior?.cursor ? all.findIndex((id) => id > prior.cursor!) : 0;
+  const order = from > 0 ? [...all.slice(from), ...all.slice(0, from)] : all;
+  const result: ReconcileResult = { checked: 0, applied: 0, failed: 0, cursor: prior?.cursor ?? null };
+  for (const id of order.slice(0, opts.limit ?? 25)) {
+    if (Date.now() - started > (opts.budgetMs ?? 20_000)) break;
+    try {
+      result.applied += await reconcileUser(id, deps);
+    } catch (err: any) {
+      result.failed += 1;
+      console.error("billing reconcile: an account could not be checked:", String(err?.message ?? err).slice(0, 200));
+    }
+    result.checked += 1;
+    result.cursor = id;
+  }
+  if (result.failed) console.error("ALERT reconcile_failed", JSON.stringify({ key: "reconcile_failed", failed: result.failed, checked: result.checked }));
+  await store.setJSON(RECONCILE_KEY, { ...result, at: (deps.now ? deps.now() : new Date()).toISOString() });
+  return result;
 }
 
 /**
