@@ -24,7 +24,7 @@ import {
   tierForPrice,
   verifyStripeSignature,
 } from "../../src/lib/stripe";
-import { checkoutIdempotencyKey, checkoutVersion, claimCheckout, claimEvent, eventDone, handleStripeEvent, holdsCheckout, lastCheckout, markProcessed, recordUnappliedPurchase, rememberCheckout, releaseCheckout, releaseEvent } from "../../src/lib/billing";
+import { checkoutIdempotencyKey, checkoutVersion, claimCheckout, claimEvent, eventDone, handleStripeEvent, holdsCheckout, lastCheckout, markProcessed, recordUnappliedPurchase, recordWebhookCheck, WEBHOOK_CHECK_TYPE, rememberCheckout, releaseCheckout, releaseEvent } from "../../src/lib/billing";
 import { flyClientOrNull } from "../../src/lib/fly";
 
 function json(status: number, body: unknown): Response {
@@ -78,6 +78,14 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     }
     // An event this deployment does not apply is acknowledged (so it is not sent again) and changes nothing.
     if (!eventAccepted(event.livemode)) return json(200, { received: true, ignored: true });
+    if (event.type === WEBHOOK_CHECK_TYPE) {
+      try {
+        await recordWebhookCheck(event.id);
+      } catch (e: any) {
+        console.error("billing webhook: could not record the check event -", e?.message ?? e);
+        return err(500, "webhook_failed", "The event could not be applied; Stripe will retry.");
+      }
+    }
     // Create-only claim: a redelivery (or a concurrent delivery) of the same event id is a no-op.
     if (!(await claimEvent(event.id, event.type))) {
       // Only a "done" record is a duplicate. A claim still "processing" may belong to a delivery

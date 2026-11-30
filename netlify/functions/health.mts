@@ -8,7 +8,7 @@ import type { Context, Config } from "@netlify/functions";
 import { env, portalStore, storeScope } from "../../src/lib/store";
 import { SIGNUP_VAR, signupOpen } from "../../src/lib/signup";
 import { checkoutOpen, sharedPriceIds, stripeConfig } from "../../src/lib/stripe";
-import { BILLING_FLAGS_KEY, TEST_MODE_PROVISIONING_VAR } from "../../src/lib/billing";
+import { BILLING_FLAGS_KEY, TEST_MODE_PROVISIONING_VAR, WEBHOOK_CHECK_KEY } from "../../src/lib/billing";
 import { flyConfig } from "../../src/lib/fly";
 
 /** 0.2.3: the first version that carries the Stripe test-mode guard (PR 21) and reports it below. */
@@ -64,6 +64,15 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     unmatchedEvents = null;
   }
 
+  // Hashes of the ids of recent check events that arrived with a valid signature (the live check compares its own).
+  let webhookCheckSeen: string[] | null = null;
+  try {
+    const rec = (await (await portalStore()).get(WEBHOOK_CHECK_KEY, { type: "json" })) as { seen?: string[] } | null;
+    webhookCheckSeen = rec?.seen ?? [];
+  } catch {
+    webhookCheckSeen = null;
+  }
+
   const billingCfg = stripeConfig();
   return new Response(
     JSON.stringify({
@@ -74,6 +83,7 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       provision_failed: provisionFailed,
       unmatched_price: unmatchedPrice,
       unmatched_events: unmatchedEvents,
+      webhook_check_seen: webhookCheckSeen,
       estate_attached: Boolean(env("ESTATE_URL")),
       billing_configured: billingCfg !== null,
       // whether billing actions are available here (src/lib/stripe.ts); null when billing is not configured.

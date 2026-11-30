@@ -615,6 +615,26 @@ async function ignoreForeign(event: any, type: string, sub: StripeSubscription |
   return { handled: false, note: `ignored ${type}: not an object of this service` };
 }
 
+/**
+ * "ops/webhook_check": proof for the live check that an event reached this deployment AND passed signature
+ * verification: sha-256 of the id of each recent check event (a session expiry), newest last.
+ */
+export const WEBHOOK_CHECK_KEY = "ops/webhook_check";
+export const WEBHOOK_CHECK_TYPE = "checkout.session.expired";
+
+export async function recordWebhookCheck(eventId: string, now: Date = new Date()): Promise<void> {
+  const store = await portalStore();
+  const hash = createHash("sha256").update(eventId).digest("hex");
+  for (let i = 0; i < 8; i++) {
+    const read = await store.getWithEtag(WEBHOOK_CHECK_KEY);
+    const seen: string[] = Array.isArray(read?.data?.seen) ? read!.data.seen : [];
+    if (seen.includes(hash)) return;
+    const next = { seen: [...seen, hash].slice(-8), at: now.toISOString() };
+    if (read ? await store.setJSONIfMatch(WEBHOOK_CHECK_KEY, next, read.etag) : await store.setJSONIfNew(WEBHOOK_CHECK_KEY, next)) return;
+  }
+  throw new Error("webhook check record kept changing; the event will be redelivered");
+}
+
 /** "ops/reconcile": where the last run stopped and what it did. */
 export const RECONCILE_KEY = "ops/reconcile";
 
