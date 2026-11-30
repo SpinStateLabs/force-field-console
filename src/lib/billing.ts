@@ -280,6 +280,16 @@ export async function holdsCheckout(userId: string, token: string): Promise<bool
   return read?.data?.token === token;
 }
 
+/** "ops/unapplied_purchases/<session id>": paid purchases that ended without ever being applied; a person settles each. */
+export const UNAPPLIED_PURCHASES_PREFIX = "ops/unapplied_purchases/";
+
+/** Alert and list such a purchase. A store failure throws: the next sale is not allowed without the record. */
+export async function recordUnappliedPurchase(userId: string, sessionId: string, subscriptionId: string, now: Date = new Date()): Promise<void> {
+  console.error("ALERT purchase_ended_unapplied", JSON.stringify({ key: "purchase_ended_unapplied", user_id: userId, session_id: sessionId, subscription_id: subscriptionId }));
+  const store = await portalStore();
+  await store.setJSONIfNew(UNAPPLIED_PURCHASES_PREFIX + sessionId, { user_id: userId, session_id: sessionId, subscription_id: subscriptionId, at: now.toISOString() });
+}
+
 export async function releaseCheckout(userId: string, token: string): Promise<void> {
   const store = await portalStore();
   const key = "checkout_claims/" + userId;

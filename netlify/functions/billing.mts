@@ -24,7 +24,7 @@ import {
   tierForPrice,
   verifyStripeSignature,
 } from "../../src/lib/stripe";
-import { checkoutIdempotencyKey, checkoutVersion, claimCheckout, claimEvent, eventDone, handleStripeEvent, holdsCheckout, lastCheckout, markProcessed, rememberCheckout, releaseCheckout, releaseEvent } from "../../src/lib/billing";
+import { checkoutIdempotencyKey, checkoutVersion, claimCheckout, claimEvent, eventDone, handleStripeEvent, holdsCheckout, lastCheckout, markProcessed, recordUnappliedPurchase, rememberCheckout, releaseCheckout, releaseEvent } from "../../src/lib/billing";
 import { flyClientOrNull } from "../../src/lib/fly";
 
 function json(status: number, body: unknown): Response {
@@ -147,8 +147,10 @@ export default async (req: Request, _context: Context): Promise<Response> => {
         if (last && last.livemode === liveKey(cfg.secret_key)) {
           const prev = await getCheckoutSession(cfg, last.id);
           if (prev.status === "open") await expireCheckoutSession(cfg, last.id);
-          else if (prev.status !== "expired" && !(prev.status === "complete" && billing?.subscription_id === prev.subscription)
-            && !(prev.status === "complete" && prev.subscription && ENDED.has((await getSubscription(cfg, prev.subscription)).status))) {
+          else if (prev.status === "complete" && prev.subscription && billing?.subscription_id !== prev.subscription
+            && ENDED.has((await getSubscription(cfg, prev.subscription)).status)) {
+            await recordUnappliedPurchase(user.id, last.id, prev.subscription); // listed before another sale is made
+          } else if (prev.status !== "expired" && !(prev.status === "complete" && billing?.subscription_id === prev.subscription)) {
             console.error("ALERT checkout_unresolved", JSON.stringify({ key: "checkout_unresolved", user_id: user.id, session_id: last.id, status: prev.status ?? null }));
             await releaseCheckout(user.id, claim).catch(() => {});
             return err(409, "payment_pending", "A payment for this account is still being processed; contact support if your plan does not appear.");
