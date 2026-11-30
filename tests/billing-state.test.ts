@@ -9,7 +9,7 @@ import { issueKey } from "../src/lib/keys";
 import { issueSession, sessionCookie } from "../src/lib/session";
 import { freshStore } from "./helpers";
 
-const ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 let saved: string | undefined;
 
 beforeEach(() => {
@@ -79,7 +79,7 @@ describe("billing availability", () => {
   });
 
   it("availability by key and setting", async () => {
-    expect(checkoutOpen("sk_live_x")).toBe(true);
+    expect(checkoutOpen("sk_live_x")).toBe(false); // a full key never opens sales
     expect(checkoutOpen("rk_live_x")).toBe(true);
     for (const k of ["sk_test_x", "rk_test_x", "", undefined, "whatever"]) expect(checkoutOpen(k)).toBe(false);
     process.env.STRIPE_TEST_CHECKOUT = "1";
@@ -92,7 +92,7 @@ describe("billing availability", () => {
   it("an event is applied only in the deployment's mode; another one is acknowledged and changes nothing", async () => {
     const user = await createUser("evt@example.com", "sufficiently-long-pass");
     const send = async (id: string, livemode: unknown) => {
-      const raw = JSON.stringify({ id, livemode, type: "customer.subscription.updated", data: { object: { id: "sub_9", status: "active", customer: "cus_9", metadata: { user_id: user.id }, items: { data: [{ price: { id: "price_op" } }] } } } });
+      const raw = JSON.stringify({ id, livemode, type: "customer.subscription.updated", data: { object: { id: "sub_9", status: "active", customer: "cus_9", metadata: { app: "force-field-console", user_id: user.id }, items: { data: [{ price: { id: "price_op" } }] } } } });
       return billing(new Request("http://portal.test/api/billing/webhook", { method: "POST", headers: { "stripe-signature": signPayload(raw, ENV.STRIPE_WEBHOOK_SECRET, Math.floor(Date.now() / 1000)) }, body: raw }), {} as any);
     };
     for (const [i, mode] of [false, undefined, "true", 1].entries()) {

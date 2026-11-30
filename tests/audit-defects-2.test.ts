@@ -29,7 +29,7 @@ import {
 process.env.STRIPE_TEST_CHECKOUT = "true";
 
 const ctx = {} as any;
-const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 const FLY_ENV = { FLY_API_TOKEN: "fo1_test", FLY_ORG_SLUG: "personal", FLY_ESTATE_IMAGE: "registry.fly.io/x:y", ESTATE_SECRET_MASTER: "master-0123456789" };
 
 function sub(over: Partial<any> = {}, userId?: string) {
@@ -38,7 +38,7 @@ function sub(over: Partial<any> = {}, userId?: string) {
     status: "active",
     customer: "cus_1",
     items: { data: [{ price: { id: "price_op" }, current_period_end: 1_800_000_000 }] },
-    metadata: userId ? { user_id: userId } : {},
+    metadata: userId ? { app: "force-field-console", user_id: userId } : { app: "force-field-console" },
     ...over,
   };
 }
@@ -119,7 +119,7 @@ describe("HIGH 2: subscription ordering is a serialised compare-and-set", () => 
     };
     await handleStripeEvent(ev("e_del", "customer.subscription.deleted", 200, "canceled"), deps);
     const r = await handleStripeEvent(
-      { id: "e_co", type: "checkout.session.completed", created: 100, data: { object: { mode: "subscription", subscription: "sub_1", customer: "cus_1", client_reference_id: user.id } } },
+      { id: "e_co", type: "checkout.session.completed", created: 100, data: { object: { mode: "subscription", metadata: { app: "force-field-console" }, subscription: "sub_1", customer: "cus_1", client_reference_id: user.id } } },
       deps,
     );
     expect(r.handled).toBe(false);

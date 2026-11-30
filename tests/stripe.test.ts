@@ -13,7 +13,7 @@ import {
   verifyStripeSignature,
 } from "../src/lib/stripe";
 
-const CFG = { secret_key: "sk_test_x", webhook_secret: "whsec_test", prices: { operator: "price_op", sovereign: "price_sov" } };
+const CFG = { secret_key: "sk_test_x", webhook_secret: "whsec_test", prices: { operator: "price_op", sovereign: "price_sov" }, portal_configuration: "bpc_ours" };
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -130,6 +130,7 @@ describe("checkout and portal sessions", () => {
     const p = new URLSearchParams(seen!.body);
     expect(p.get("customer")).toBe("cus_1");
     expect(p.get("return_url")).toBe("https://p/app.html");
+    expect(p.get("configuration")).toBe("bpc_ours");
   });
 });
 

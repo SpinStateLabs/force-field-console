@@ -12,7 +12,7 @@ import { getEstate, queueEstate, saveEstate } from "../src/lib/estates";
 process.env.STRIPE_TEST_CHECKOUT = "true";
 
 const ctx = {} as any;
-const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -24,7 +24,7 @@ function sub(over: Partial<any> = {}, userId?: string) {
     status: "active",
     customer: "cus_1",
     items: { data: [{ price: { id: "price_op" }, current_period_end: 1_800_000_000 }] },
-    metadata: userId ? { user_id: userId } : {},
+    metadata: userId ? { app: "force-field-console", user_id: userId } : { app: "force-field-console" },
     ...over,
   };
 }
@@ -57,7 +57,7 @@ describe("stripe webhook state transitions", () => {
     const fetchImpl = async (url: string) =>
       url.endsWith("/v1/subscriptions/sub_1") ? jsonResponse(200, sub()) : jsonResponse(404, { error: { message: "no" } });
     const r = await handleStripeEvent(
-      { id: "evt_1", livemode: true, type: "checkout.session.completed", data: { object: { mode: "subscription", subscription: "sub_1", customer: "cus_1", client_reference_id: user.id } } },
+      { id: "evt_1", livemode: true, type: "checkout.session.completed", data: { object: { mode: "subscription", metadata: { app: "force-field-console" }, subscription: "sub_1", customer: "cus_1", client_reference_id: user.id } } },
       { cfg: stripeConfig()!, fly: null, fetchImpl },
     );
     expect(r.handled).toBe(true);
@@ -74,7 +74,7 @@ describe("stripe webhook state transitions", () => {
     const r1 = await handleStripeEvent({ id: "e", livemode: true, type: "checkout.session.completed", data: { object: { mode: "payment" } } }, { cfg: stripeConfig()!, fly: null });
     expect(r1.handled).toBe(false);
     const r2 = await handleStripeEvent(
-      { id: "e", livemode: true, type: "checkout.session.completed", data: { object: { mode: "subscription", subscription: "sub_1", client_reference_id: "nobody" } } },
+      { id: "e", livemode: true, type: "checkout.session.completed", data: { object: { mode: "subscription", metadata: { app: "force-field-console" }, subscription: "sub_1", client_reference_id: "nobody" } } },
       { cfg: stripeConfig()!, fly: null },
     );
     expect(r2.handled).toBe(false);
@@ -192,7 +192,7 @@ describe("billing endpoints", () => {
 
   it("webhook: the event id is CLAIMED before handling (create-only write); a failed handling releases it so Stripe's retry applies", async () => {
     Object.assign(process.env, STRIPE_ENV);
-    const raw = JSON.stringify({ id: "evt_77", livemode: true, type: "checkout.session.completed", data: { object: { mode: "subscription", subscription: "sub_1", customer: "cus_1", client_reference_id: user.id } } });
+    const raw = JSON.stringify({ id: "evt_77", livemode: true, type: "checkout.session.completed", data: { object: { mode: "subscription", metadata: { app: "force-field-console" }, subscription: "sub_1", customer: "cus_1", client_reference_id: user.id } } });
     const sig = signPayload(raw, "whsec_test", Math.floor(Date.now() / 1000));
     const post = () => handler(new Request("http://portal.test/api/billing/webhook", { method: "POST", headers: { "stripe-signature": sig }, body: raw }), ctx);
     const realFetch = globalThis.fetch;

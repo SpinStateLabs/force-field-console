@@ -37,13 +37,14 @@ export const MODEL_ENV: Record<string, string> = {
   STRIPE_WEBHOOK_SECRET: WHSEC,
   STRIPE_PRICE_OPERATOR: "price_op",
   STRIPE_PRICE_SOVEREIGN: "price_sov",
+  STRIPE_PORTAL_CONFIGURATION: "bpc_model",
   FLY_API_TOKEN: "fo1_LEAKME_model_token_only",
   FLY_ORG_SLUG: "model-org",
   FLY_ESTATE_IMAGE: "registry.fly.io/ff-estate:v1",
   ESTATE_SECRET_MASTER: "model-master-0123456789",
   SESSION_SECRET: "test-secret-0123456789",
 };
-const GRANTING = new Set(["active", "trialing", "past_due"]);
+const GRANTING = new Set(["active", "past_due"]); // there is no trial
 /** What must never reach users (publicEstate, /api/health, ALERT lines). Mirrors tests/model-fly.ts FLY_LEAK_RE plus the model token. */
 export const LEAK_RE = /fo1_|Bearer|api\.machines\.dev|\/apps\/|answered|HTTP \d{3}|LEAKME|sk_test_|whsec_/;
 
@@ -258,7 +259,7 @@ export class World {
       status: s.status,
       customer: s.customer,
       items: { data: [{ price: { id: s.price }, current_period_end: 1_900_000_000 }] },
-      metadata: s.user_meta ? { user_id: s.user_meta } : {},
+      metadata: s.user_meta ? { app: "force-field-console", user_id: s.user_meta } : { app: "force-field-console" },
     };
   }
 
@@ -286,7 +287,7 @@ export class World {
       this.net.subs.set(id, s);
       this.emit(u, "customer.subscription.created", this.subObject(s));
       if (viaCheckout && status !== "incomplete") {
-        this.emit(u, "checkout.session.completed", { id: "cs_" + id, object: "checkout.session", mode: "subscription", subscription: id, customer: cust(u), client_reference_id: userId(u), metadata: { user_id: userId(u) } });
+        this.emit(u, "checkout.session.completed", { id: "cs_" + id, object: "checkout.session", mode: "subscription", subscription: id, customer: cust(u), client_reference_id: userId(u), metadata: { app: "force-field-console", user_id: userId(u) } });
       }
     } else if (op.k === "status") {
       if (TERMINAL.has(existing.status) || existing.status === op.status) return;
