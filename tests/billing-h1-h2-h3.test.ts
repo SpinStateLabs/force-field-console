@@ -23,7 +23,7 @@ import { portalStore } from "../src/lib/store";
 process.env.STRIPE_TEST_CHECKOUT = "true";
 
 const ctx = {} as any;
-const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 const FLY_ENV = { FLY_API_TOKEN: "fo1_test", FLY_ORG_SLUG: "personal", FLY_ESTATE_IMAGE: "registry.fly.io/x:y", ESTATE_SECRET_MASTER: "master-0123456789" };
 const EXTRA = ["STRIPE_PRICE_OPERATOR_ACCEPTED", "STRIPE_PRICE_SOVEREIGN_ACCEPTED", "URL"];
 
@@ -33,7 +33,7 @@ function sub(over: Partial<any> = {}, userId?: string) {
     status: "active",
     customer: "cus_1",
     items: { data: [{ price: { id: "price_op" }, current_period_end: 1_800_000_000 }] },
-    metadata: userId ? { user_id: userId } : {},
+    metadata: userId ? { app: "force-field-console", user_id: userId } : { app: "force-field-console" },
     ...over,
   };
 }
@@ -126,7 +126,7 @@ describe("H1: an active subscription on an unconfigured price keeps the tier and
     expect((await getUserById(user.id))!.tier).toBe("operator");
   });
 
-  it("fail closed: only active/trialing keep the tier on an unknown price; past_due drops to sandbox and suspends (flagged)", async () => {
+  it("fail closed: only active keeps the tier on an unknown price; past_due drops to sandbox and suspends (flagged)", async () => {
     await payingOperator();
     await handleStripeEvent(
       { id: "evt_pd", type: "customer.subscription.updated", created: 100, data: { object: sub({ status: "past_due", ...priced("price_new_annual") }, user.id) } },
@@ -364,7 +364,7 @@ describe("H3: events that match no portal user are acknowledged, logged and coun
     const res = await deliver({
       id: "evt_unmatched_1",
       type: "checkout.session.completed",
-      data: { object: { mode: "subscription", subscription: "sub_9", customer: "cus_9", client_reference_id: "nobody", customer_email: "lost@example.com" } },
+      data: { object: { mode: "subscription", metadata: { app: "force-field-console" }, subscription: "sub_9", customer: "cus_9", client_reference_id: "nobody", customer_email: "lost@example.com" } },
     });
     expect(res.status).toBe(200);
     const alerts = errors.filter((l) => l.startsWith("ALERT unmatched_payment"));
@@ -423,7 +423,7 @@ describe("H3: events that match no portal user are acknowledged, logged and coun
       return orig(k, v);
     };
     const r = await handleStripeEvent(
-      { id: "evt_unmatched_3", type: "checkout.session.completed", data: { object: { mode: "subscription", subscription: "sub_9", client_reference_id: "nobody" } } },
+      { id: "evt_unmatched_3", type: "checkout.session.completed", data: { object: { mode: "subscription", metadata: { app: "force-field-console" }, subscription: "sub_9", client_reference_id: "nobody" } } },
       { cfg: stripeConfig()!, fly: null },
     );
     expect(r.handled).toBe(false);

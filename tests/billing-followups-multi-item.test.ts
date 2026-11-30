@@ -6,9 +6,9 @@ import { createUser, getUserById, type User } from "../src/lib/users";
 import { handleStripeEvent } from "../src/lib/billing";
 import { stripeConfig, subscriptionPriceId, tierForPrice } from "../src/lib/stripe";
 
-const ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 const items = (...ids: string[]) => ({ data: ids.map((id) => ({ price: { id }, current_period_end: 1_800_000_000 })) });
-const sub = (ids: string[], userId: string) => ({ id: "sub_1", status: "active", customer: "cus_1", items: items(...ids), metadata: { user_id: userId } });
+const sub = (ids: string[], userId: string) => ({ id: "sub_1", status: "active", customer: "cus_1", items: items(...ids), metadata: { app: "force-field-console", user_id: userId } });
 
 let user: User;
 let spy: ReturnType<typeof vi.spyOn>;

@@ -7,7 +7,7 @@ import healthHandler, { PORTAL_VERSION } from "../netlify/functions/health.mts";
 import { freshStore } from "./helpers";
 
 const ctx = {} as any;
-const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 const KEYS = [...Object.keys(STRIPE_ENV), "STRIPE_TEST_MODE_PROVISIONING"];
 
 async function health() {

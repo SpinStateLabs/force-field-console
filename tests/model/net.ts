@@ -430,7 +430,7 @@ export function stripeObject(s: StripeSub) {
     status: s.status,
     customer: s.customer,
     items: { data: [{ price: { id: s.price }, current_period_end: 1_900_000_000 }] },
-    metadata: s.user_meta ? { user_id: s.user_meta } : {},
+    metadata: s.user_meta ? { app: "force-field-console", user_id: s.user_meta } : { app: "force-field-console" },
   };
 }
 

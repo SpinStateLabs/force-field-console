@@ -13,7 +13,7 @@ import { sharedPriceIds, signPayload, stripeConfig, tierForPrice } from "../src/
 process.env.STRIPE_TEST_CHECKOUT = "true";
 
 const ctx = {} as any;
-const ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 const EXTRA = ["STRIPE_PRICE_OPERATOR_ACCEPTED", "STRIPE_PRICE_SOVEREIGN_ACCEPTED"];
 beforeEach(() => {
   freshStore();
@@ -35,7 +35,7 @@ async function webhook(event: unknown): Promise<Response> {
 }
 
 function sub(priceId: string, userId: string, status = "active") {
-  return { id: "sub_1", status, customer: "cus_1", items: { data: [{ price: { id: priceId }, current_period_end: 1_800_000_000 }] }, metadata: { user_id: userId } };
+  return { id: "sub_1", status, customer: "cus_1", items: { data: [{ price: { id: priceId }, current_period_end: 1_800_000_000 }] }, metadata: { app: "force-field-console", user_id: userId } };
 }
 
 describe("a price id shared by both tiers: alerted, billing stays on", () => {

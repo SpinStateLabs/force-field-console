@@ -12,7 +12,7 @@ import { stripeConfig } from "../src/lib/stripe";
 import { handleStripeEvent } from "../src/lib/billing";
 import { getEstate, queueEstate, saveEstate } from "../src/lib/estates";
 
-const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 
 function sub(status: string, userId: string, price = "price_op", customer = "cus_1") {
   return {
@@ -20,7 +20,7 @@ function sub(status: string, userId: string, price = "price_op", customer = "cus
     status,
     customer,
     items: { data: [{ price: { id: price }, current_period_end: 1_800_000_000 }] },
-    metadata: { user_id: userId },
+    metadata: { app: "force-field-console", user_id: userId },
   };
 }
 
@@ -235,7 +235,7 @@ describe("CX6 review round 1: retries, mark contents, live-object checks", () =>
     await handleStripeEvent({ id: "e_created", type: "customer.subscription.created", created: 1000, data: { object: sub("active", user.id) } }, deps());
     expect(stripeGets).toEqual([]);
     const out = await handleStripeEvent(
-      { id: "e_checkout", type: "checkout.session.completed", created: 1000, data: { object: { mode: "subscription", subscription: "sub_1", client_reference_id: user.id } } },
+      { id: "e_checkout", type: "checkout.session.completed", created: 1000, data: { object: { mode: "subscription", metadata: { app: "force-field-console" }, subscription: "sub_1", client_reference_id: user.id } } },
       deps(),
     );
     expect(out.handled).toBe(true);
