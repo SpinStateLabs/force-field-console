@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Force-Field Console — Governance for Autonomous Agents</title>
-<meta name="description" content="Force-Field Console: the Force-Field Protocol governance engine as a service. Register, mint an API key, and put every agent action in front of the sentinel.">
+<meta name="description" content="Force-Field Console: the Force-Field Protocol governance engine as a service.">
 <link rel="icon" href="/favicon.ico?v=3" sizes="any">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=3">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=3">
@@ -28,13 +28,7 @@
   <section class="hero container">
     <p class="eyebrow">Force-Field Protocol &middot; Force-Field as a Service</p>
     <h1 class="hero-title">Governance for autonomous agents, delivered as a service.</h1>
-    <p class="hero-sub">
-      Register an account, mint an API key, and put every action your agents take in front of
-      a governance engine that answers ALLOW, BLOCK, or ESCALATE &mdash; with the whole history
-      sealed in a hash-chained ledger.
-    </p>
     <div class="hero-ctas">
-      <a class="btn btn-primary" href="app.html">Start on Sandbox</a>
       <a class="btn btn-secondary" href="https://github.com/SpinStateLabs/Force-Field">View on GitHub</a>
     </div>
     <ul class="field-letters" aria-label="FIELD stands for Federated, Identity, Enforcement, Ledger, Delegation">
@@ -51,18 +45,12 @@
     <ol class="steps">
       <li class="step card">
         <span class="step-num" aria-hidden="true">1</span>
-        <h3>Register &amp; get an API key</h3>
-        <p>Create a console account and mint an <code>ff_live_</code> key from the dashboard.
-        The key is shown once at creation &mdash; the console stores only a hash.</p>
-      </li>
-      <li class="step card">
-        <span class="step-num" aria-hidden="true">2</span>
         <h3>Register your agent &amp; mint a scoped delegation</h3>
         <p>Declare the agent's identity in the registry, then grant it a scoped delegation:
         what it may do, on whose behalf, and within what limits.</p>
       </li>
       <li class="step card">
-        <span class="step-num" aria-hidden="true">3</span>
+        <span class="step-num" aria-hidden="true">2</span>
         <h3>Every action checked</h3>
         <p>Each action is put to the sentinel and comes back
         <span class="chip chip-ok">ALLOW</span> <span class="chip chip-err">BLOCK</span>
@@ -90,18 +78,6 @@
     <p class="pricing-note">Launch pricing &mdash; subject to change.</p>
     <div class="tier-grid">
 
-      <div class="tier-card">
-        <h3 class="tier-name">Sandbox</h3>
-        <p class="tier-price">$0<span class="per">/mo</span></p>
-        <ul class="tier-features">
-          <li>10 requests/min &middot; 200 requests/day</li>
-          <li>Shared sandbox estate</li>
-          <li>Rate-limited</li>
-          <li>Sandbox data may be wiped</li>
-        </ul>
-        <a class="btn btn-primary" href="app.html">Start on Sandbox</a>
-      </div>
-
       <div class="tier-card tier-featured">
         <h3 class="tier-name">Operator</h3>
         <p class="tier-price">$49<span class="per">/mo</span></p>
@@ -111,7 +87,7 @@
           <li>Signed ledger &amp; attestations, gateway enforcement</li>
           <li>Bring your own Anthropic API key</li>
         </ul>
-        <a class="btn btn-secondary" href="app.html?upgrade=operator" data-upgrade="operator">Talk to us</a>
+        <a class="btn btn-secondary hidden" href="app.html?upgrade=operator" data-upgrade="operator">Upgrade</a>
       </div>
 
       <div class="tier-card">
@@ -122,14 +98,13 @@
           <li>Dedicated estate: your own governance engine</li>
           <li>Signed ledger &amp; attestations, gateway enforcement</li>
         </ul>
-        <a class="btn btn-secondary" href="app.html?upgrade=sovereign" data-upgrade="sovereign">Talk to us</a>
+        <a class="btn btn-secondary hidden" href="app.html?upgrade=sovereign" data-upgrade="sovereign">Upgrade</a>
       </div>
 
     </div>
     <p class="pricing-honest" id="pricing-honest">
       Honest note: paid checkout is not enabled on this deployment yet, and dedicated estates
-      are provisioned manually. Register on Sandbox and we will follow up &mdash; no instant
-      paid activation is promised.
+      are provisioned manually.
     </p>
   </section>
 
