@@ -149,6 +149,27 @@ describe("a slow checkout", () => {
   });
 });
 
+describe("two checkouts overlapping", () => {
+  it("both_record_slow_last: the slow request records nothing over the faster one and leaves one payable session", async () => {
+    const answer = globalThis.fetch;
+    let second: Response | null = null;
+    let nested = false;
+    globalThis.fetch = (async (url: string, init?: any) => {
+      const res = await answer(url, init);
+      if (!nested && url.endsWith("/v1/checkout/sessions")) {
+        nested = true;
+        second = await buy(); // takes the claim over, makes and records its own session
+      }
+      return res;
+    }) as typeof fetch;
+    const first = await buy();
+    expect(second!.status).toBe(200);
+    expect(first.status).toBe(409);
+    expect((await store.get("checkout_sessions/" + user.id)).id).toBe("cs_2");
+    expect(sessions).toMatchObject({ cs_1: { status: "expired" }, cs_2: { status: "open" } });
+  });
+});
+
 describe("mode is kept", () => {
   it("test_record_cannot_block_or_grant_live", async () => {
     await handleStripeEvent(event(sub(user), "customer.subscription.updated", false), { cfg: stripeConfig()!, fly: null });

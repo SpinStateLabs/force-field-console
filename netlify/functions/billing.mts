@@ -23,7 +23,7 @@ import {
   tierForPrice,
   verifyStripeSignature,
 } from "../../src/lib/stripe";
-import { checkoutIdempotencyKey, claimCheckout, claimEvent, eventDone, handleStripeEvent, holdsCheckout, lastCheckout, markProcessed, rememberCheckout, releaseCheckout, releaseEvent } from "../../src/lib/billing";
+import { checkoutIdempotencyKey, checkoutVersion, claimCheckout, claimEvent, eventDone, handleStripeEvent, holdsCheckout, lastCheckout, markProcessed, rememberCheckout, releaseCheckout, releaseEvent } from "../../src/lib/billing";
 import { flyClientOrNull } from "../../src/lib/fly";
 
 function json(status: number, body: unknown): Response {
@@ -138,6 +138,7 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       try {
         // At most one payable session per account: close the open one; refuse while a paid one is not yet applied.
         // A failing read refuses the sale (StripeError, 502).
+        const version = await checkoutVersion(user.id); // read before the record, so a later write by another shows
         const last = await lastCheckout(user.id);
         if (last && last.livemode === liveKey(cfg.secret_key)) {
           const prev = await getCheckoutSession(cfg, last.id);
@@ -158,9 +159,12 @@ export default async (req: Request, _context: Context): Promise<Response> => {
           // the same key for a retry of a failed attempt; a new one once an earlier session exists
           idempotency_key: checkoutIdempotencyKey(user.id, tier, billing?.customer_id ?? null, new Date(), last?.id ?? null),
         });
-        await rememberCheckout(user.id, session.id, liveKey(cfg.secret_key));
-        // A slow request may have lost its claim: then its session is closed and no address is handed out.
-        if (!(await holdsCheckout(user.id, claim))) {
+        // A slow request may have lost its claim, or another may have recorded a session since this one read the
+        // record: then its session is closed, nothing is overwritten and no address is handed out.
+        const mine = (await holdsCheckout(user.id, claim))
+          && (await rememberCheckout(user.id, session.id, liveKey(cfg.secret_key), version))
+          && (await holdsCheckout(user.id, claim));
+        if (!mine) {
           await expireCheckoutSession(cfg, session.id);
           return err(409, "checkout_in_progress", "Another request for this account took over; try again in a minute.");
         }

@@ -258,9 +258,18 @@ export async function lastCheckout(userId: string): Promise<CheckoutRecord | nul
   return (await store.get("checkout_sessions/" + userId, { type: "json" })) as CheckoutRecord | null;
 }
 
-export async function rememberCheckout(userId: string, id: string, livemode: boolean, now: Date = new Date()): Promise<void> {
+/** The version of the stored record, read before a new session is made; null when there is none. */
+export async function checkoutVersion(userId: string): Promise<string | null> {
   const store = await portalStore();
-  await store.setJSON("checkout_sessions/" + userId, { id, livemode, created_at: now.toISOString() });
+  return (await store.getWithEtag("checkout_sessions/" + userId))?.etag ?? null;
+}
+
+/** Record the new session only if the record is still the version this request read: false when another wrote first. */
+export async function rememberCheckout(userId: string, id: string, livemode: boolean, version: string | null, now: Date = new Date()): Promise<boolean> {
+  const store = await portalStore();
+  const key = "checkout_sessions/" + userId;
+  const record = { id, livemode, created_at: now.toISOString() };
+  return version === null ? store.setJSONIfNew(key, record) : store.setJSONIfMatch(key, record, version);
 }
 
 /** Whether the checkout claim is still this request's: another checkout or an account deletion takes it over. */
