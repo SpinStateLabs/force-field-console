@@ -17,6 +17,7 @@ import {
   getSubscription,
   isOurs,
   listCustomerSubscriptions,
+  liveKey,
   subscriptionPeriodEnd,
   subscriptionPriceId,
   tierForPrice,
@@ -414,6 +415,8 @@ export async function applySubscription(user: User, sub: StripeSubscription, dep
 
 /** True when the user's subscription currently grants a paid tier. */
 export function isGrantingUser(u: User | null): boolean {
+  // on a live-mode deployment a record of a test-mode subscription pays for nothing
+  if (u?.billing && liveKey(env("STRIPE_SECRET_KEY")) && u.billing.livemode !== true) return false;
   return Boolean(u && u.tier !== "sandbox" && u.billing && GRANTING_STATUSES.has(u.billing.status));
 }
 
@@ -536,7 +539,12 @@ async function applyOrdered(
         };
     if (!(await advanceSubscriptionMark(sub.id, event?.created, sub.status, String(event?.id ?? ""), resolveTie))) return { applied: false, reason: "stale" as const };
     if (tie.live) sub = tie.live;
-    const fresh = (await getUserById(user.id)) ?? user; // the user may have changed while we waited for the lock
+    const stored = (await getUserById(user.id)) ?? user; // the user may have changed while we waited for the lock
+    // A record of the other Stripe mode (a rehearsal) counts as absent: it never outranks this subscription and
+    // nothing is carried over from it. A test-mode subscription is never applied on a live-mode deployment.
+    const eventLive = (sub.livemode ?? deps.livemode) === true;
+    if (!eventLive && liveKey(deps.cfg.secret_key)) return { applied: false, reason: "other_subscription" as const };
+    const fresh: User = stored.billing && (stored.billing.livemode === true) !== eventLive ? { ...stored, billing: undefined } : stored;
     const cur = fresh.billing;
     if (cur?.subscription_id && cur.subscription_id !== sub.id && !(grantsTier(deps, sub) && !GRANTING_STATUSES.has(cur.status))) {
       const others = { ...(cur.other_subs ?? {}) };

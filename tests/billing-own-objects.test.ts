@@ -6,7 +6,7 @@ import { freshStore, type MemStore } from "./helpers";
 import { createUser, getUserById, saveUser, type User } from "../src/lib/users";
 import { issueSession, sessionCookie } from "../src/lib/session";
 import { checkoutOpen, createCheckoutSession, createPortalSession, effectiveTier, stripeConfig } from "../src/lib/stripe";
-import { FOREIGN_EVENTS_KEY, handleStripeEvent } from "../src/lib/billing";
+import { FOREIGN_EVENTS_KEY, handleStripeEvent, isGrantingUser } from "../src/lib/billing";
 import { getEstate } from "../src/lib/estates";
 
 const ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_ours" };
@@ -171,6 +171,30 @@ describe("two checkouts overlapping", () => {
 });
 
 describe("mode is kept", () => {
+  it("rehearsal record, live purchase, live event: the live subscription is applied and replaces the record", async () => {
+    await handleStripeEvent(event(sub(user, { id: "sub_test" }), "customer.subscription.updated", false), { cfg: stripeConfig()!, fly: null });
+    process.env.STRIPE_SECRET_KEY = "rk_live_x";
+    delete process.env.STRIPE_TEST_CHECKOUT;
+    expect(isGrantingUser(await getUserById(user.id))).toBe(false);
+    await handleStripeEvent(event(sub(user, { id: "sub_live", customer: "cus_live" })), { cfg: stripeConfig()!, fly: null });
+    const paid = (await getUserById(user.id))!;
+    expect(paid.billing).toMatchObject({ subscription_id: "sub_live", customer_id: "cus_live", livemode: true });
+    expect(paid.billing!.other_subs).toBeUndefined();
+    expect(effectiveTier(paid)).toBe("operator");
+    expect(isGrantingUser(paid)).toBe(true);
+    // a late test-mode event changes nothing on the live deployment
+    await handleStripeEvent(event(sub(user, { id: "sub_test", status: "canceled" }), "customer.subscription.deleted", false), { cfg: stripeConfig()!, fly: null });
+    expect((await getUserById(user.id))!.billing!.subscription_id).toBe("sub_live");
+  });
+
+  it("a paid session whose subscription has ended does not block the next purchase", async () => {
+    await buy();
+    sessions.cs_1 = { status: "complete", subscription: "sub_gone" };
+    const answer = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init?: any) => (url.endsWith("/v1/subscriptions/sub_gone") ? ok({ id: "sub_gone", status: "canceled" }) : answer(url, init))) as typeof fetch;
+    expect((await buy()).status).toBe(200);
+  });
+
   it("test_record_cannot_block_or_grant_live", async () => {
     await handleStripeEvent(event(sub(user), "customer.subscription.updated", false), { cfg: stripeConfig()!, fly: null });
     const rehearsed = (await getUserById(user.id))!;

@@ -17,6 +17,7 @@ import {
   createPortalSession,
   expireCheckoutSession,
   getCheckoutSession,
+  getSubscription,
   liveKey,
   sameMode,
   stripeConfig,
@@ -33,6 +34,9 @@ function json(status: number, body: unknown): Response {
 function err(status: number, code: string, message: string): Response {
   return json(status, { error: { code, message } });
 }
+
+/** Subscription statuses that are final in Stripe: such a purchase is over, whether or not it was ever applied. */
+const ENDED = new Set(["canceled", "incomplete_expired"]);
 
 const NOT_CONFIGURED = "Payments are not configured on this deployment yet; paid tiers are not for sale here.";
 const NOT_OPEN = "Paid plans are not open on this deployment yet.";
@@ -143,7 +147,8 @@ export default async (req: Request, _context: Context): Promise<Response> => {
         if (last && last.livemode === liveKey(cfg.secret_key)) {
           const prev = await getCheckoutSession(cfg, last.id);
           if (prev.status === "open") await expireCheckoutSession(cfg, last.id);
-          else if (prev.status !== "expired" && !(prev.status === "complete" && billing?.subscription_id === prev.subscription)) {
+          else if (prev.status !== "expired" && !(prev.status === "complete" && billing?.subscription_id === prev.subscription)
+            && !(prev.status === "complete" && prev.subscription && ENDED.has((await getSubscription(cfg, prev.subscription)).status))) {
             console.error("ALERT checkout_unresolved", JSON.stringify({ key: "checkout_unresolved", user_id: user.id, session_id: last.id, status: prev.status ?? null }));
             await releaseCheckout(user.id, claim).catch(() => {});
             return err(409, "payment_pending", "A payment for this account is still being processed; contact support if your plan does not appear.");
