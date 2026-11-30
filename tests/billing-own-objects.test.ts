@@ -134,6 +134,21 @@ describe("the sale", () => {
   });
 });
 
+describe("a slow checkout", () => {
+  it("slow_checkout_loses_claim_returns_no_url: the session is closed and no address is returned", async () => {
+    const answer = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init?: any) => {
+      const res = await answer(url, init);
+      if (url.endsWith("/v1/checkout/sessions")) await store.setJSON("checkout_claims/" + user.id, { token: "someone-else", expires_at: new Date(Date.now() + 60_000).toISOString() });
+      return res;
+    }) as typeof fetch;
+    const res = await buy();
+    expect(res.status).toBe(409);
+    expect(await res.text()).not.toContain("checkout.stripe.com");
+    expect(sessions.cs_1.status).toBe("expired");
+  });
+});
+
 describe("mode is kept", () => {
   it("test_record_cannot_block_or_grant_live", async () => {
     await handleStripeEvent(event(sub(user), "customer.subscription.updated", false), { cfg: stripeConfig()!, fly: null });

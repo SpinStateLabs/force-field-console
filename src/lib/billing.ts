@@ -263,6 +263,13 @@ export async function rememberCheckout(userId: string, id: string, livemode: boo
   await store.setJSON("checkout_sessions/" + userId, { id, livemode, created_at: now.toISOString() });
 }
 
+/** Whether the checkout claim is still this request's: another checkout or an account deletion takes it over. */
+export async function holdsCheckout(userId: string, token: string): Promise<boolean> {
+  const store = await portalStore();
+  const read = await store.getWithEtag("checkout_claims/" + userId);
+  return read?.data?.token === token;
+}
+
 export async function releaseCheckout(userId: string, token: string): Promise<void> {
   const store = await portalStore();
   const key = "checkout_claims/" + userId;
@@ -478,9 +485,11 @@ export async function retryPendingSuspend(
  * (user, tier, customer) within one claim-TTL bucket, so a retried request replays the same
  * Checkout Session instead of opening another; a new bucket is a new intent.
  */
-export function checkoutIdempotencyKey(userId: string, tier: string, customerId: string | null, now: Date = new Date()): string {
+export function checkoutIdempotencyKey(userId: string, tier: string, customerId: string | null, now: Date = new Date(), previousSession: string | null = null): string {
   const bucket = Math.floor(now.getTime() / CHECKOUT_CLAIM_TTL_MS);
-  return "checkout-" + createHash("sha256").update(`${userId}|${tier}|${customerId ?? ""}|${bucket}`).digest("hex").slice(0, 32);
+  // After a session was made, the next attempt is a new intent: a replayed key would return that earlier session.
+  const after = previousSession ? `|${previousSession}` : "";
+  return "checkout-" + createHash("sha256").update(`${userId}|${tier}|${customerId ?? ""}|${bucket}${after}`).digest("hex").slice(0, 32);
 }
 
 const grantsTier = (deps: WebhookDeps, s: StripeSubscription) => tierForPrice(deps.cfg, subscriptionPriceId(s, deps.cfg)) !== null && GRANTING_STATUSES.has(s.status);

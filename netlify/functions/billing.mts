@@ -23,7 +23,7 @@ import {
   tierForPrice,
   verifyStripeSignature,
 } from "../../src/lib/stripe";
-import { checkoutIdempotencyKey, claimCheckout, claimEvent, eventDone, handleStripeEvent, lastCheckout, markProcessed, rememberCheckout, releaseCheckout, releaseEvent } from "../../src/lib/billing";
+import { checkoutIdempotencyKey, claimCheckout, claimEvent, eventDone, handleStripeEvent, holdsCheckout, lastCheckout, markProcessed, rememberCheckout, releaseCheckout, releaseEvent } from "../../src/lib/billing";
 import { flyClientOrNull } from "../../src/lib/fly";
 
 function json(status: number, body: unknown): Response {
@@ -155,10 +155,15 @@ export default async (req: Request, _context: Context): Promise<Response> => {
           tier,
           success_url: origin + "/app.html?checkout=success",
           cancel_url: origin + "/app.html?checkout=cancelled",
-          // one key per attempt: a replayed key would hand back a session that has just been closed
-          idempotency_key: checkoutIdempotencyKey(user.id, tier, billing?.customer_id ?? null) + "-" + claim,
+          // the same key for a retry of a failed attempt; a new one once an earlier session exists
+          idempotency_key: checkoutIdempotencyKey(user.id, tier, billing?.customer_id ?? null, new Date(), last?.id ?? null),
         });
         await rememberCheckout(user.id, session.id, liveKey(cfg.secret_key));
+        // A slow request may have lost its claim: then its session is closed and no address is handed out.
+        if (!(await holdsCheckout(user.id, claim))) {
+          await expireCheckoutSession(cfg, session.id);
+          return err(409, "checkout_in_progress", "Another request for this account took over; try again in a minute.");
+        }
         return json(200, { url: session.url });
       } catch (e) {
         // No session was created: free the claim so the user can retry at once.
