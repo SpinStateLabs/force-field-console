@@ -525,6 +525,8 @@ async function applyOrdered(
   isLive = false,
 ): Promise<{ applied: boolean; tier?: Tier; status?: string; reason?: "stale" | "other_subscription" }> {
   return withUserLock(user.id, async () => {
+    // A test-mode subscription is never applied on a live-mode deployment (before any mark or read).
+    if (liveKey(deps.cfg.secret_key) && (sub.livemode ?? deps.livemode) !== true) return { applied: false, reason: "other_subscription" as const };
     // G2: a same-second tie with another event is resolved from the live subscription (sub is already
     // live for checkout.session.completed, so no second read there).
     const tie: { live?: StripeSubscription } = {};
@@ -540,10 +542,9 @@ async function applyOrdered(
     if (!(await advanceSubscriptionMark(sub.id, event?.created, sub.status, String(event?.id ?? ""), resolveTie))) return { applied: false, reason: "stale" as const };
     if (tie.live) sub = tie.live;
     const stored = (await getUserById(user.id)) ?? user; // the user may have changed while we waited for the lock
-    // On a live-mode deployment a test-mode subscription is never applied, and a stored record of one (a rehearsal)
+    // On a live-mode deployment a stored record of a test-mode subscription (a rehearsal)
     // counts as absent: it never outranks a live subscription and nothing is carried over from it.
     const liveHere = liveKey(deps.cfg.secret_key);
-    if (liveHere && (sub.livemode ?? deps.livemode) !== true) return { applied: false, reason: "other_subscription" as const };
     const fresh: User = liveHere && stored.billing && stored.billing.livemode !== true ? { ...stored, billing: undefined } : stored;
     const cur = fresh.billing;
     if (cur?.subscription_id && cur.subscription_id !== sub.id && !(grantsTier(deps, sub) && !GRANTING_STATUSES.has(cur.status))) {
