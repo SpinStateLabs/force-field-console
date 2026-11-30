@@ -177,8 +177,18 @@ async function submitAuth(ev) {
 }
 
 async function logout() {
-  await api("/api/auth/logout", { method: "POST" });
+  const res = await api("/api/auth/logout", { method: "POST" });
   showAuthView();
+  if (!res.ok) setError($("auth-error"), errMessage(res.status, res.data));
+}
+
+async function logoutEverywhere() {
+  const res = await api("/api/account/logout-all", { method: "POST", body: {} });
+  if (res.status === 204 || res.status === 401) {
+    showAuthView();
+  } else {
+    window.alert("Other sessions were not ended: " + errMessage(res.status, res.data));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -755,6 +765,7 @@ $("tab-login").addEventListener("click", () => setAuthMode("login"));
 $("tab-register").addEventListener("click", () => setAuthMode("register"));
 $("auth-form").addEventListener("submit", submitAuth);
 $("logout-btn").addEventListener("click", logout);
+$("logout-all-btn").addEventListener("click", logoutEverywhere);
 $("new-key-form").addEventListener("submit", createKey);
 $("key-copy-btn").addEventListener("click", copyKey);
 $("key-modal-close").addEventListener("click", closeKeyModal);

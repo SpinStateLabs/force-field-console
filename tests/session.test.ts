@@ -7,14 +7,14 @@ describe("session", () => {
     freshStore(); // sets SESSION_SECRET
   });
 
-  it("issueSession -> readSession round-trips via the ff_session cookie", async () => {
+  it("issueSession -> readSession round-trips via the __Host-ff_session cookie", async () => {
     const userId = "11111111-2222-3333-4444-555555555555";
     const token = await issueSession(userId);
     expect(typeof token).toBe("string");
     expect(token.length).toBeGreaterThan(0);
 
     const cookie = sessionCookie(token);
-    expect(cookie.startsWith("ff_session=")).toBe(true);
+    expect(cookie.startsWith("__Host-ff_session=")).toBe(true);
 
     const req = new Request("http://portal.test/api/me", {
       headers: { cookie },

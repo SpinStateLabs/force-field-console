@@ -56,7 +56,7 @@ netlify dev
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `SESSION_SECRET` | Yes | HMAC secret for HS256 session JWTs. Auth endpoints fail without it. |
+| `SESSION_SECRET` | Yes | HMAC secret for the session cookie (HS256), the worker kick and attempt counters. Auth endpoints fail without it. |
 | `ESTATE_URL` | No | Origin of the shared sandbox estate. Unset = the gateway returns `503 estate_not_attached` for sandbox accounts. |
 | `ESTATE_SHARED_SECRET` | No | Sent to the sandbox estate as `x-field-auth` on proxied requests, when set. |
 | `STRIPE_SECRET_KEY` | For billing | Stripe secret key. Billing is configured only when all four `STRIPE_*` variables are set. |
@@ -94,7 +94,7 @@ netlify dev
 ```
 Browser ── static pages (public/, Netlify CDN)
    │
-   ├─ cookie session ──> Netlify Functions: /api/auth/*  /api/me  /api/keys  /api/health
+   ├─ cookie session ──> Netlify Functions: /api/auth/*  /api/account/*  /api/me  /api/keys  /api/health
    │                      /api/billing/{checkout,portal}   /api/estate/{advance,retry,anthropic-key,roster,release}
    │                                        │
    │                                        └── Netlify Blobs "portal" store
@@ -350,8 +350,11 @@ verified, not what a mature SaaS would do.
   if the tick is not running (previews, a paused site) they lapse and the gateway's own calls
   are refused until the next tick.
 - **No email verification.** Any address matching a basic format check can register.
-- **Sessions are not server-revocable.** Session JWTs are stateless; logout clears the
-  cookie but an already-issued token remains valid until its 7-day expiry.
+- **Sessions.** Each sign-in is a signed cookie plus a record on the server; a request is
+  accepted only while that record is live (seven days at most, one day without use). Log out
+  ends that record; "Log out everywhere" ends all of the account's; an account keeps at most
+  20 live sessions (a further sign-in ends the one unused longest). A signed-in request reads
+  the store twice. API keys are separate: ending sessions does not revoke them.
 - **The sandbox estate is shared and may be wiped.** Do not store anything you need to
   keep in the sandbox estate.
 - **No streaming through the gateway.** Upstream responses are buffered; requests time
