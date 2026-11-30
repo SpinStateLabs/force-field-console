@@ -25,6 +25,17 @@ describe("headers on every page", () => {
     expect(value("Content-Security-Policy")).not.toMatch(/unsafe|\*/);
   });
 
+  it("fonts come from this site only", () => {
+    expect(toml).not.toMatch(/fonts\.(googleapis|gstatic)\.com/);
+    expect(toml).toContain("style-src 'self';");
+    expect(toml).toContain("font-src 'self';");
+    const css = readFileSync(new URL("styles.css", publicDir), "utf8");
+    expect(css).not.toMatch(/@import|url\(\s*['"]?(https?:)?\/\//);
+    const files = [...css.matchAll(/url\('(fonts\/[^']+\.woff2)'\)/g)].map((m) => m[1]);
+    expect(files.length).toBe(6);
+    for (const f of files) expect(readFileSync(new URL(f, publicDir)).subarray(0, 4).toString("latin1"), f).toBe("wOF2");
+  });
+
   // the pages stay within the policy
   it("the pages use only what the policy lists", () => {
     const pages = readdirSync(publicDir).filter((f) => f.endsWith(".html"));
@@ -34,7 +45,8 @@ describe("headers on every page", () => {
       expect(html, f).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
       expect(html, f).not.toMatch(/<style\b|\sstyle=|\son[a-z]+=/i);
       for (const m of html.matchAll(/<(?:script|img|iframe)[^>]*\bsrc="(https?:[^"]*)"/gi)) expect(m[1], f).toBeUndefined();
-      for (const m of html.matchAll(/<link[^>]*rel="stylesheet"[^>]*href="(https?:\/\/[^/"]+)/gi)) expect(m[1], f).toBe("https://fonts.googleapis.com");
+      expect(html, f).not.toMatch(/<link[^>]*href="(https?:)?\/\/[^"]*fonts/i);
+      for (const m of html.matchAll(/<link[^>]*rel="stylesheet"[^>]*href="((?:https?:)?\/\/[^"]*)"/gi)) expect(m[1], f).toBeUndefined();
     }
   });
 });
