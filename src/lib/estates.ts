@@ -1514,13 +1514,25 @@ export async function upgradeEstateImage(
 
 // --- gateway routing ---------------------------------------------------------------
 
+/**
+ * Where a gateway request goes: the caller's own dedicated estate, or a refusal. There is no third outcome: no shared
+ * route exists (consolidation item C-W0-15), so an account without a ready estate of its own is refused, never
+ * served from a shared origin.
+ */
 export type Route =
-  | { kind: "sandbox" }
   | { kind: "estate"; url: string; secret: string }
   | { kind: "refuse"; status: number; code: string; message: string };
 
+/** The prefix of a Spin State Labs internal estate app (ADR-0167 RS10, Proposed); no customer record may name one. */
+export const INTERNAL_ESTATE_APP_PREFIX = "ff-int-";
+
 export function resolveRoute(user: User, estate: Estate | null): Route {
-  if (!estate || estate.status === "pending_manual") return { kind: "sandbox" };
+  if (!estate || estate.app.startsWith(INTERNAL_ESTATE_APP_PREFIX)) {
+    return { kind: "refuse", status: 403, code: "no_estate_record", message: "This account has no dedicated estate; the gateway has nothing to route your key to." };
+  }
+  if (estate.status === "pending_manual") {
+    return { kind: "refuse", status: 503, code: "estate_pending", message: "Your dedicated estate has been queued but is not provisioned yet; the gateway refuses requests until it is ready." };
+  }
   if (estate.status === "ready" && estate.url && !estate.suspend_pending) return { kind: "estate", url: estate.url, secret: estateSecret(estate.app) };
   if (estate.status === "suspended" || estate.suspend_pending) {
     return { kind: "refuse", status: 403, code: "estate_suspended", message: "Your dedicated estate is suspended (subscription not active). Its data is kept; reactivate billing to resume." };

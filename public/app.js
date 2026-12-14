@@ -719,12 +719,12 @@ async function checkHealth() {
     if (own) {
       chip.className = "chip chip-ok";
       chip.textContent = "dedicated estate ready";
-    } else if (res.data.estate_attached) {
-      chip.className = "chip chip-ok";
-      chip.textContent = "sandbox estate attached";
+    } else if (currentMe && currentMe.estate && currentMe.estate.status === "provisioning") {
+      chip.className = "chip chip-warn";
+      chip.textContent = "dedicated estate provisioning";
     } else {
       chip.className = "chip chip-warn";
-      chip.textContent = "sandbox estate not attached yet";
+      chip.textContent = "no dedicated estate yet";
     }
   } else {
     chip.className = "chip chip-err";

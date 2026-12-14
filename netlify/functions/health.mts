@@ -74,7 +74,6 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       provision_failed: provisionFailed,
       unmatched_price: unmatchedPrice,
       unmatched_events: unmatchedEvents,
-      estate_attached: Boolean(env("ESTATE_URL")),
       billing_configured: billingCfg !== null,
       // whether billing actions are available here (src/lib/stripe.ts); null when billing is not configured.
       checkout_open: billingCfg ? checkoutOpen(billingCfg.secret_key) : null,
