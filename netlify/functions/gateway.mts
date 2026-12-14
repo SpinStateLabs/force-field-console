@@ -8,7 +8,7 @@ import { env } from "../../src/lib/store";
 import { lookupKey } from "../../src/lib/keys";
 import { checkRateLimit } from "../../src/lib/ratelimit";
 import { effectiveTier } from "../../src/lib/stripe";
-import { getEstate, newAppName, resolveRoute } from "../../src/lib/estates";
+import { getEstate, resolveRoute } from "../../src/lib/estates";
 import { estateOrigin } from "../../src/lib/fly";
 import {
   FORWARDED_CALLER_HEADERS,
@@ -78,13 +78,9 @@ export default async (req: Request, _context: Context): Promise<Response> => {
   const estate = await getEstate(user.id);
   const route = resolveRoute(user, estate);
   if (route.kind === "refuse") {
+    // A record that fails the ownership check (resolveRoute) is logged by reason like the other refusals.
+    if (route.code === "estate_misconfigured") return refuse("estate_url_mismatch", route.status, route.code, route.message);
     return err(route.status, route.code, route.message);
-  }
-  // A dedicated estate is reached only when its app name is the one derived from this user's id (the function
-  // provisioning uses) and its stored url is the origin derived from that app name; a record with either altered
-  // (corrupted or tampered) sends nothing.
-  if (!estate || estate.app !== newAppName(user.id) || route.url !== estateOrigin(estate.app)) {
-    return refuse("estate_url_mismatch", 502, "estate_misconfigured", "Your dedicated estate's address could not be verified; nothing was sent. Contact Spin State Labs.");
   }
   const estateUrl = route.url;
   const sharedSecret = route.secret;

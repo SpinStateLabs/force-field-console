@@ -10,7 +10,8 @@ import { freshStore, readyEstate } from "./helpers";
 import { createUser, type Tier, type User } from "../src/lib/users";
 import { TIERS } from "../src/lib/tiers";
 import { issueKey } from "../src/lib/keys";
-import { INTERNAL_ESTATE_APP_PREFIX, queueEstate, resolveRoute, saveEstate, type Estate, type EstateStatus, type Route } from "../src/lib/estates";
+import { INTERNAL_ESTATE_APP_PREFIX, newAppName, queueEstate, resolveRoute, saveEstate, type Estate, type EstateStatus, type Route } from "../src/lib/estates";
+import { estateOrigin } from "../src/lib/fly";
 import { routeDecision, type RefusalCode } from "../src/lib/upstream";
 
 const ctx = {} as any;
@@ -26,7 +27,7 @@ const SECRET_VAR = "ESTATE" + "_SHARED_SECRET";
 function estateRecord(user: User, status: EstateStatus, patch: Partial<Estate> = {}): Estate {
   return {
     user_id: user.id,
-    app: "ff-est-0123abcd",
+    app: newAppName(user.id),
     region: "yyz",
     status,
     step: status === "ready" ? "done" : "create_app",
@@ -37,7 +38,7 @@ function estateRecord(user: User, status: EstateStatus, patch: Partial<Estate> =
     volume_id: null,
     machine_id: null,
     ips: [],
-    url: status === "ready" ? "https://ff-est-0123abcd.fly.dev" : null,
+    url: status === "ready" ? estateOrigin(newAppName(user.id)) : null,
     grantor: "g",
     roster: {} as any,
     public_keys: {},
@@ -90,6 +91,27 @@ describe("(1) resolveRoute: every tier x every estate status is `estate` or `ref
     const reaches = label === "ready"; // the one case in the table that is a customer's own ready estate
     expect(r.kind === "estate", label).toBe(reaches);
     if (r.kind === "refuse") expect([403, 503]).toContain(r.status);
+  });
+
+  it("ownership: a ready record that is not this user's derived app and exact origin is refused (probe cases)", () => {
+    const u = { id: "u1", tier: "operator" } as User;
+    const own = newAppName(u.id);
+    const probes: [string, string][] = [
+      ["FF-INT-gate", "https://ff-int-gate.fly.dev"],
+      ["ff-field-prod", "https://ff-field-prod.fly.dev"],
+      ["ff-field-dev", "https://ff-field-dev.fly.dev"],
+      ["force-field-sandbox", "https://force-field-sandbox.fly.dev"],
+      ["x-ff-int-y", "https://x-ff-int-y.fly.dev"],
+      [own, "http://ff-int-x.internal:8080"],
+      [own, `https://${own}.fly.dev.evil.test`],
+      [own, `https://${own}.fly.dev/`],
+      [own, `https://${own.toUpperCase()}.FLY.DEV`],
+      ["ff-est-deadbeef", estateOrigin("ff-est-deadbeef")],
+    ];
+    for (const [app, url] of probes) {
+      expect(resolveRoute(u, estateRecord(u, "ready", { app, url })), app + " " + url).toMatchObject({ kind: "refuse" });
+    }
+    expect(resolveRoute(u, estateRecord(u, "ready", { app: own, url: estateOrigin(own) }))).toMatchObject({ kind: "estate" });
   });
 
   it("a record that names an internal ff-int-* estate is refused as no_estate_record (ADR-0167 RS10, Proposed)", () => {
@@ -203,6 +225,7 @@ describe("(4) with both variables set, the gateway sends nothing to that origin"
     for (const p of ["/sentinel/check", "/gateway/v1/messages", "/registry/agents"]) expect((await call(p)).status).toBe(200);
     expect(origins()).toEqual([e.url, e.url, e.url]);
     expect(origins()).not.toContain(SHARED);
+    for (const c of fetchMock.mock.calls) expect(String((c as [string])[0])).toMatch(/^https:\/\/ff-est-[0-9a-f]{8}\.fly\.dev\//);
     for (const c of fetchMock.mock.calls) expect(new Headers((c as [string, RequestInit])[1].headers).get("x-field-auth")).not.toBe("fake-shared-secret");
   });
 });
