@@ -574,7 +574,11 @@ export class World {
         if (!usr || usr.tier === "sandbox") this.violate("S4", "paying-user-sandbox-tier", state);
         if (!this.paidGranting(u)) {
           // Granting but never paid (trial, or a failed first payment): tier yes, estate not required. No shared route
-          // exists (C-W0-15), so there is nothing else to check here.
+          // exists (C-W0-15): the only route this account may ever get is its own derived estate origin.
+          if (usr) {
+            const r = resolveRoute(usr, e);
+            if (r.kind === "estate" && (!e || r.url !== estateOrigin(newAppName(usr.id)))) this.violate("L1", "unpaid-grant-foreign-route", state);
+          }
         } else if (!e) this.violate("L1", "paying-no-estate", state);
         else if (e.status === "error") this.violate("L4", "paying-estate-error:" + String(e.error ?? "").split(":")[0].slice(0, 40), state);
         else {

@@ -7,8 +7,7 @@ import type { Context, Config } from "@netlify/functions";
 import { env } from "../../src/lib/store";
 import { lookupKey } from "../../src/lib/keys";
 import { checkRateLimit } from "../../src/lib/ratelimit";
-import { getEstate, newAppName, resolveRoute } from "../../src/lib/estates";
-import { estateOrigin } from "../../src/lib/fly";
+import { getEstate, resolveRoute } from "../../src/lib/estates";
 import { agentsInUse, canonicalPath, classify, poolFor } from "../../src/lib/agentpool";
 import { LockBusyError, withAgentPoolLock } from "../../src/lib/locks";
 
