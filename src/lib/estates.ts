@@ -157,7 +157,7 @@ export function estateKey(userId: string): string {
 }
 
 /**
- * Audit copy of an estate record its owner released back to the shared sandbox (src/lib/release.ts), one per
+ * Audit copy of an estate record its owner released (src/lib/release.ts; its keys are then refused, there is no shared route), one per
  * released record: "released_estates/<user id>/<the record's created_at>". It is also the record's TOMBSTONE:
  * saveEstate refuses to re-create a record whose created_at has one. A record queued later (a new
  * subscription) has a new created_at and is unaffected.
@@ -212,10 +212,10 @@ export async function saveEstate(e: Estate, now: Date = new Date(), opts: { owns
       if (cur.test_hold) out.test_hold = cur.test_hold;
       else out.test_hold = undefined;
     }
-    // No stored record: this write would CREATE one. A copy of a record that its owner released back to the
-    // sandbox (src/lib/release.ts) must never bring it back: the released record's audit copy is its tombstone.
+    // No stored record: this write would CREATE one. A copy of a record that its owner released
+    // (src/lib/release.ts) must never bring it back: the released record's audit copy is its tombstone.
     if (!read && (await store.get(releasedEstateKey(e.user_id, e.created_at), { type: "json" }))) {
-      throw new EstateError(409, "estate_released", "This estate was released back to the shared sandbox; nothing was written.");
+      throw new EstateError(409, "estate_released", "This estate was released; nothing was written.");
     }
     const ok = read ? await store.setJSONIfMatch(key, out, read.etag) : await store.setJSONIfNew(key, out);
     if (ok) {
@@ -1654,19 +1654,36 @@ export async function upgradeEstateImage(
 
 // --- gateway routing ---------------------------------------------------------------
 
+/**
+ * Where a gateway request goes: the caller's own dedicated estate, or a refusal. There is no third outcome: no shared
+ * route exists (consolidation item C-W0-15), so an account without a ready estate of its own is refused, never
+ * served from a shared origin.
+ */
 export type Route =
-  | { kind: "sandbox" }
   | { kind: "estate"; url: string; secret: string }
   | { kind: "refuse"; status: number; code: string; message: string; extra?: Record<string, unknown> };
 
+/** The prefix of a Spin State Labs internal estate app (ADR-0167 RS10, Proposed); no customer record may name one. */
+export const INTERNAL_ESTATE_APP_PREFIX = "ff-int-";
+
 /**
- * ONE rule (owner decision 2026-11-22 + controller safety condition): only an account with NO paid tier may reach the
- * shared sandbox, which has no account-level tenant isolation. A paid (or trialing) account gets its own READY estate or
- * a refusal, in every other state: trialing (403 trial_no_estate: the trial runs on the open-source install), no record
- * yet, pending_manual, a Stripe test-mode hold (503 estate_not_ready with a fixed reason), provisioning, suspended, error.
+ * A request is routed to the caller's own ready dedicated estate or refused. No shared route exists (C-W0-15). A record
+ * that fails the ownership check (not this user's derived app and exact origin) is refused 502 `estate_misconfigured`.
+ * An account with a paid or trialing tier gets 403 trial_no_estate or 503 estate_not_ready (fixed reason) in the states
+ * where it has no ready estate; an account with no paid tier gets 403 no_estate_record or 503 estate_pending.
  */
 export function resolveRoute(user: User, estate: Estate | null, now: Date = new Date()): Route {
-  if (estate && estate.status === "ready" && estate.url && !estate.suspend_pending) return { kind: "estate", url: estate.url, secret: estateSecret(estate.app) };
+  if (estate && estate.app.startsWith(INTERNAL_ESTATE_APP_PREFIX)) {
+    return { kind: "refuse", status: 403, code: "no_estate_record", message: "This account has no dedicated estate; the gateway has nothing to route your key to." };
+  }
+  if (estate && estate.status === "ready" && estate.url && !estate.suspend_pending) {
+    // Ownership: the record's app is the one derived from THIS user's id and its url is exactly the origin derived from
+    // that app; a record with either altered (corrupted, tampered, or naming another estate) is never routed to.
+    if (estate.app !== newAppName(user.id) || estate.url !== estateOrigin(estate.app)) {
+      return { kind: "refuse", status: 502, code: "estate_misconfigured", message: "Your dedicated estate's address could not be verified; nothing was sent. Contact Spin State Labs." };
+    }
+    return { kind: "estate", url: estate.url, secret: estateSecret(estate.app) };
+  }
   if (estate && (estate.status === "suspended" || estate.suspend_pending)) {
     return { kind: "refuse", status: 403, code: "estate_suspended", message: "Your dedicated estate is suspended (subscription not active). Its data is kept; reactivate billing to resume." };
   }
@@ -1696,13 +1713,16 @@ export function resolveRoute(user: User, estate: Estate | null, now: Date = new 
         kind: "refuse",
         status: 503,
         code: "estate_not_ready",
-        message: "Your dedicated estate is not ready yet; requests are never sent to the shared sandbox for a paid account.",
+        message: "Your dedicated estate is not ready yet; the gateway refuses requests until it is.",
         extra: { reason },
       };
     }
     return { kind: "refuse", status: 503, code: "estate_provisioning", message: `Your dedicated estate is being provisioned (step ${estate.step}); try again in a few minutes.` };
   }
-  if (!estate || estate.status === "pending_manual") return { kind: "sandbox" };
+  if (!estate) return { kind: "refuse", status: 403, code: "no_estate_record", message: "This account has no dedicated estate; the gateway has nothing to route your key to." };
+  if (estate.status === "pending_manual") {
+    return { kind: "refuse", status: 503, code: "estate_pending", message: "Your dedicated estate has been queued but is not provisioned yet; the gateway refuses requests until it is ready." };
+  }
   return { kind: "refuse", status: 503, code: "estate_provisioning", message: `Your dedicated estate is being provisioned (step ${estate.step}); try again in a few minutes.` };
 }
 

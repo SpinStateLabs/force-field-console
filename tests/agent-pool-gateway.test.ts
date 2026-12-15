@@ -80,8 +80,6 @@ beforeEach(async () => {
 afterEach(() => {
   vi.unstubAllGlobals();
   for (const k of Object.keys(FLY_ENV)) delete process.env[k];
-  delete process.env.ESTATE_URL;
-  delete process.env.ESTATE_SHARED_SECRET;
 });
 
 describe("registering an agent", () => {
@@ -174,8 +172,7 @@ describe("reviving or changing an agent (PATCH)", () => {
   it("PATCH stays off the route allowlist, and the pool gate has no revival branch", () => {
     expect(ALLOWED_ROUTES.some((r) => r.method.toUpperCase() === "PATCH")).toBe(false);
     for (const p of ["/registry/agents/old", "/registry/agents", "/registry/agents/old/status"]) {
-      expect(routeDecision("PATCH", p, "estate").ok, p).toBe(false);
-      expect(routeDecision("PATCH", p, "sandbox").ok, p).toBe(false);
+      expect(routeDecision("PATCH", p).ok, p).toBe(false);
     }
     const revive = new TextEncoder().encode(JSON.stringify({ status: "active" })).buffer as ArrayBuffer;
     expect(classify("PATCH", "/registry/agents/old", revive)).toBeNull();
@@ -184,19 +181,17 @@ describe("reviving or changing an agent (PATCH)", () => {
 });
 
 describe("not gated", () => {
-  it("reads, other services, and the shared sandbox", async () => {
+  it("reads and other services", async () => {
     await readyEstate(0);
     agents = own(5);
     expect((await send("/registry/agents", "GET")).status).toBe(200);
     expect((await send("/sentinel/check", "POST", {})).status).toBe(200);
   });
 
-  it("a sandbox account (no dedicated estate) cannot register on the shared sandbox (403 not_on_sandbox); nothing is sent", async () => {
-    process.env.ESTATE_URL = "https://sandbox.example";
-    process.env.ESTATE_SHARED_SECRET = "s";
+  it("an account with no dedicated estate cannot register an agent (403 no_estate_record); nothing is sent", async () => {
     const r = await reg("sb");
     expect(r.status).toBe(403);
-    expect((await r.json()).error.code).toBe("not_on_sandbox");
+    expect((await r.json()).error.code).toBe("no_estate_record");
     expect(calls).toEqual([]);
   });
 });

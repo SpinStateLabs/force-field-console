@@ -1,14 +1,14 @@
-// Force-Field Console - release a suspended dedicated estate back to the shared sandbox.
+// Force-Field Console - release a suspended dedicated estate (the account then has no estate record).
 //
 // An account whose estate record is `suspended` is refused by the gateway (403 estate_suspended) until
 // billing comes back. When it never will, the OWNER may release the record: the account then has no estate
-// record and its keys route to the shared sandbox again. Nothing on Fly is touched here, and nothing is
+// record and the gateway refuses its keys (403 no_estate_record: there is no shared route to fall back to, C-W0-15). Nothing on Fly is touched here, and nothing is
 // released unless ALL of these hold, checked under the per-user lock the Stripe webhook and the tick take:
 //   1. the stored record is `suspended`, with no suspension and no resume pending, no background worker's
 //      lease still running, and no write in the last RELEASE_QUIET_MS;
 //   2. the account's billing does not grant (sandbox tier, no granting subscription, none remembered);
 //   3. Fly was asked and has NO app for this estate (a failed or impossible ask is a refusal, never a guess).
-// The dedicated estate's data is not carried over to the sandbox. A later granting subscription queues a
+// The dedicated estate's data is not carried anywhere. A later granting subscription queues a
 // new record (queueEstate), which provisions a fresh estate.
 //
 // Races, and how each is closed:
