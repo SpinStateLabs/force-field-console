@@ -1,5 +1,5 @@
 // CX5 unknown-user-before-pointer (lifecycle model counterexample, minimal repro).
-// users=[new]. Stripe creates sub_1 (incomplete, metadata.user_id) and then sub_3 (trialing, NO metadata,
+// users=[new]. Stripe creates sub_1 (incomplete, metadata.user_id) and then sub_3 (active, NO metadata,
 // e.g. created outside Checkout). sub_3's created event is delivered before any sub_1 event was applied, so
 // no stripe_customers/<cus> pointer exists yet. Before the fix the event was answered 200 "no portal user"
 // and Stripe never retried: the paying customer stayed on sandbox with no estate.
@@ -10,7 +10,7 @@ import { stripeConfig } from "../src/lib/stripe";
 import { handleStripeEvent } from "../src/lib/billing";
 import { getEstate } from "../src/lib/estates";
 
-const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -19,7 +19,7 @@ const mkSub = (id: string, status: string, userId: string | null, customer = "cu
   status,
   customer,
   items: { data: [{ price: { id: "price_op" }, current_period_end: 1_800_000_000 }] },
-  metadata: userId ? { user_id: userId } : {},
+  metadata: userId ? { app: "force-field-console", user_id: userId } : { app: "force-field-console" },
 });
 
 /** Stripe stand-in: the customer's subscriptions as Stripe knows them now. */
@@ -54,7 +54,7 @@ describe("CX5 unknown-user-before-pointer", () => {
 
   it("a granting no-metadata subscription delivered before the customer's first applied event still grants", async () => {
     const sub1 = mkSub("sub_1", "incomplete", user.id);
-    const sub3 = mkSub("sub_3", "trialing", null);
+    const sub3 = mkSub("sub_3", "active", null);
     const deps = { cfg: stripeConfig()!, fly: null, fetchImpl: stripeWith([sub1, sub3]) as any };
     // delivery order reversed: sub_3 first, then sub_1 (minimal repro from the model explorer)
     const r3 = await handleStripeEvent(ev("evt_3", "customer.subscription.created", 1_700_000_002, sub3), deps);
@@ -63,7 +63,7 @@ describe("CX5 unknown-user-before-pointer", () => {
     expect(r1.handled).toBe(false); // tracked only: not the user's current subscription, does not grant
     const u = (await getUserById(user.id))!;
     expect(u.tier).toBe("operator");
-    expect(u.billing).toMatchObject({ customer_id: "cus_1", subscription_id: "sub_3", status: "trialing" });
+    expect(u.billing).toMatchObject({ customer_id: "cus_1", subscription_id: "sub_3", status: "active" });
     expect(await getEstate(user.id)).not.toBeNull();
   });
 
@@ -95,7 +95,7 @@ describe("CX5 unknown-user-before-pointer", () => {
   });
 
   it("a Stripe failure during the lookup throws (the webhook answers 5xx and Stripe redelivers)", async () => {
-    const sub3 = mkSub("sub_3", "trialing", null);
+    const sub3 = mkSub("sub_3", "active", null);
     const deps = { cfg: stripeConfig()!, fly: null, fetchImpl: (async () => json(500, { error: { message: "stripe down" } })) as any };
     await expect(handleStripeEvent(ev("evt_3", "customer.subscription.created", 1_700_000_002, sub3), deps)).rejects.toThrow();
     expect((await getUserById(user.id))!.tier).toBe("sandbox");

@@ -14,7 +14,7 @@ import { SUB_LOCK_TTL_MS } from "../src/lib/locks";
 import { portalStore } from "../src/lib/store";
 
 const ctx = {} as any;
-const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 const FLY_ENV = { FLY_API_TOKEN: "fo1_test", FLY_ORG_SLUG: "personal", FLY_ESTATE_IMAGE: "registry.fly.io/x:new", ESTATE_SECRET_MASTER: "master-0123456789" };
 
 let user: User;
@@ -24,7 +24,7 @@ let candidateOverride: Record<string, any> = {};
 const origDelay = readback.delayMs;
 
 function sub(id: string, status: string, over: any = {}) {
-  return { id, status, customer: "cus_1", items: { data: [{ price: { id: "price_op" }, current_period_end: 1_800_000_000 }] }, metadata: { user_id: user.id }, ...over };
+  return { id, status, customer: "cus_1", items: { data: [{ price: { id: "price_op" }, current_period_end: 1_800_000_000 }] }, metadata: { app: "force-field-console", user_id: user.id }, ...over };
 }
 const ev = (id: string, type: string, created: number, s: any) => ({ id, type, created, livemode: true, data: { object: s } });
 const fetchImpl = (async (u: any) => {
@@ -172,7 +172,7 @@ describe("MED b: a resume that failed to start is retried by the tick, bounded, 
 describe("LOW: hand-over candidates must belong to the customer and the user", () => {
   for (const [name, over] of [
     ["another customer", { customer: "cus_OTHER" }],
-    ["another user in the metadata", { metadata: { user_id: "someone-else" } }],
+    ["another user in the metadata", { metadata: { app: "force-field-console", user_id: "someone-else" } }],
   ] as const) {
     it(`a remembered subscription that Stripe returns under ${name} is not adopted: the cancellation suspends`, async () => {
       await payingOn("sub_A");
