@@ -3,7 +3,7 @@
 // which would change the forms the gateway must refuse.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import handler from "../netlify/functions/gateway.mts";
-import { freshStore } from "./helpers";
+import { freshStore, readyEstate } from "./helpers";
 import { createUser, type User } from "../src/lib/users";
 import { issueKey } from "../src/lib/keys";
 import { estateSecret, queueEstate, saveEstate } from "../src/lib/estates";
@@ -110,8 +110,6 @@ describe("gateway handler: a refused request never reaches fetch", () => {
   beforeEach(async () => {
     freshStore();
     Object.assign(process.env, FLY_ENV);
-    process.env.ESTATE_URL = "https://sandbox.example";
-    process.env.ESTATE_SHARED_SECRET = "sandbox-secret";
     user = await createUser("tenant@example.com", "sufficiently-long-pass");
     key = (await issueKey(user, "t")).plaintext;
     fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } }));
@@ -121,8 +119,6 @@ describe("gateway handler: a refused request never reaches fetch", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     for (const k of Object.keys(FLY_ENV)) delete process.env[k];
-    delete process.env.ESTATE_URL;
-    delete process.env.ESTATE_SHARED_SECRET;
   });
 
   it.each(REFUSED_PATHS)("400 bad_path for raw %s, with a valid key, and no outbound request", async (p) => {
@@ -133,6 +129,7 @@ describe("gateway handler: a refused request never reaches fetch", () => {
   });
 
   it("refuses the normalised form too (as a parsing runtime would pass it on) without calling fetch", async () => {
+    await readyEstate(user);
     // new Request() resolves encoded dot segments before the handler sees the path
     const res = await handler(new Request("https://force-field-console.netlify.app/api/v1/%2e%2e/xx@other.example/p", { headers: { "x-api-key": key } }), ctx);
     expect(res.status).toBe(400);
@@ -149,13 +146,14 @@ describe("gateway handler: a refused request never reaches fetch", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("still forwards a normal sandbox request, path and query unchanged, with the secret", async () => {
+  it("still forwards a normal request to the account's own estate, path and query unchanged, with the derived secret", async () => {
+    const e = await readyEstate(user);
     const res = await handler(new Request("https://force-field-console.netlify.app/api/v1/ledger/health?status=active&owner=a@b.example", { headers: { "x-api-key": key } }), ctx);
     expect(res.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("https://sandbox.example/ledger/health?status=active&owner=a@b.example");
-    expect(new Headers(init.headers).get("x-field-auth")).toBe("sandbox-secret");
+    expect(url).toBe(`https://${e.app}.fly.dev/ledger/health?status=active&owner=a@b.example`);
+    expect(new Headers(init.headers).get("x-field-auth")).toBe(estateSecret(e.app));
   });
 
   it("still forwards to a ready dedicated estate's own origin", async () => {
@@ -186,13 +184,14 @@ describe("gateway handler: a refused request never reaches fetch", () => {
 
 describe("gateway handler: only the allowlisted caller headers are forwarded", () => {
   let key: string;
+  let estate: Awaited<ReturnType<typeof readyEstate>>;
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
     freshStore();
-    process.env.ESTATE_URL = "https://sandbox.example";
-    process.env.ESTATE_SHARED_SECRET = "sandbox-secret";
+    Object.assign(process.env, FLY_ENV);
     const user = await createUser("headers@example.com", "sufficiently-long-pass");
+    estate = await readyEstate(user);
     key = (await issueKey(user, "t")).plaintext;
     fetchMock = vi.fn(async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
@@ -200,8 +199,7 @@ describe("gateway handler: only the allowlisted caller headers are forwarded", (
 
   afterEach(() => {
     vi.unstubAllGlobals();
-    delete process.env.ESTATE_URL;
-    delete process.env.ESTATE_SHARED_SECRET;
+    for (const k of Object.keys(FLY_ENV)) delete process.env[k];
   });
 
   const DROPPED = [
@@ -236,7 +234,7 @@ describe("gateway handler: only the allowlisted caller headers are forwarded", (
     expect(sent.get("x-field-token")).toBe("tok-123");
     expect(sent.get("x-field-action")).toBe("draft invoice");
     expect(sent.get("x-force-preset")).toBe("audit");
-    expect(sent.get("x-field-auth")).toBe("sandbox-secret");
+    expect(sent.get("x-field-auth")).toBe(estateSecret(estate.app));
     expect(sent.get("x-ff-tenant")).not.toBe("spoofed-tenant");
     for (const n of DROPPED) expect(sent.get(n), n).toBeNull();
     const names = [...sent.keys()].filter((n) => n.startsWith("x-field-") || n.startsWith("x-force-")).sort();

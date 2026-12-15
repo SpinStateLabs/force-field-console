@@ -20,7 +20,6 @@ const ctx = {} as any;
 const ENV = {
   STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov",
   FLY_API_TOKEN: "fo1_test", FLY_ORG_SLUG: "personal", FLY_ESTATE_IMAGE: "registry.fly.io/x:y", ESTATE_SECRET_MASTER: "master-0123456789",
-  ESTATE_URL: "https://sandbox.example", ESTATE_SHARED_SECRET: "sandbox-secret",
 };
 const INSTALL = "https://github.com/SpinStateLabs/Force-Field#install-the-marketplace";
 const DAY = 86_400;
@@ -227,7 +226,7 @@ describe("gateway: a paid account with no estate is never routed to the shared s
     const body = JSON.parse(text);
     expect(body.error.code).toBe(code);
     if (reason) expect(body.error.reason).toBe(reason);
-    expect(fetches).toEqual([]); // nothing reached ESTATE_URL (or any estate)
+    expect(fetches).toEqual([]); // nothing reached any estate
     expect(text).not.toMatch(/sandbox\.example|sandbox-secret|fly\.dev|x-field-auth|master-0123456789/);
   }
 
@@ -265,14 +264,14 @@ describe("gateway: a paid account with no estate is never routed to the shared s
     await expectRefusedNoLeak(503, "estate_not_ready", "awaiting_first_payment");
   });
 
-  it("a sandbox account is still routed to the shared sandbox (unchanged), for a route the sandbox serves", async () => {
+  it("a sandbox account with no estate is refused (403 no_estate_record); nothing is sent (C-W0-15: no shared route)", async () => {
     const key = (await issueKey((await getUserById(user.id))!, "k")).plaintext;
     const r = await gateway(new Request("http://portal.test/api/v1/ledger/health", { headers: { "x-api-key": key } }), ctx);
-    expect(r.status).toBe(200);
-    expect(fetches).toEqual(["https://sandbox.example/ledger/health"]);
-    const listed = await call(); // GET /registry/agents is dedicated-only since PR 31
+    expect(r.status).toBe(403);
+    expect((await r.json()).error.code).toBe("no_estate_record");
+    const listed = await call();
     expect(listed.status).toBe(403);
-    expect(fetches).toEqual(["https://sandbox.example/ledger/health"]);
+    expect(fetches).toEqual([]);
   });
 });
 

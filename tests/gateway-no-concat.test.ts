@@ -37,8 +37,6 @@ describe("gateway behaviour: the measured shapes still never reach another host"
 
   beforeEach(async () => {
     freshStore();
-    process.env.ESTATE_URL = "https://sandbox.example";
-    process.env.ESTATE_SHARED_SECRET = "sandbox-secret";
     user = await createUser("noconcat@example.com", "sufficiently-long-pass");
     key = (await issueKey(user, "t")).plaintext;
     fetchMock = vi.fn(async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
@@ -49,8 +47,6 @@ describe("gateway behaviour: the measured shapes still never reach another host"
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
-    delete process.env.ESTATE_URL;
-    delete process.env.ESTATE_SHARED_SECRET;
   });
 
   it.each(["/api/v1/%2e%2e/xx@other.example/p", "/api/v1/%2e%2e/xx.other.example/p", "/api/v1/x/%2e%2e/%2e%2e/yy:9/p", "/api/v1//other.example/x"])(
