@@ -1,0 +1,22 @@
+# Values reported by the first scan, each read in source: made up or a placeholder.
+# One fingerprint per line (commit:file:rule:line), each under its reason.
+# made-up session secret used by tests
+86d014c22e7e10fab2c34a764ea0e4e4c38948c0:tests/g2-equal-second.test.ts:generic-api-key:148
+# made-up token id used as a URL part in route tests
+a7ba70b75b8f59e712ed63f2b6dc874b35933622:tests/gateway-allowlist.test.ts:generic-api-key:18
+# made-up session secret used by tests
+26cf70e23ac5da40d78830d3b18d07f0cc21034c:tests/audit-defects-3.test.ts:generic-api-key:193
+# made-up session secret used by tests
+5e39f0e8ec2c246a1642dc218abf860c9bace052:tests/model/model-store.ts:generic-api-key:47
+# made-up Stripe test key; the test asserts it is never echoed
+f5eb54e396ed59cbf28ecdf8fe5ff506691d0a66:tests/health-guard-fields.test.ts:stripe-access-token:39
+# made-up session secret used by tests
+26cf70e23ac5da40d78830d3b18d07f0cc21034c:tests/audit-defects-2.test.ts:generic-api-key:295
+# made-up session secret used by tests
+f974b80c30745b08eae3b76a76e29c18fb666f41:tests/helpers.ts:generic-api-key:38
+# documentation placeholder in a curl example
+f974b80c30745b08eae3b76a76e29c18fb666f41:public/index.html:curl-auth-header:77
+# documentation placeholder in a curl example
+f974b80c30745b08eae3b76a76e29c18fb666f41:public/app.js:curl-auth-header:328
+# made-up session secret used by tests
+5e39f0e8ec2c246a1642dc218abf860c9bace052:tests/model/harness.ts:generic-api-key:44

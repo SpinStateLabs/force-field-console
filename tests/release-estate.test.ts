@@ -1,7 +1,7 @@
-// Owner release of a suspended dedicated estate back to the shared sandbox (src/lib/release.ts,
+// Owner release of a suspended dedicated estate (src/lib/release.ts,
 // POST /api/estate/release): every refusal condition changes nothing, a release deletes the record
 // behind an audit copy, a stale copy can never bring the record back, and the account's keys then
-// route to the sandbox.
+// are refused by the gateway (there is no shared route).
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import estateHandler from "../netlify/functions/estate.mts";
 import gatewayHandler from "../netlify/functions/gateway.mts";
@@ -17,9 +17,8 @@ import { EstateError, estateKey, estateSecret, getEstate, newAppName, queueEstat
 import { RELEASE_FLY_TIMEOUT_MS, RELEASE_QUIET_MS, billingBlocksRelease, releaseSuspendedEstate } from "../src/lib/release";
 
 const ctx = {} as any;
-const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 const FLY_ENV = { FLY_API_TOKEN: "fo1_test", FLY_ORG_SLUG: "personal", FLY_ESTATE_IMAGE: "registry.fly.io/x:y", ESTATE_SECRET_MASTER: "master-0123456789" };
-const SANDBOX_ENV = { ESTATE_URL: "https://sandbox.example", ESTATE_SHARED_SECRET: "sandbox-secret" };
 const QUEUED_AT = new Date("2026-10-01T00:00:00.000Z");
 const NOW = new Date("2026-11-11T12:00:00.000Z");
 
@@ -88,7 +87,7 @@ async function expectUntouched(before: Estate) {
 
 beforeEach(async () => {
   store = freshStore();
-  Object.assign(process.env, STRIPE_ENV, FLY_ENV, SANDBOX_ENV);
+  Object.assign(process.env, STRIPE_ENV, FLY_ENV);
   user = await createUser("release@example.com", "sufficiently-long-pass");
   await setBilling("canceled");
   await store.setJSON(markKey(), { at: "2026-11-01T00:00:00.000Z" });
@@ -97,7 +96,7 @@ beforeEach(async () => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
-  for (const k of [...Object.keys(STRIPE_ENV), ...Object.keys(FLY_ENV), ...Object.keys(SANDBOX_ENV)]) delete process.env[k];
+  for (const k of [...Object.keys(STRIPE_ENV), ...Object.keys(FLY_ENV)]) delete process.env[k];
 });
 
 describe("releaseSuspendedEstate: success", () => {
@@ -210,7 +209,7 @@ describe("releaseSuspendedEstate: refusals change nothing", () => {
     await expectUntouched(e);
   });
 
-  for (const status of ["active", "trialing", "past_due"]) {
+  for (const status of ["active", "past_due"]) {
     it(`409 while the subscription is ${status} (a granting status), even on the sandbox tier`, async () => {
       await setBilling(status, "sandbox", { price_unmatched: true });
       const e = await suspendedEstate();
@@ -415,7 +414,7 @@ describe("a released record cannot come back from a stale copy", () => {
 });
 
 describe("release against the Stripe webhook (same user lock)", () => {
-  const sub = (status: string) => ({ id: "sub_9", status, customer: "cus_1", items: { data: [{ price: { id: "price_op" }, current_period_end: 1_800_000_000 }] }, metadata: { user_id: user.id } });
+  const sub = (status: string) => ({ id: "sub_9", status, customer: "cus_1", items: { data: [{ price: { id: "price_op" }, current_period_end: 1_800_000_000 }] }, metadata: { app: "force-field-console", user_id: user.id } });
   const active = (id: string) => ({ id, livemode: true, type: "customer.subscription.updated", created: 1_800_000_000, data: { object: sub("active") } });
   const fetchImpl = (async () => new Response(JSON.stringify(sub("active")), { status: 200 })) as any;
   const deps = (fly: unknown) => ({ cfg: stripeConfig()!, fly: fly as any, fetchImpl });
@@ -527,7 +526,7 @@ describe("POST /api/estate/release and the gateway route afterwards", () => {
     await expectUntouched(e);
   });
 
-  it("the suspended account is refused by the gateway, released by its owner, and then reaches the shared sandbox with the same key", async () => {
+  it("the suspended account is refused by the gateway, released by its owner, and then refused again (no shared route) with the same key", async () => {
     const e = await suspendedEstate();
     const key = (await issueKey((await getUserById(user.id))!, "v4")).plaintext;
     const call = () => gatewayHandler(new Request("http://portal.test/api/v1/ledger/health?x=1", { headers: { "x-api-key": key, "x-field-agent-id": "svc-verifier" } }), ctx);
@@ -538,7 +537,7 @@ describe("POST /api/estate/release and the gateway route afterwards", () => {
 
     const res = await post(cookie);
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ released: true, estate: null, route: "sandbox" });
+    expect(await res.json()).toMatchObject({ released: true, estate: null });
     expect(seen.map((s) => s.url)).toEqual([`https://api.machines.dev/v1/apps/${e.app}`, `https://api.machines.dev/v1/apps?org_slug=${process.env.FLY_ORG_SLUG}`]); // GET app, then the org list (positive control)
 
     const status = await estateHandler(new Request("http://portal.test/api/estate", { headers: { cookie } }), ctx);
@@ -546,12 +545,8 @@ describe("POST /api/estate/release and the gateway route afterwards", () => {
 
     seen.length = 0;
     const after = await call();
-    expect(after.status).toBe(200);
-    expect(seen).toHaveLength(1);
-    expect(seen[0].url).toBe("https://sandbox.example/ledger/health?x=1");
-    expect(seen[0].headers.get("x-field-auth")).toBe("sandbox-secret");
-    expect(seen[0].headers.get("x-ff-tenant")).toBe(user.id);
-    expect(seen[0].headers.get("x-field-agent-id")).toBe("svc-verifier");
+    expect([after.status, await code(after)]).toEqual([403, "no_estate_record"]);
+    expect(seen).toEqual([]); // no request went to any origin: there is no shared route to fall back to
 
     const again = await post(cookie); // a second click: nothing left to release
     expect([again.status, await code(again)]).toEqual([404, "no_estate"]);
