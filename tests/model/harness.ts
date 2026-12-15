@@ -573,9 +573,8 @@ export class World {
       if (G) {
         if (!usr || usr.tier === "sandbox") this.violate("S4", "paying-user-sandbox-tier", state);
         if (!this.paidGranting(u)) {
-          // Granting but never paid (trial, or a failed first payment): tier yes, estate not required, and never the
-          // shared sandbox (it has no tenant isolation).
-          if (usr && resolveRoute(usr, e).kind === "sandbox") this.violate("L1", "unpaid-grant-on-shared-sandbox", state);
+          // Granting but never paid (trial, or a failed first payment): tier yes, estate not required. No shared route
+          // exists (C-W0-15), so there is nothing else to check here.
         } else if (!e) this.violate("L1", "paying-no-estate", state);
         else if (e.status === "error") this.violate("L4", "paying-estate-error:" + String(e.error ?? "").split(":")[0].slice(0, 40), state);
         else {

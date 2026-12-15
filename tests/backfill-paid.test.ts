@@ -12,7 +12,6 @@ import { applyBackfill, planBackfill, selectFirstTierPayment } from "../src/lib/
 
 const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PRICE_PACK: "price_pack" };
 const FLY_ENV = { FLY_API_TOKEN: "fo1_test", FLY_ORG_SLUG: "personal", FLY_ESTATE_IMAGE: "registry.fly.io/x:new", ESTATE_SECRET_MASTER: "master-0123456789" };
-const SANDBOX_ENV = { ESTATE_URL: "https://sandbox.example", ESTATE_SHARED_SECRET: "sandbox-secret" };
 const NOW = new Date("2026-11-22T06:00:00.000Z");
 let store: MemStore;
 let user: User;
@@ -50,14 +49,14 @@ function stripe(subs: Record<string, any>, invoices: Record<string, any[]>, opts
 
 beforeEach(async () => {
   store = freshStore();
-  Object.assign(process.env, STRIPE_ENV, FLY_ENV, SANDBOX_ENV);
+  Object.assign(process.env, STRIPE_ENV, FLY_ENV);
   readback.delayMs = 3;
   user = await createUser("backfill@example.com", "sufficiently-long-pass");
   fly = new ModelFly();
 });
 afterEach(() => {
   readback.delayMs = origDelay;
-  for (const k of [...Object.keys(STRIPE_ENV), ...Object.keys(FLY_ENV), ...Object.keys(SANDBOX_ENV)]) delete process.env[k];
+  for (const k of [...Object.keys(STRIPE_ENV), ...Object.keys(FLY_ENV)]) delete process.env[k];
 });
 
 async function payingOn(subId = "sub_1", status = "active") {
