@@ -9,8 +9,11 @@ import { createUser, getUserById, type User } from "../src/lib/users";
 import { signPayload } from "../src/lib/stripe";
 import { STALE_CLAIM_MS, alreadyProcessed, claimEvent } from "../src/lib/billing";
 
+// billing actions and test events in these tests need the test setting (src/lib/stripe.ts)
+process.env.STRIPE_TEST_CHECKOUT = "true";
+
 const ctx = {} as any;
-const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 
 function sub(userId: string) {
   return {
@@ -18,7 +21,7 @@ function sub(userId: string) {
     status: "active",
     customer: "cus_1",
     items: { data: [{ price: { id: "price_op" }, current_period_end: 1_800_000_000 }] },
-    metadata: { user_id: userId },
+    metadata: { app: "force-field-console", user_id: userId },
   };
 }
 

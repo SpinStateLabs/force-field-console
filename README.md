@@ -16,7 +16,7 @@ with path prefixes such as `/registry`, `/ledger`, `/delegation`, `/sentinel`, `
 `/governor`, `/replay`, `/gateway`, `/federation`, `/lifecycle`, `/attest`, `/crosswalk`).
 
 Every capability is **configuration-gated and reports itself honestly**: `/api/health` exposes
-`estate_attached`, `billing_configured` and `provisioning_configured` (plus, since 0.2.3,
+`billing_configured` and `provisioning_configured` (plus, since 0.2.3,
 `stripe_mode` = `test` | `live` | `null` from the Stripe key prefix only, and
 `test_mode_provisioning`, true only when `STRIPE_TEST_MODE_PROVISIONING` is exactly `true`); an endpoint whose
 configuration is absent answers `501` with a named error code, and the landing page renders its
@@ -26,7 +26,7 @@ pricing note from those flags (see "Honest state of this deployment" below).
 
 | Tier | Requests/min | Requests/day | Price (USD/mo) | Estate |
 | --- | --- | --- | --- | --- |
-| Sandbox | 10 | 200 | 0 | shared sandbox estate (may be wiped) |
+| Sandbox | 10 | 200 | 0 | none: the gateway refuses the key (`403 no_estate_record`) until the account has a ready dedicated estate |
 | Operator | 60 | 5,000 | 49 | dedicated estate on Fly.io |
 | Estate | 300 | 50,000 | 249 | dedicated estate on Fly.io |
 
@@ -57,8 +57,6 @@ netlify dev
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `SESSION_SECRET` | Yes | HMAC secret for HS256 session JWTs. Auth endpoints fail without it. |
-| `ESTATE_URL` | No | Origin of the shared sandbox estate. Unset = the gateway returns `503 estate_not_attached` for sandbox accounts. |
-| `ESTATE_SHARED_SECRET` | No | Sent to the sandbox estate as `x-field-auth` on proxied requests, when set. |
 | `STRIPE_SECRET_KEY` | For billing | Stripe secret key. Billing is configured only when all four `STRIPE_*` variables are set. |
 | `STRIPE_WEBHOOK_SECRET` | For billing | Signing secret of the `/api/billing/webhook` endpoint (`whsec_…`). |
 | `STRIPE_PRICE_OPERATOR` | For billing | Stripe Price id billed for Operator. |
@@ -85,8 +83,7 @@ netlify dev
   (`CONTEXT` is a build-time variable and is not set for functions at runtime);
   `/api/health` reports `store_scope`, which must read `site` on the production URL.
 - Set `SESSION_SECRET` in the Netlify environment before the first deploy. Add
-  `ESTATE_URL` (and `ESTATE_SHARED_SECRET`) when a sandbox estate is ready to attach, the
-  `STRIPE_*` variables to sell the paid tiers, and the `FLY_*` + `ESTATE_SECRET_MASTER`
+  the `STRIPE_*` variables to sell the paid tiers, and the `FLY_*` + `ESTATE_SECRET_MASTER`
   variables to provision estates automatically. Each group lights up on its own.
 
 ## Architecture
@@ -111,22 +108,22 @@ Browser ── static pages (public/, Netlify CDN)
    └─ x-api-key ───────> Netlify Function: /api/v1/*  (gateway)
                                             │  auth + rate limit, then route:
                                             ├─ ready dedicated estate ─> https://ff-est-<hex>.fly.dev (derived secret)
-                                            └─ sandbox account ────────> ESTATE_URL (ESTATE_SHARED_SECRET)
+                                            └─ anything else ──────────> refused (no shared route; 403 / 503)
                           Engine estate: single origin, path-prefixed services, guarded by x-field-auth
 ```
 
 The gateway forwards only the routes the customer docs promise (`ALLOWED_ROUTES` in
-`src/lib/upstream.ts`; the table is in `docs/estate-quickstart.md`, "Which calls the console forwards"):
-on the shared sandbox only `POST /sentinel/check`, `GET /gateway/presets[/<name>]` and `GET /ledger/health`
-(anything else documented answers `403 not_on_sandbox`); on a ready dedicated estate the full documented set.
-Any other path answers `404`, a documented path with another method `405`. It forwards method, body,
-`content-type`, `accept` and four caller headers (`x-field-agent-id`, `x-field-token`, `x-field-action`,
-`x-force-preset`); it sets `x-field-auth` (the estate's secret) and `x-ff-tenant` (the caller's user id)
-itself, and never forwards client cookies, `Authorization`, `x-api-key` or any other `x-field-*` /
-`x-force-*` header. It never follows a redirect from the estate (a 3xx becomes `502`). A provisioning estate answers `503 estate_provisioning`, a
-suspended one `403 estate_suspended`, a failed one `503 estate_error` — never a silent fall
-back to the sandbox, which would mix a tenant's data. The one way back to the sandbox is explicit:
-the owner releases a suspended estate (`POST /api/estate/release`, see "Dedicated estates" below).
+`src/lib/upstream.ts`; the table is in `docs/estate-quickstart.md`, "Which calls the console forwards"), and only
+to the caller's own ready dedicated estate. Any other path answers `404`, a documented path with another method `405`.
+It forwards method, body, `content-type`, `accept` and four caller headers (`x-field-agent-id`, `x-field-token`,
+`x-field-action`, `x-force-preset`); it sets `x-field-auth` (the estate's secret) and `x-ff-tenant` (the caller's user
+id) itself, overriding any caller value, and never forwards client cookies, `Authorization`, `x-api-key` or any other
+`x-field-*` / `x-force-*` header. It never follows a redirect from the estate (a 3xx becomes `502`). A provisioning
+estate answers `503 estate_provisioning`, a suspended one `403 estate_suspended`, a failed one `503 estate_error`, a
+queued one (`pending_manual`) `503 estate_pending`, an account with no estate record (or a record naming an internal
+`ff-int-*` estate) `403 no_estate_record` — there is no shared route and no fall back to one (C-W0-15): a request is
+routed to the caller's own ready estate or refused. The owner can release a suspended estate
+(`POST /api/estate/release`, see "Dedicated estates" below); the account's keys are then refused.
 A paying customer's provisioning that fails `MAX_ATTEMPTS` (6) times logs one `ALERT provision_failed`
 line, `/api/health` shows `provision_failed: true` (counted by the tick for paying users only), and the
 tick retries it automatically up to 3 times, 1 h / 2 h / 4 h after each failure (audit H2). After that only
@@ -220,7 +217,7 @@ fingerprint must equal the one generated at bootstrap) → `ready`.
 - A subscription that stops granting suspends the estate: the machine is stopped, the volume
   is kept. Reactivation starts it again. Destroying an estate (its Fly app, machine and volume) is
   a manual operator action; the console never deletes anything on Fly.
-- **Release back to the sandbox.** A suspended estate keeps its account refused (`403
+- **Release a suspended estate.** A suspended estate keeps its account refused (`403
   estate_suspended`) for as long as its record exists. The signed-in owner can release their own
   suspended estate from the dashboard (`POST /api/estate/release` with `{"confirm":"release"}`; the
   target is always the session's account). It is refused, and nothing changes, unless all of these
@@ -232,7 +229,7 @@ fingerprint must equal the one generated at bootstrap) → `ready`.
   configured or not answering is a refusal: `501` / `502`). A release writes an audit copy of the
   record to `released_estates/<user id>/<created_at>` (no secrets are on the record), deletes
   `estates/<user id>`, drops the account's config-write mark and logs `estate released`. The
-  account's keys then reach the shared sandbox again. The dedicated estate's data is not carried
+  account's keys are then refused (`403 no_estate_record`): there is no shared route. The dedicated estate's data is not carried
   over. The audit copy is also a tombstone: a stale copy of the released record can never re-create
   it (`409 estate_released`) nor overwrite a record queued after it (`409 estate_replaced`); a
   later granting subscription queues a new record and provisions a fresh estate. Suspension keeps
@@ -241,7 +238,7 @@ fingerprint must equal the one generated at bootstrap) → `ready`.
 - Customer-facing usage (register an agent, mint a token, a governed LLM call, an attestation
   pack, off-box verification): [docs/estate-quickstart.md](docs/estate-quickstart.md).
 - Unconfigured: estate mutations answer `501 provisioning_not_configured`; a paid account is
-  recorded as `pending_manual` (provisioned by hand) and its keys keep reaching the sandbox.
+  recorded as `pending_manual` (provisioned by hand) and its keys are refused (`503 estate_pending`) until it is provisioned.
 
 ### Runbook: a paying customer's provisioning failed (audit H2)
 
@@ -356,8 +353,8 @@ verified, not what a mature SaaS would do.
 - **No email verification.** Any address matching a basic format check can register.
 - **Sessions are not server-revocable.** Session JWTs are stateless; logout clears the
   cookie but an already-issued token remains valid until its 7-day expiry.
-- **The sandbox estate is shared and may be wiped.** Do not store anything you need to
-  keep in the sandbox estate.
+- **There is no shared estate.** The Sandbox tier has no engine behind it: the gateway refuses its
+  keys until the account has a ready dedicated estate of its own.
 - **No streaming through the gateway.** Upstream responses are buffered; requests time
   out at 30 seconds.
 - **One container per estate.** As on the public sandbox, every process in a customer estate

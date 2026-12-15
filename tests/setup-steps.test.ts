@@ -259,10 +259,11 @@ describe("review fixes", () => {
     }
     expect(stepStatus("boundaries", est({ resume_pending: { failed: false } })).text).toMatch(/resume pending/);
   });
-  it("pending_manual says commands go to the shared sandbox, not the account's estate", () => {
+  it("pending_manual says the gateway refuses the key until the estate is provisioned (no shared estate)", () => {
     const s = stepStatus("estate-ready", est({ status: "pending_manual" }));
     expect(s.kind).toBe("warn");
-    expect(s.text).toMatch(/shared sandbox/i);
+    expect(s.text).toMatch(/refuses your API key/i);
+    expect(s.text).not.toMatch(/sandbox/i);
     expect(s.text).not.toMatch(/becomes available once it is ready/);
   });
   it("the health line says when it was checked", () => {

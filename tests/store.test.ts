@@ -8,14 +8,30 @@ const setJSON = vi.fn(async (_key: string, _value: unknown, _opts?: any) => ({ m
 const getWithMetadata = vi.fn(async (_key: string, _opts?: any): Promise<any> => ({ data: { a: 1 }, etag: "etag-1", metadata: {} }));
 const fake = { get: vi.fn(async () => null), getWithMetadata, setJSON, delete: vi.fn(async () => undefined), list: vi.fn(async () => ({ blobs: [], directories: [] })) };
 
+// A conditional write is believed only by the status of its request (tests/storage-fail-closed.test.ts), so the
+// stand-in sends one through the store's own `fetch`: 200 when it reports the write, 412 when it refuses it.
+function openFake(opts: any) {
+  if (!opts.fetch) return fake;
+  return {
+    ...fake,
+    setJSON: async (key: string, value: unknown, options?: any) => {
+      const result = await setJSON(key, value, options);
+      vi.stubGlobal("fetch", async () => new Response(null, { status: result.modified ? 200 : 412 }));
+      await opts.fetch("http://blobs.test/" + key, { method: "PUT", headers: { "if-none-match": "*" } });
+      vi.unstubAllGlobals();
+      return result;
+    },
+  };
+}
+
 vi.mock("@netlify/blobs", () => ({
   getStore: (opts: any) => {
-    opened.push({ fn: "getStore", opts });
-    return fake;
+    if (!opts.fetch) opened.push({ fn: "getStore", opts });
+    return openFake(opts);
   },
   getDeployStore: (opts: any) => {
-    opened.push({ fn: "getDeployStore", opts });
-    return fake;
+    if (!opts.fetch) opened.push({ fn: "getDeployStore", opts });
+    return openFake(opts);
   },
 }));
 
