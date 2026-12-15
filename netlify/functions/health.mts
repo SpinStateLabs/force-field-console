@@ -73,7 +73,6 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       provision_failed: provisionFailed,
       unmatched_price: unmatchedPrice,
       unmatched_events: unmatchedEvents,
-      estate_attached: Boolean(env("ESTATE_URL")),
       billing_configured: billingCfg !== null,
       // A Stripe price id is configured for both tiers (it maps to no tier until STRIPE_PRICE_* is fixed); null when billing is not configured.
       price_config_shared: billingCfg ? sharedPriceIds(billingCfg).length > 0 : null,

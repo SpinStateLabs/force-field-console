@@ -3,7 +3,7 @@
 // reason code and nothing else.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import handler from "../netlify/functions/gateway.mts";
-import { freshStore } from "./helpers";
+import { freshStore, readyEstate } from "./helpers";
 import { createUser, type User } from "../src/lib/users";
 import { issueKey } from "../src/lib/keys";
 import { queueEstate, saveEstate } from "../src/lib/estates";
@@ -87,8 +87,6 @@ describe("gateway handler: hardening", () => {
   beforeEach(async () => {
     freshStore();
     Object.assign(process.env, FLY_ENV);
-    process.env.ESTATE_URL = "https://sandbox.example";
-    process.env.ESTATE_SHARED_SECRET = "sandbox-secret";
     user = await createUser("hardening@example.com", "sufficiently-long-pass");
     key = (await issueKey(user, "t")).plaintext;
     fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } }));
@@ -100,11 +98,10 @@ describe("gateway handler: hardening", () => {
     vi.unstubAllGlobals();
     warn.mockRestore();
     for (const k of Object.keys(FLY_ENV)) delete process.env[k];
-    delete process.env.ESTATE_URL;
-    delete process.env.ESTATE_SHARED_SECRET;
   });
 
   it("sends with redirect: manual", async () => {
+    await readyEstate(user);
     const res = await handler(new Request(SITE + "/api/v1/ledger/health", { headers: { "x-api-key": key } }), ctx);
     expect(res.status).toBe(200);
     const init = (fetchMock.mock.calls[0] as [string, RequestInit])[1];
@@ -112,6 +109,7 @@ describe("gateway handler: hardening", () => {
   });
 
   it.each([301, 302, 303, 307, 308, 300, 399])("maps an upstream %i to a fixed 502 with no Location and no upstream body", async (status) => {
+    await readyEstate(user);
     fetchMock.mockImplementation(async () => new Response("upstream body", { status, headers: { location: "https://other.example/x", "content-type": "text/plain" } }));
     const res = await handler(new Request(SITE + "/api/v1/sentinel/check", { method: "POST", headers: { "x-api-key": key, "content-type": "application/json" }, body: "{}" }), ctx);
     expect(res.status).toBe(502);
@@ -123,6 +121,7 @@ describe("gateway handler: hardening", () => {
   });
 
   it("maps an opaque redirect response to the same 502", async () => {
+    await readyEstate(user);
     const opaque = { status: 0, type: "opaqueredirect", headers: new Headers(), body: null, arrayBuffer: async () => new ArrayBuffer(0) };
     fetchMock.mockImplementation(async () => opaque as unknown as Response);
     const res = await handler(new Request(SITE + "/api/v1/ledger/health", { headers: { "x-api-key": key } }), ctx);
@@ -130,12 +129,11 @@ describe("gateway handler: hardening", () => {
     expect((await res.json()).error.code).toBe("upstream_redirect");
   });
 
-  it("refuses an http sandbox base that is not loopback, before sending", async () => {
-    process.env.ESTATE_URL = "http://sandbox.example";
+  it("an account with no estate record is refused 403 and nothing is sent (there is no shared base to fall back to)", async () => {
     const res = await handler(new Request(SITE + "/api/v1/ledger/health", { headers: { "x-api-key": key } }), ctx);
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(403);
+    expect((await res.json()).error.code).toBe("no_estate_record");
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith(JSON.stringify({ gateway_refusal: "target_outside_base" }));
   });
 
   it("dedicated route: a stored url that is not estateOrigin(app) sends nothing", async () => {
@@ -179,10 +177,11 @@ describe("gateway handler: hardening", () => {
     expect(warn).toHaveBeenCalledTimes(1);
     const line = String(warn.mock.calls[0][0]);
     expect(line).toBe(JSON.stringify({ gateway_refusal: "encoded_slash" }));
-    for (const s of ["registry", "agents", "%2F", key, secretish, "sandbox-secret"]) expect(line).not.toContain(s);
+    for (const s of ["registry", "agents", "%2F", key, secretish, FLY_ENV.ESTATE_SECRET_MASTER]) expect(line).not.toContain(s);
   });
 
   it("a normal request logs nothing", async () => {
+    await readyEstate(user);
     const res = await handler(new Request(SITE + "/api/v1/ledger/health?limit=5", { headers: { "x-api-key": key } }), ctx);
     expect(res.status).toBe(200);
     expect(warn).not.toHaveBeenCalled();
