@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import handler from "../netlify/functions/gateway.mts";
-import { freshStore } from "./helpers";
+import { freshStore, readyEstate } from "./helpers";
 import { createUser, type User } from "../src/lib/users";
 import { issueKey, revokeKey } from "../src/lib/keys";
 import { TIERS } from "../src/lib/tiers";
+import { estateSecret } from "../src/lib/estates";
+import { estateOrigin } from "../src/lib/fly";
 
 const ctx = {} as any; // Netlify Context — unused by the gateway in tests
 
@@ -28,8 +30,7 @@ describe("gateway", () => {
 
   beforeEach(async () => {
     freshStore();
-    delete process.env.ESTATE_URL;
-    delete process.env.ESTATE_SHARED_SECRET;
+    process.env.ESTATE_SECRET_MASTER = "master-0123456789";
     user = await createUser("gateway@example.com", "sufficiently-long-pass");
     const issued = await issueKey(user, "gateway-test");
     plaintext = issued.plaintext;
@@ -39,8 +40,7 @@ describe("gateway", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
-    delete process.env.ESTATE_URL;
-    delete process.env.ESTATE_SHARED_SECRET;
+    delete process.env.ESTATE_SECRET_MASTER;
   });
 
   it("401 missing_key when no x-api-key header is sent", async () => {
@@ -75,21 +75,23 @@ describe("gateway", () => {
     expect(body.error.code).toBe("revoked_key");
   });
 
-  it("503 estate_not_attached when ESTATE_URL is unset", async () => {
+  it("403 no_estate_record for an account with no estate record, and nothing is sent upstream", async () => {
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
     const res = await handler(
       new Request("http://portal.test/api/v1/registry/agents", {
         headers: { "x-api-key": plaintext },
       }),
       ctx
     );
-    expect(res.status).toBe(503);
+    expect(res.status).toBe(403);
     const body = await res.json();
-    expect(body.error.code).toBe("estate_not_attached");
+    expect(body.error.code).toBe("no_estate_record");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("proxies to ESTATE_URL with stripped path, estate headers, and no client credentials", async () => {
-    process.env.ESTATE_URL = "https://estate.test";
-    process.env.ESTATE_SHARED_SECRET = "shared-secret-test";
+  it("proxies to the account's own estate with stripped path, estate headers, and no client credentials", async () => {
+    const estate = await readyEstate(user);
 
     const calls: { url: string; headers: Headers }[] = [];
     vi.stubGlobal(
@@ -128,8 +130,8 @@ describe("gateway", () => {
 
     expect(calls).toHaveLength(1);
     // /api/v1 stripped; search preserved.
-    expect(calls[0].url).toBe("https://estate.test/ledger/health?limit=5");
-    expect(calls[0].headers.get("x-field-auth")).toBe("shared-secret-test");
+    expect(calls[0].url).toBe(estateOrigin(estate.app) + "/ledger/health?limit=5");
+    expect(calls[0].headers.get("x-field-auth")).toBe(estateSecret(estate.app));
     expect(calls[0].headers.get("x-ff-tenant")).toBe(user.id);
     expect(calls[0].headers.get("x-field-agent-id")).toBe("invoice-bot");
     expect(calls[0].headers.get("x-field-token")).toBe("tok-123");
@@ -142,7 +144,7 @@ describe("gateway", () => {
   });
 
   it("429 with Retry-After once the minute budget is exhausted", async () => {
-    process.env.ESTATE_URL = "https://estate.test";
+    await readyEstate(user);
     vi.stubGlobal(
       "fetch",
       vi.fn(

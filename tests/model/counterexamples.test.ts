@@ -70,7 +70,7 @@ describe("lifecycle counterexamples (guards for the CX1-CX6 fixes)", () => {
   it("unknown-user-before-pointer: a granting no-metadata subscription delivered first is dropped", async () => {
     await expectClean(sc(["new"], [
       { k: "stripe", op: { k: "newsub", u: 0, sub: 1, price: "op", status: "incomplete", meta: true }, gap: 1500 },
-      { k: "stripe", op: { k: "newsub", u: 0, sub: 3, price: "op", status: "trialing", meta: false }, gap: 1500 },
+      { k: "stripe", op: { k: "newsub", u: 0, sub: 3, price: "op", status: "active", meta: false }, gap: 1500 },
       { k: "deliver", ev: 1, gap: 30_000, limitMs: 60_000, crashAt: null },
       { k: "deliver", ev: 0, gap: 30_000, limitMs: 60_000, crashAt: null },
     ]));
