@@ -1,6 +1,6 @@
 // Rule: the gateway forwards only the routes the console documents to customers (src/lib/upstream.ts ALLOWED_ROUTES),
-// with their documented method; routes that read or write across tenants only to a dedicated estate. Everything else
-// is refused before the perimeter secret is attached, and nothing is sent upstream.
+// with their documented method, and only to the caller's own dedicated estate (no shared route exists: C-W0-15).
+// Everything else is refused before the perimeter secret is attached, and nothing is sent upstream.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -17,20 +17,20 @@ const FLY_ENV = { FLY_API_TOKEN: "fo1_test", FLY_ORG_SLUG: "personal", FLY_ESTAT
 const SITE = "https://force-field-console.netlify.app";
 const TOKEN = "123e4567-e89b-42d3-a456-426614174000";
 
-// [method, path after /api/v1 (query allowed), allowed on the shared sandbox]
-const DOCUMENTED: [string, string, boolean][] = [
-  ["POST", "/registry/agents", false],
-  ["GET", "/registry/agents", false],
-  ["POST", "/delegation/tokens", false],
-  ["POST", `/delegation/tokens/${TOKEN}/revoke`, false],
-  ["POST", "/sentinel/check", true],
-  ["POST", "/gateway/v1/messages", false], // spends on the estate's model key: dedicated only
-  ["GET", "/gateway/presets", true],
-  ["GET", "/gateway/presets/audit", true],
-  ["GET", "/attest/pack?period=2026-Q3", false],
-  ["GET", "/attest/pack.html?period=2026-Q3", false],
-  ["GET", "/ledger/health", true],
-  ["GET", "/lifecycle/findings", false],
+// [method, path after /api/v1 (query allowed)]
+const DOCUMENTED: [string, string][] = [
+  ["POST", "/registry/agents"],
+  ["GET", "/registry/agents"],
+  ["POST", "/delegation/tokens"],
+  ["POST", `/delegation/tokens/${TOKEN}/revoke`],
+  ["POST", "/sentinel/check"],
+  ["POST", "/gateway/v1/messages"],
+  ["GET", "/gateway/presets"],
+  ["GET", "/gateway/presets/audit"],
+  ["GET", "/attest/pack?period=2026-Q3"],
+  ["GET", "/attest/pack.html?period=2026-Q3"],
+  ["GET", "/ledger/health"],
+  ["GET", "/lifecycle/findings"],
 ];
 
 // Families that must never be reachable through the console, on any estate.
@@ -153,26 +153,16 @@ describe("ALLOWED_ROUTES: every entry cites the console document that promises i
 });
 
 describe("routeDecision (pure)", () => {
-  it.each(DOCUMENTED)("%s %s is allowed on a dedicated estate", (method, path) => {
-    expect(routeDecision(method, path.split("?")[0], "estate")).toEqual({ ok: true });
+  it.each(DOCUMENTED)("%s %s is allowed", (method, path) => {
+    expect(routeDecision(method, path.split("?")[0])).toEqual({ ok: true });
   });
 
-  it.each(DOCUMENTED)("%s %s on the shared sandbox follows its sandbox flag (%s)", (method, path, sandbox) => {
-    const d = routeDecision(method, path.split("?")[0], "sandbox");
-    if (sandbox) expect(d).toEqual({ ok: true });
-    else expect(d).toMatchObject({ ok: false, reason: "not_on_sandbox", status: 403 });
-  });
-
-  it.each(EXCLUDED)("%s %s is not a route (404) on either estate", (method, path) => {
-    for (const kind of ["estate", "sandbox"] as const) {
-      expect(routeDecision(method, path, kind)).toMatchObject({ ok: false, reason: "path_not_allowed", status: 404 });
-    }
+  it.each(EXCLUDED)("%s %s is not a route (404)", (method, path) => {
+    expect(routeDecision(method, path)).toMatchObject({ ok: false, reason: "path_not_allowed", status: 404 });
   });
 
   it.each(WRONG_METHOD)("%s %s: the path is allowed but not this method (405)", (method, path) => {
-    for (const kind of ["estate", "sandbox"] as const) {
-      expect(routeDecision(method, path, kind)).toMatchObject({ ok: false, reason: "method_not_allowed", status: 405 });
-    }
+    expect(routeDecision(method, path)).toMatchObject({ ok: false, reason: "method_not_allowed", status: 405 });
   });
 });
 
@@ -194,8 +184,6 @@ describe("gateway handler: the allowlist decides before anything is sent", () =>
   beforeEach(async () => {
     freshStore();
     Object.assign(process.env, FLY_ENV);
-    process.env.ESTATE_URL = "https://sandbox.example";
-    process.env.ESTATE_SHARED_SECRET = "sandbox-secret";
     user = await createUser("allowlist@example.com", "sufficiently-long-pass");
     key = (await issueKey(user, "t")).plaintext;
     fetchMock = vi.fn(async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
@@ -207,8 +195,6 @@ describe("gateway handler: the allowlist decides before anything is sent", () =>
     vi.unstubAllGlobals();
     warn.mockRestore();
     for (const k of Object.keys(FLY_ENV)) delete process.env[k];
-    delete process.env.ESTATE_URL;
-    delete process.env.ESTATE_SHARED_SECRET;
   });
 
   it.each(DOCUMENTED)("dedicated estate: %s %s is forwarded to the estate, path and query unchanged", async (method, path) => {
@@ -221,17 +207,11 @@ describe("gateway handler: the allowlist decides before anything is sent", () =>
     expect(init.method).toBe(method);
   });
 
-  it.each(DOCUMENTED)("shared sandbox: %s %s is forwarded only when allowed there (%s)", async (method, path, sandbox) => {
+  it.each(DOCUMENTED)("no estate record: %s %s is refused 403 no_estate_record and sends nothing", async (method, path) => {
     const res = await handler(req(method, path, key), ctx);
-    if (sandbox) {
-      expect(res.status).toBe(200);
-      expect((fetchMock.mock.calls[0] as [string])[0]).toBe("https://sandbox.example" + path);
-    } else {
-      expect(res.status).toBe(403);
-      expect(await res.json()).toEqual({ error: { code: "not_on_sandbox", message: "This route needs a dedicated estate; it is not available on the shared sandbox." } });
-      expect(fetchMock).not.toHaveBeenCalled();
-      expect(warn).toHaveBeenCalledWith(JSON.stringify({ gateway_refusal: "not_on_sandbox" }));
-    }
+    expect(res.status).toBe(403);
+    expect((await res.json()).error.code).toBe("no_estate_record");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it.each(EXCLUDED)("dedicated estate: %s %s answers 404 with a fixed body and sends nothing", async (method, path) => {
@@ -243,9 +223,9 @@ describe("gateway handler: the allowlist decides before anything is sent", () =>
     expect(warn).toHaveBeenCalledWith(JSON.stringify({ gateway_refusal: "path_not_allowed" }));
   });
 
-  it.each(EXCLUDED)("shared sandbox: %s %s answers 404 and sends nothing", async (method, path) => {
+  it.each(EXCLUDED)("no estate record: %s %s is refused and sends nothing", async (method, path) => {
     const res = await handler(req(method, path, key), ctx);
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(403);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

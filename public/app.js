@@ -470,7 +470,7 @@ function renderEstate(e, configured) {
   setError($("estate-error"), e.status === "error" && e.error ? e.error : "");
   if (e.status === "error") show($("estate-retry")); else hide($("estate-retry"));
 
-  // Release back to the shared sandbox: offered only for a settled suspension (the server checks billing and
+  // Release a suspended estate (its keys are then refused): offered only for a settled suspension (the server checks billing and
   // Fly itself and refuses otherwise). Any re-render closes an open confirmation.
   hide($("estate-release-confirm"));
   if (e.status === "suspended" && !e.suspend_pending && !e.resume_pending) show($("estate-release")); else hide($("estate-release"));
@@ -719,12 +719,12 @@ async function checkHealth() {
     if (own) {
       chip.className = "chip chip-ok";
       chip.textContent = "dedicated estate ready";
-    } else if (res.data.estate_attached) {
-      chip.className = "chip chip-ok";
-      chip.textContent = "sandbox estate attached";
+    } else if (currentMe && currentMe.estate && currentMe.estate.status === "provisioning") {
+      chip.className = "chip chip-warn";
+      chip.textContent = "dedicated estate provisioning";
     } else {
       chip.className = "chip chip-warn";
-      chip.textContent = "sandbox estate not attached yet";
+      chip.textContent = "no dedicated estate yet";
     }
   } else {
     chip.className = "chip chip-err";
