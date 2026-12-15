@@ -35,22 +35,12 @@ export type RefusalCode =
   | "target_outside_base"
   | "upstream_redirect"
   | "path_not_allowed"
-  | "method_not_allowed"
-  | "not_on_sandbox";
-
-/** Which estate a request is routed to: the customer's own dedicated estate, or the shared sandbox. */
-export type RouteKind = "estate" | "sandbox";
+  | "method_not_allowed";
 
 /** A route the console forwards: method, a fully anchored pattern for the path after /api/v1, where it is promised. */
 export type AllowedRoute = {
   method: "GET" | "POST";
   pattern: RegExp;
-  /**
-   * Allowed on the shared sandbox too. False for a route that reads or writes across tenants on a shared estate, or
-   * that spends on the estate's model key (the shared sandbox has no tenant separation of its own: the estate does not
-   * read x-ff-tenant).
-   */
-  sandbox: boolean;
   docs: string;
 };
 
@@ -64,27 +54,26 @@ const PRESET_NAME = "[a-z][a-z0-9_-]{0,31}";
  * ledger's, and every operator route.
  */
 export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
-  { method: "POST", pattern: /^\/registry\/agents$/, sandbox: false, docs: "docs/estate-quickstart.md:37; public/setup-steps.js:148" },
-  { method: "GET", pattern: /^\/registry\/agents$/, sandbox: false, docs: "docs/estate-quickstart.md:106; public/setup-steps.js:293" },
-  { method: "POST", pattern: /^\/delegation\/tokens$/, sandbox: false, docs: "docs/estate-quickstart.md:51; public/setup-steps.js:176" },
-  { method: "POST", pattern: /^\/sentinel\/check$/, sandbox: true, docs: "docs/estate-quickstart.md:62; public/setup-steps.js:200; public/app.js:743; public/index.html:80" },
-  { method: "POST", pattern: /^\/gateway\/v1\/messages$/, sandbox: false, docs: "docs/estate-quickstart.md:76; public/setup-steps.js:229" },
-  { method: "GET", pattern: /^\/gateway\/presets$/, sandbox: true, docs: "docs/estate-quickstart.md:82 (x-force-preset selects a FORCE preset)" },
-  { method: "GET", pattern: new RegExp("^/gateway/presets/" + PRESET_NAME + "$"), sandbox: true, docs: "docs/estate-quickstart.md:82" },
-  { method: "GET", pattern: /^\/attest\/pack$/, sandbox: false, docs: "docs/estate-quickstart.md:88; public/setup-steps.js:257" },
-  { method: "GET", pattern: /^\/attest\/pack\.html$/, sandbox: false, docs: "docs/estate-quickstart.md:89; public/setup-steps.js:257" },
-  { method: "GET", pattern: /^\/ledger\/health$/, sandbox: true, docs: "docs/estate-quickstart.md:105; public/setup-steps.js:293" },
-  { method: "GET", pattern: /^\/lifecycle\/findings$/, sandbox: false, docs: "docs/estate-quickstart.md:107; public/setup-steps.js:293" },
+  { method: "POST", pattern: /^\/registry\/agents$/, docs: "docs/estate-quickstart.md:37; public/setup-steps.js:148" },
+  { method: "GET", pattern: /^\/registry\/agents$/, docs: "docs/estate-quickstart.md:106; public/setup-steps.js:293" },
+  { method: "POST", pattern: /^\/delegation\/tokens$/, docs: "docs/estate-quickstart.md:51; public/setup-steps.js:176" },
+  { method: "POST", pattern: /^\/sentinel\/check$/, docs: "docs/estate-quickstart.md:62; public/setup-steps.js:200; public/app.js:743; public/index.html:80" },
+  { method: "POST", pattern: /^\/gateway\/v1\/messages$/, docs: "docs/estate-quickstart.md:76; public/setup-steps.js:229" },
+  { method: "GET", pattern: /^\/gateway\/presets$/, docs: "docs/estate-quickstart.md:82 (x-force-preset selects a FORCE preset)" },
+  { method: "GET", pattern: new RegExp("^/gateway/presets/" + PRESET_NAME + "$"), docs: "docs/estate-quickstart.md:82" },
+  { method: "GET", pattern: /^\/attest\/pack$/, docs: "docs/estate-quickstart.md:88; public/setup-steps.js:257" },
+  { method: "GET", pattern: /^\/attest\/pack\.html$/, docs: "docs/estate-quickstart.md:89; public/setup-steps.js:257" },
+  { method: "GET", pattern: /^\/ledger\/health$/, docs: "docs/estate-quickstart.md:105; public/setup-steps.js:293" },
+  { method: "GET", pattern: /^\/lifecycle\/findings$/, docs: "docs/estate-quickstart.md:107; public/setup-steps.js:293" },
 ];
 
 export type RouteDecision = { ok: true } | { ok: false; reason: RefusalCode; status: number; code: string; message: string };
 
 /**
  * Whether the gateway forwards `method` + `subPath` (the parsed path after /api/v1, query excluded) for a request
- * routed to `kind`. A path no route matches is 404; a matched path with another method is 405; a route that is
- * dedicated-only, asked on the shared sandbox, is 403.
+ * routed to the caller's own estate. A path no route matches is 404; a matched path with another method is 405.
  */
-export function routeDecision(method: string, subPath: string, kind: RouteKind): RouteDecision {
+export function routeDecision(method: string, subPath: string): RouteDecision {
   const m = method.toUpperCase();
   const matches = ALLOWED_ROUTES.filter((r) => r.pattern.test(subPath));
   if (matches.length === 0) {
@@ -93,9 +82,6 @@ export function routeDecision(method: string, subPath: string, kind: RouteKind):
   const route = matches.find((r) => r.method === m);
   if (!route) {
     return { ok: false, reason: "method_not_allowed", status: 405, code: "method_not_allowed", message: "That method is not accepted on this route." };
-  }
-  if (kind === "sandbox" && !route.sandbox) {
-    return { ok: false, reason: "not_on_sandbox", status: 403, code: "not_on_sandbox", message: "This route needs a dedicated estate; it is not available on the shared sandbox." };
   }
   return { ok: true };
 }

@@ -414,7 +414,7 @@ export function stepStatus(statusKey, ctx) {
   if (estate.status !== "ready") {
     const why = {
       provisioning: "The estate is still provisioning; this step becomes available once it is ready.",
-      pending_manual: "Spin State Labs provisions this estate by hand. Until it is ready the gateway routes your API key to the shared SANDBOX estate, not to your own: commands work, but against the sandbox, which may be wiped.",
+      pending_manual: "Spin State Labs provisions this estate by hand. Until it is ready the gateway refuses your API key (503 estate_pending); there is no shared estate to fall back to.",
       suspended: "The estate is suspended (subscription not active). The machine is stopped and the data is kept.",
       error: "Provisioning failed. See the dashboard for the error and the retry button.",
     }[estate.status] || "The estate is not ready.";
