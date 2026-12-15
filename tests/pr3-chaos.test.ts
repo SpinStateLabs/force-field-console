@@ -10,7 +10,7 @@ import { handleStripeEvent, isGrantingUser, retryPendingSuspend } from "../src/l
 import { getEstate, listEstates, queueEstate, readback, saveEstate, setEstateAnthropicKey } from "../src/lib/estates";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov" };
+const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 const FLY_ENV = { FLY_API_TOKEN: "fo1_test", FLY_ORG_SLUG: "personal", FLY_ESTATE_IMAGE: "registry.fly.io/x:new", ESTATE_SECRET_MASTER: "master-0123456789" };
 let user: User;
 let fly: Flaky;
@@ -34,7 +34,7 @@ class Flaky extends ModelFly {
 
 let stripeFault = 0;
 function sub(id: string, status: string) {
-  return { id, status, customer: "cus_1", items: { data: [{ price: { id: "price_op" }, current_period_end: 1_800_000_000 }] }, metadata: { user_id: user.id } };
+  return { id, status, customer: "cus_1", items: { data: [{ price: { id: "price_op" }, current_period_end: 1_800_000_000 }] }, metadata: { app: "force-field-console", user_id: user.id } };
 }
 const ev = (id: string, type: string, created: number, s: any) => ({ id, type, created, livemode: true, data: { object: s } });
 const fetchImpl = (async (u: any) => {
@@ -131,7 +131,7 @@ describe("chaos: random Stripe/Fly faults, stale reads, interleavings", () => {
         tl.push(ev(`${which}_u_${i}`, ns === "canceled" ? "customer.subscription.deleted" : "customer.subscription.updated", t, sub(which, ns)));
       }
       for (const [id, s] of Object.entries(finals)) statuses[id] = s;
-      const expectGrant = Object.values(finals).some((s) => ["active", "trialing", "past_due"].includes(s));
+      const expectGrant = Object.values(finals).some((s) => ["active", "past_due"].includes(s));
 
       const deliveries = [...tl, ...tl.filter(() => rnd() < 0.5)];
       deliveries.sort(() => rnd() - 0.5);

@@ -314,11 +314,11 @@ describe("dedicated estates", () => {
     expect(fly.calls).toHaveLength(0);
   });
 
-  it("queues as pending_manual without provisioning config, routes to the sandbox, and starts once configured", async () => {
+  it("queues as pending_manual without provisioning config, is refused by the gateway route, and starts once configured", async () => {
     delete process.env.FLY_API_TOKEN;
     const e = await queueEstate(user);
     expect(e.status).toBe("pending_manual");
-    expect(resolveRoute(user, e)).toEqual({ kind: "sandbox" });
+    expect(resolveRoute(user, e)).toMatchObject({ kind: "refuse", status: 503, code: "estate_pending" });
     const idle = await advanceEstate(e, null, { fetchImpl: healthFetch({}) });
     expect(idle.outcome).toBe("idle");
     process.env.FLY_API_TOKEN = "fo1_test";
@@ -332,7 +332,7 @@ describe("dedicated estates", () => {
   it("routes provisioning and suspended estates to honest refusals", async () => {
     const e = await queueEstate(user);
     expect(resolveRoute(user, e)).toMatchObject({ kind: "refuse", status: 503, code: "estate_provisioning" });
-    expect(resolveRoute(user, null)).toEqual({ kind: "sandbox" });
+    expect(resolveRoute(user, null)).toMatchObject({ kind: "refuse", status: 403, code: "no_estate_record" });
     e.status = "suspended";
     expect(resolveRoute(user, e)).toMatchObject({ kind: "refuse", status: 403, code: "estate_suspended" });
   });
