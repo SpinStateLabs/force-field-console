@@ -80,9 +80,9 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     );
   }
 
-  // --- Tenant routing: a ready dedicated estate, else the shared sandbox. ---
-  // Provisioning / suspended / failed estates are refused honestly rather than
-  // silently falling back to the sandbox (which would mix the tenant's data).
+  // --- Tenant routing: a ready dedicated estate, else a refusal. There is no shared route (C-W0-15): an account
+  // with no estate record, a queued one, a released one, or a provisioning / suspended / failed one is refused
+  // honestly rather than served from a shared origin (which would mix the tenant's data). ---
   const estate = await getEstate(user.id);
   const route = resolveRoute(user, estate);
   if (route.kind === "refuse") {
@@ -92,36 +92,17 @@ export default async (req: Request, _context: Context): Promise<Response> => {
         headers: { "content-type": "application/json" },
       });
     }
+    // A record that fails the ownership check (resolveRoute) is logged by reason like the other refusals.
+    if (route.code === "estate_misconfigured") return refuse("estate_url_mismatch", route.status, route.code, route.message);
     return err(route.status, route.code, route.message);
   }
-  let estateUrl: string | undefined;
-  let sharedSecret: string | undefined;
-  if (route.kind === "estate") {
-    // A dedicated estate is reached only when its app name is the one derived from this user's id (the function
-    // provisioning uses) and its stored url is the origin derived from that app name; a record with either altered
-    // (corrupted or tampered) sends nothing.
-    if (!estate || estate.app !== newAppName(user.id) || route.url !== estateOrigin(estate.app)) {
-      return refuse("estate_url_mismatch", 502, "estate_misconfigured", "Your dedicated estate's address could not be verified; nothing was sent. Contact Spin State Labs.");
-    }
-    estateUrl = route.url;
-    sharedSecret = route.secret;
-  } else {
-    // --- Estate attachment: be honest when the engine is not publicly hosted yet. ---
-    estateUrl = env("ESTATE_URL");
-    sharedSecret = env("ESTATE_SHARED_SECRET");
-    if (!estateUrl) {
-      return err(
-        503,
-        "estate_not_attached",
-        "The sandbox estate is not attached yet. The console is live; the governance engine endpoint will be attached shortly.",
-      );
-    }
-  }
+  const estateUrl = route.url;
+  const sharedSecret = route.secret;
 
   // --- Route allowlist (src/lib/upstream.ts ALLOWED_ROUTES): only the routes the console documents to customers are
-  // forwarded, and the cross-tenant ones only to a dedicated estate. Checked before the target is built and before the
+  // forwarded. Checked before the target is built and before the
   // perimeter secret is attached; a refusal sends nothing upstream. ---
-  const decision = routeDecision(req.method, url.pathname.slice(GATEWAY_PREFIX.length), route.kind);
+  const decision = routeDecision(req.method, url.pathname.slice(GATEWAY_PREFIX.length));
   if (!decision.ok) {
     return refuse(decision.reason, decision.status, decision.code, decision.message);
   }
