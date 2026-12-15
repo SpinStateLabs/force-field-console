@@ -16,8 +16,6 @@ describe("gateway tenant routing", () => {
   beforeEach(async () => {
     freshStore();
     Object.assign(process.env, FLY_ENV);
-    process.env.ESTATE_URL = "https://sandbox.example";
-    process.env.ESTATE_SHARED_SECRET = "sandbox-secret";
     user = await createUser("tenant@example.com", "sufficiently-long-pass");
     key = (await issueKey(user, "t")).plaintext;
   });
@@ -25,8 +23,6 @@ describe("gateway tenant routing", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     for (const k of Object.keys(FLY_ENV)) delete process.env[k];
-    delete process.env.ESTATE_URL;
-    delete process.env.ESTATE_SHARED_SECRET;
   });
 
   function captureFetch() {
@@ -66,28 +62,32 @@ describe("gateway tenant routing", () => {
     expect(seen).toHaveLength(0);
   });
 
-  it("sends pending_manual estates and sandbox accounts to the shared sandbox", async () => {
+  it("refuses pending_manual estates (503) and accounts with no estate record (403); nothing is sent anywhere", async () => {
     delete process.env.FLY_API_TOKEN;
+    const seen = captureFetch();
+    const none = await handler(new Request("http://portal.test/api/v1/ledger/health", { headers: { "x-api-key": key } }), ctx);
+    expect(none.status).toBe(403);
+    expect((await none.json()).error.code).toBe("no_estate_record");
     const e = await queueEstate(user);
     expect(e.status).toBe("pending_manual");
-    const seen = captureFetch();
     const res = await handler(new Request("http://portal.test/api/v1/ledger/health", { headers: { "x-api-key": key } }), ctx);
-    expect(res.status).toBe(200);
-    expect(seen[0].url).toBe("https://sandbox.example/ledger/health");
-    expect(seen[0].headers.get("x-field-auth")).toBe("sandbox-secret");
+    expect(res.status).toBe(503);
+    expect((await res.json()).error.code).toBe("estate_pending");
+    expect(seen).toHaveLength(0);
   });
 });
 
 describe("health capability flags", () => {
   afterEach(() => {
-    for (const k of [...Object.keys(FLY_ENV), "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_PRICE_OPERATOR", "STRIPE_PRICE_SOVEREIGN", "ESTATE_URL"]) delete process.env[k];
+    for (const k of [...Object.keys(FLY_ENV), "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_PRICE_OPERATOR", "STRIPE_PRICE_SOVEREIGN"]) delete process.env[k];
   });
 
   it("reports billing and provisioning as configured only when their variables are all set", async () => {
     const off = await (await healthHandler(new Request("http://portal.test/api/health"), ctx)).json();
     expect(off).toMatchObject({ ok: true, billing_configured: false, provisioning_configured: false, store_scope: "deploy", version: "0.2.3" });
-    Object.assign(process.env, FLY_ENV, { STRIPE_SECRET_KEY: "a", STRIPE_WEBHOOK_SECRET: "b", STRIPE_PRICE_OPERATOR: "c", STRIPE_PRICE_SOVEREIGN: "d", ESTATE_URL: "https://s" });
+    Object.assign(process.env, FLY_ENV, { STRIPE_SECRET_KEY: "a", STRIPE_WEBHOOK_SECRET: "b", STRIPE_PRICE_OPERATOR: "c", STRIPE_PRICE_SOVEREIGN: "d" });
     const on = await (await healthHandler(new Request("http://portal.test/api/health"), ctx)).json();
-    expect(on).toMatchObject({ estate_attached: true, billing_configured: true, provisioning_configured: true });
+    expect(on).not.toHaveProperty("estate_attached");
+    expect(on).toMatchObject({ billing_configured: true, provisioning_configured: true });
   });
 });

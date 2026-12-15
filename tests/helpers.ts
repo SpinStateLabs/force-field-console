@@ -2,6 +2,9 @@
 // MemStore is an in-memory stand-in for Netlify Blobs implementing the shared KV contract.
 
 import { setStoreForTesting, type KV } from "../src/lib/store";
+import { queueEstate, saveEstate, type Estate } from "../src/lib/estates";
+import { estateOrigin } from "../src/lib/fly";
+import type { User } from "../src/lib/users";
 
 export class MemStore implements KV {
   private map = new Map<string, unknown>();
@@ -63,4 +66,17 @@ export function freshStore(): MemStore {
   setStoreForTesting(store);
   process.env.SESSION_SECRET = "test-secret-0123456789";
   return store;
+}
+
+/**
+ * Give `user` a ready dedicated estate (the only thing the gateway routes to: no shared route exists, C-W0-15).
+ * The gateway derives the estate secret from ESTATE_SECRET_MASTER, which the calling test sets.
+ */
+export async function readyEstate(user: User): Promise<Estate> {
+  const e = await queueEstate(user);
+  e.status = "ready";
+  e.step = "done";
+  e.url = estateOrigin(e.app);
+  await saveEstate(e);
+  return e;
 }
