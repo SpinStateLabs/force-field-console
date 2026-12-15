@@ -73,7 +73,7 @@
       <div id="billing-error" class="error-box hidden" role="alert"></div>
     </div>
 
-    <p id="estate-released-note" class="hint hidden" role="status">The suspended estate was released. This account and its API keys now reach the shared sandbox.</p>
+    <p id="estate-released-note" class="hint hidden" role="status">The suspended estate was released. This account has no estate now, and the gateway refuses its API keys.</p>
     <div class="card panel hidden" id="estate-panel">
       <h2 class="panel-title">Dedicated estate</h2>
       <p class="estate-head">Status: <span id="estate-status" class="chip chip-warn">&hellip;</span>
@@ -86,17 +86,17 @@
         <button id="estate-retry" class="btn btn-secondary btn-small hidden" type="button">Retry provisioning</button>
       </div>
       <div id="estate-release" class="hidden">
-        <h3 class="sub-title">Return this account to the shared sandbox</h3>
+        <h3 class="sub-title">Release this suspended estate</h3>
         <p class="hint">If you will not reactivate billing, you can release this suspended estate. Your account and its API keys
-          then reach the shared sandbox again instead of being refused. <strong>The dedicated estate's data is not carried
-          over</strong>: its ledger, agents, delegation tokens and attestation history are not available from the sandbox.
+          are then refused (403 no_estate_record) until a new estate is provisioned. <strong>The dedicated estate's data is not carried
+          over</strong>: its ledger, agents, delegation tokens and attestation history are not available afterwards.
           The release is refused, and nothing changes, while a subscription is active or while the estate's Fly app still
           exists. A later subscription provisions a new, empty estate.</p>
         <div class="panel-actions">
           <button id="estate-release-btn" class="btn btn-secondary btn-small" type="button">Release suspended estate&hellip;</button>
         </div>
         <div id="estate-release-confirm" class="hidden" role="group" aria-labelledby="estate-release-question">
-          <p id="estate-release-question" class="warn-text">Release this estate and return to the shared sandbox? This cannot be undone, and the
+          <p id="estate-release-question" class="warn-text">Release this estate? This cannot be undone, and the
             dedicated estate's data is not carried over.</p>
           <div class="panel-actions">
             <button id="estate-release-yes" class="btn btn-danger btn-small" type="button">Yes, release it</button>
@@ -167,9 +167,9 @@
       <p>Send a check to the sentinel through the authenticated gateway:</p>
       <pre class="code"><code id="quickstart-code"></code></pre>
       <p class="hint">
-        Replace <code>ff_live_YOUR_KEY</code> with one of your keys. Sandbox accounts reach the shared
-        sandbox estate; paid accounts reach their own dedicated estate once it is ready. While no estate is
-        attached or yours is still provisioning, the gateway answers 503 with an honest error instead of a
+        Replace <code>ff_live_YOUR_KEY</code> with one of your keys. Only an account with a ready
+        dedicated estate of its own reaches an engine; there is no shared estate. While you have no estate
+        or yours is still provisioning, the gateway answers 403 or 503 with an honest error instead of a
         fabricated verdict.
       </p>
     </div>
