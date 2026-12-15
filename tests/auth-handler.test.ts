@@ -1,7 +1,7 @@
 // The auth handler (netlify/functions/auth.mts): register, login and logout as a caller sees them through the
 // function itself: routes and methods, status codes, response bodies, the session cookie, and what the error answers
 // do and do not reveal. The user and session functions underneath have their own tests (users.test.ts and others).
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import handler, { config } from "../netlify/functions/auth.mts";
 import { freshStore, type MemStore } from "./helpers";
 import { readSession } from "../src/lib/session";
@@ -14,6 +14,10 @@ const GOOD = "sufficiently-long-pass";
 let store: MemStore;
 beforeEach(() => {
   store = freshStore();
+  process.env.SIGNUP = "open"; // main closes registration unless SIGNUP is "open"; these tests exercise the open path
+});
+afterEach(() => {
+  delete process.env.SIGNUP;
 });
 
 function call(path: string, body?: unknown, init: RequestInit = {}) {
