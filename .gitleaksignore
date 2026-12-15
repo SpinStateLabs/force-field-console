@@ -20,3 +20,7 @@ f974b80c30745b08eae3b76a76e29c18fb666f41:public/index.html:curl-auth-header:77
 f974b80c30745b08eae3b76a76e29c18fb666f41:public/app.js:curl-auth-header:328
 # made-up session secret used by tests
 5e39f0e8ec2c246a1642dc218abf860c9bace052:tests/model/harness.ts:generic-api-key:44
+# made-up token id used as a URL part in route tests (re-attributed to a merge-from-main commit by --diff-merges=first-parent; same blob as a7ba70b)
+b721e5fcff5c82eb60cbbd973dfa959408fe5de6:tests/gateway-allowlist.test.ts:generic-api-key:18
+# made-up token id used as a URL part in route tests (re-attributed to a merge-from-main commit by --diff-merges=first-parent; same blob as a7ba70b)
+b2e553111791be53f551bc3ef5b668bfcb784f9d:tests/gateway-allowlist.test.ts:generic-api-key:18
