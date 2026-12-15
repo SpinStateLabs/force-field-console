@@ -271,6 +271,7 @@ describe("gateway: a paid account with no estate is never routed to the shared s
     expect((await r.json()).error.code).toBe("no_estate_record");
     const listed = await call();
     expect(listed.status).toBe(403);
+    expect((await listed.json()).error.code).toBe("no_estate_record");
     expect(fetches).toEqual([]);
   });
 });
