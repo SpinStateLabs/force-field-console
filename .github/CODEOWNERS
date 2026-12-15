@@ -1,0 +1,4 @@
+# Changes to the files that judge a pull request need the owner's review.
+/.github/ @dhagell
+/.gitleaksignore @dhagell
+/.gitleaks.toml @dhagell

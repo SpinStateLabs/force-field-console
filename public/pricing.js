@@ -14,9 +14,12 @@
     flags = null;
   }
   if (!flags || flags.ok !== true) return;
-  var billing = flags.billing_configured === true;
+  var notOpen = flags.billing_configured === true && flags.checkout_open === false;
+  var billing = flags.billing_configured === true && !notOpen;
   var prov = flags.provisioning_configured === true;
-  if (billing && prov) {
+  if (notOpen) {
+    note.textContent = "Paid plans are not for sale yet. Register on Sandbox and we will follow up.";
+  } else if (billing && prov) {
     note.textContent =
       "Checkout runs through Stripe. After checkout a dedicated estate is provisioned automatically on Fly.io " +
       "(typically a few minutes; the dashboard shows every step) and armed in the same posture as the public sandbox: per-event ledger signing required, " +
