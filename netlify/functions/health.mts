@@ -23,6 +23,17 @@ export function stripeMode(secretKey: string | null | undefined): "test" | "live
   return m ? (m[1] as "test" | "live") : null;
 }
 
+/**
+ * The deployed commit, from the Netlify build variable COMMIT_REF, as a lower-case hex SHA only (7 to 40 chars).
+ * Anything else (unset, empty, a ref name, text) reports "unknown": nothing but a SHA ever leaves this function.
+ * Netlify documents COMMIT_REF as a build variable; whether it is visible to a function at runtime is confirmed
+ * by the proof in docs/release.md, and "unknown" is the honest answer until it is.
+ */
+export function deployCommit(raw: string | null | undefined): string {
+  const v = (raw ?? "").trim();
+  return /^[0-9a-f]{7,40}$/.test(v) ? v : "unknown";
+}
+
 export default async (req: Request, _context: Context): Promise<Response> => {
   if (req.method !== "GET") {
     return new Response(
@@ -90,6 +101,8 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       // true only when the registration setting is "open" (src/lib/signup.ts).
       signup_open: signupOpen(env(SIGNUP_VAR)),
       version: PORTAL_VERSION,
+      // The commit this deploy was built from (a hex SHA, or "unknown"); lets a release or rollback be checked from outside.
+      commit: deployCommit(env("COMMIT_REF")),
     }),
     { status: 200, headers: { "content-type": "application/json" } },
   );
