@@ -1,19 +1,23 @@
 # Console release path and the conditions of its hold (C-W7-20)
 
 Status: written, not yet exercised. The proof at the end is to run after merge. Facts read at origin `main`
-`9e61187` on 2026-12-17 (the plan read them at `6016cee9`).
+`9e61187` on 2026-12-17; publish facts from the Netlify record in section 1 (the plan read them at `6016cee9`).
 
-## 1. What publishes, as the repository shows it
+## 1. What publishes
 
 `netlify.toml` (read first): `[build] publish = "public"`, `[functions] directory = "netlify/functions"`,
-`NODE_VERSION = "22"`. There is no build command and no deploy workflow: `.github/workflows/test.yml` says
-"no deploy step, nothing that calls Netlify" and `secret-scan.yml` is read-only. So nothing in this repository
-publishes production.
+`NODE_VERSION = "22"`. There is no build command and no deploy workflow in the repository: `test.yml` says
+"no deploy step, nothing that calls Netlify" and `secret-scan.yml` is read-only.
 
-NOT IN THE REPOSITORY, and not verified here: whether the Netlify site is linked to this repo and publishes
-`main` on push, or publishes only on a manual action, and whether auto-publishing is locked. The release
-engineer reads this once in the Netlify site settings (read only) and writes the answer into section 6 before the first
-release. Until then the rule is: treat a merge to `main` as possibly live.
+Production is published by Netlify's Git-linked continuous deployment. Source: the Netlify API record of the
+production deploy `6b20db59300760221bd7719a` of site force-field-console, read read-only by the coordinator on
+2026-12-17: context "production", branch "main", commit_ref `9e6118777a0de4764685b7474fa7f23be0a09b14` (the
+merge of PR #65), manual_deploy false, published 2026-12-15T06:17:08Z. Every push to `main` publishes to
+production, so merging a pull request is the release. Netlify also ran its own secret scan on that deploy
+(132 files, 0 matches). Non-production deploys require Netlify team SSO login (requiresSSOTeamLogin:
+non_production).
+
+One check before each release: auto-publishing is not locked (see section 5). A locked site ignores merges.
 
 ## 2. Merge proof
 
@@ -24,8 +28,8 @@ workflows hold no secret and never reach Netlify, Fly, Stripe or an estate.
 
 ## 3. Publishing production
 
-Publish the merge commit of `main` after both workflows pass on it. The deploy must come from that commit and
-from no local tree. After it is live, read `GET /api/health` on the production URL and check, in the release record:
+Merge the pull request after both workflows pass on it; Netlify then publishes the merge commit of `main`
+(section 1). No one publishes from a local tree. After it is live, read `GET /api/health` on the production URL and check, in the release record:
 `commit` equals the merge commit (see section 7 for its limit), `version`, `store_scope` is `site`, and
 `checkout_open`, `signup_open` and `test_mode_provisioning` are as the flags below require.
 
@@ -39,10 +43,15 @@ they never touch production data.
 
 ## 5. Rollback
 
-Republish the previous production deploy (Netlify "publish deploy" on the earlier deploy; no rebuild).
-Check `/api/health`: `commit` is the earlier commit and the flags in section 6 are unchanged. A rollback does not undo
-blob records written by the newer code; a release that changes a record format ships its reader one
-release before its writer. Rolling back across the `__Host-` cookie rename (section 6) signs users out once.
+In Netlify, open the earlier production deploy and choose "Publish deploy". This republishes it without a
+rebuild and LOCKS auto-publishing: while locked, a merge to `main` builds but does not go live, and the
+earlier deploy stays live. To resume releases, choose "Unlock publishing" (the site's Deploys page) once the
+fix has merged; Netlify then publishes the latest `main`. Record the lock and the unlock in the release
+record. Check `/api/health`: `commit` is the earlier commit and the flags in section 6 are unchanged.
+A rollback does not undo blob records written by the newer code; a release that changes a record format ships
+its reader one release before its writer. Rolling back across the `__Host-` cookie rename (section 6) signs
+users out once. The lock and unlock steps are from Netlify's documented behaviour as relayed by the
+coordinator (MEDIUM); the first rollback in the proof confirms them.
 
 ## 6. Release state, recorded in each release record
 
@@ -72,9 +81,9 @@ SHA into a file the function reads, which changes `netlify.toml` and is a separa
 
 ## 8. Proof: to run after merge (not run in this change)
 
-1. Merge this change on green `test` and `secret-scan`; publish per section 3.
+1. Merge this change on green `test` and `secret-scan`; Netlify publishes it (section 3).
 2. `GET /api/health`: record `commit` (expect the merge SHA; if `unknown`, see the limit above and stop).
 3. Release one no-behaviour change (for example a comment-only edit) through sections 2 and 3; confirm health
    shows its commit and the flags are unchanged.
-4. Roll it back per section 5; confirm health shows the earlier commit and the flags are unchanged.
+4. Roll it back per section 5 (then unlock publishing); confirm health shows the earlier commit and the flags are unchanged.
 5. Write the results, with the three commits, in the release record.
