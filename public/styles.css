@@ -39,10 +39,11 @@
   --signal-red: #FF3D5A;
   /* Dark-theme roles, derived from the tokens only. */
   --bg: var(--deep-space);
-  --bg1: color-mix(in srgb, var(--deep-space) 96%, var(--muted-slate));
-  --bg2: color-mix(in srgb, var(--deep-space) 92%, var(--muted-slate));
-  --bg3: color-mix(in srgb, var(--deep-space) 88%, var(--muted-slate));
+  --bg1: color-mix(in srgb, var(--deep-space) 97%, var(--muted-slate));
+  --bg2: color-mix(in srgb, var(--deep-space) 95%, var(--muted-slate));
+  --bg3: color-mix(in srgb, var(--deep-space) 92%, var(--muted-slate));
   --bdr: color-mix(in srgb, var(--deep-space) 75%, var(--muted-slate));
+  --ctl: var(--muted-slate); /* boundary of inputs and chips: WCAG 1.4.11, 3:1 */
   --bdr2: color-mix(in srgb, var(--deep-space) 60%, var(--muted-slate));
   --teal: var(--spin-mint);
   --teal2: color-mix(in srgb, var(--spin-mint) 60%, var(--deep-space));
@@ -352,7 +353,7 @@ pre.code code {
   border-radius: 999px;
   font-size: 0.76rem;
   font-weight: 600;
-  border: 1px solid var(--bdr2);
+  border: 1px solid var(--ctl);
   color: var(--text2);
   background: var(--bg3);
   vertical-align: middle;
@@ -459,7 +460,7 @@ input[type="password"],
 input[type="text"] {
   width: 100%;
   background: var(--bg1);
-  border: 1px solid var(--bdr2);
+  border: 1px solid var(--ctl);
   color: var(--text);
   font-family: var(--font-mono);
   font-size: 0.92rem;

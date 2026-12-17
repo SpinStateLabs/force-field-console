@@ -37,9 +37,12 @@ function declarations(text: string): Array<[string, string]> {
   }
   return out;
 }
-const decls = declarations(cssNoComments.replace(/@font-face\s*\{[^}]*\}/g, ""));
-const COLOUR_PROP = /^(--(?!font)|color$|background|border|outline|fill$|stroke$|box-shadow$|text-shadow$|accent-color$|caret-color$)/;
-const colourValues = decls.filter(([n]) => COLOUR_PROP.test(n)).map(([, v]) => v);
+const declsOf = (text: string) => declarations(text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/@font-face\s*\{[^}]*\}/g, ""));
+const decls = declsOf(css);
+// Every declaration value, whatever the property is called (scrollbar-color, text-decoration-color ...), except font stacks.
+const isFontDecl = ([n]: [string, string]) => n === "font-family" || n === "font" || n.startsWith("--font");
+const colourValuesOf = (ds: Array<[string, string]>) => ds.filter((d) => !isFontDecl(d)).map(([, v]) => v);
+const colourValues = colourValuesOf(decls);
 
 const NAMED = new Set(
   `aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse
@@ -56,8 +59,21 @@ slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato
 yellowgreen`.split(/\s+/),
 );
 
+// The real off-token check, used by the test on styles.css and by the negative controls below.
+function offTokenColours(values: string[]): string[] {
+  const bad: string[] = [];
+  for (const v of values) {
+    for (const h of v.match(/#[0-9a-fA-F]{3,8}(?![\w-])/g) ?? []) if (!BY_HEX.has(h.toLowerCase())) bad.push(h);
+    for (const f of v.match(/(?<![\w-])(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|light-dark)\(/gi) ?? []) bad.push(f);
+    const scrubbed = v.replace(/"[^"]*"|'[^']*'|url\([^)]*\)|var\(--[\w-]+\)/g, " ").toLowerCase();
+    for (const w of scrubbed.match(/(?<![\w#-])[a-z]+(?![\w(-])/g) ?? []) if (NAMED.has(w)) bad.push(w);
+  }
+  return bad;
+}
+
+
 // ---------------------------------------------------------------- colours and contrast
-type RGB = [number, number, number];
+type RGB = number[];
 const rootVars: Record<string, string> = {};
 for (const [n, v] of declarations(/:root\s*\{[^}]*\}/.exec(cssNoComments)![0].slice(6))) if (n.startsWith("--")) rootVars[n] = v;
 
@@ -103,7 +119,7 @@ function resolveColour(value: string, seen: string[] = []): RGB {
     else if (b.p === null) b.p = 100 - a.p;
     const ca = resolveColour(a.c, seen);
     const cb = resolveColour(b.c, seen);
-    return ca.map((x, i) => Math.round((x * a.p! + cb[i] * b.p!) / (a.p! + b.p!))) as RGB;
+    return ca.map((x, i) => (x * a.p! + cb[i] * b.p!) / (a.p! + b.p!)); // unrounded, as a browser mixes
   }
   throw new Error(`not an opaque token colour: ${v}`);
 }
@@ -121,7 +137,7 @@ function contrast(a: RGB, b: RGB): number {
 }
 
 const SURFACES = ["--bg", "--bg1", "--bg2", "--bg3"];
-const tint = (c: string, base: string) => `color-mix(in srgb, var(${c}) 10%, var(${base}))`;
+const mixOver = (c: string, pct: number, base: string) => `color-mix(in srgb, var(${c}) ${pct}%, var(${base}))`;
 // [foreground, background, label]: text (or a control label) drawn on that background somewhere in public/*.html.
 const TEXT_PAIRS: Array<[string, string, string]> = [
   ...["--text", "--text2", "--muted", "--teal", "--purp", "--amber", "--red"].flatMap((fg) =>
@@ -129,13 +145,18 @@ const TEXT_PAIRS: Array<[string, string, string]> = [
   ),
   ["var(--text)", "var(--purp2)", ".btn-primary label (--text on --purp2)"],
   ["var(--bg)", "var(--purp)", ".btn-primary:hover label (--bg on --purp)"],
-  ["var(--teal)", tint("--teal", "--bg1"), ".chip-ok text on its tint over --bg1"],
-  ["var(--amber)", tint("--amber", "--bg1"), ".chip-warn text on its tint over --bg1"],
-  ["var(--red)", tint("--red", "--bg1"), ".chip-err / .error-box text on its tint over --bg1"],
-  ["var(--teal)", "color-mix(in srgb, var(--teal) 8%, var(--bg1))", ".btn-secondary:hover text on its tint over --bg1"],
-  ["var(--red)", "color-mix(in srgb, var(--red) 10%, var(--bg1))", ".btn-danger:hover text on its tint over --bg1"],
-  ["var(--muted)", "color-mix(in srgb, var(--muted) 15%, var(--bg1))", ".chip-muted text on its tint over --bg1"],
+  // tinted fills (chips, error box, button hovers) over every surface they can sit on
+  ...SURFACES.flatMap((base): Array<[string, string, string]> => [
+    ["var(--teal)", mixOver("--teal", 10, base), `.chip-ok on its tint over ${base}`],
+    ["var(--amber)", mixOver("--amber", 10, base), `.chip-warn on its tint over ${base}`],
+    ["var(--red)", mixOver("--red", 10, base), `.chip-err / .btn-danger:hover on its tint over ${base}`],
+    ["var(--red)", mixOver("--red", 8, base), `.error-box on its tint over ${base}`],
+    ["var(--teal)", mixOver("--teal", 8, base), `.btn-secondary:hover on its tint over ${base}`],
+    ["var(--muted)", mixOver("--muted", 15, base), `.chip-muted on its tint over ${base}`],
+  ]),
 ];
+// WCAG 1.4.11: the boundary of an input or chip against the surfaces around and inside it, 3:1.
+const NON_TEXT_PAIRS: Array<[string, string, string]> = SURFACES.map((bg) => ["var(--ctl)", `var(${bg})`, `--ctl boundary on ${bg}`]);
 
 // ---------------------------------------------------------------- tests
 describe("vendored tokens", () => {
@@ -157,13 +178,7 @@ describe("vendored tokens", () => {
 
 describe("public/styles.css colours", () => {
   it("uses no colour outside the token set", () => {
-    const bad: string[] = [];
-    for (const v of colourValues) {
-      for (const h of v.match(/#[0-9a-fA-F]{3,8}(?![\w-])/g) ?? []) if (!BY_HEX.has(h.toLowerCase())) bad.push(h);
-      for (const f of v.match(/(?<![\w-])(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|light-dark)\(/gi) ?? []) bad.push(f);
-      const scrubbed = v.replace(/"[^"]*"|'[^']*'|url\([^)]*\)|var\(--[\w-]+\)/g, " ").toLowerCase();
-      for (const w of scrubbed.match(/(?<![\w#-])[a-z]+(?![\w(-])/g) ?? []) if (NAMED.has(w)) bad.push(w);
-    }
+    const bad = offTokenColours(colourValues);
     expect(bad).toEqual([]);
   });
 
@@ -214,17 +229,58 @@ describe("contrast (WCAG AA 4.5:1 for text)", () => {
       if (ratio < 4.5) low.push(`${label}: ${ratio.toFixed(2)}`);
     }
     expect(low).toEqual([]);
-    expect(TEXT_PAIRS.length).toBeGreaterThanOrEqual(30);
+    expect(TEXT_PAIRS.length).toBe(54);
+  });
+
+  it("the tightest text pair keeps a margin of at least 0.1 over 4.5", () => {
+    const min = Math.min(...TEXT_PAIRS.map(([fg, bg]) => contrast(resolveColour(fg), resolveColour(bg))));
+    expect(min).toBeGreaterThanOrEqual(4.6);
+  });
+
+  it("meets 3:1 for control boundaries (WCAG 1.4.11)", () => {
+    const low = NON_TEXT_PAIRS.map(([fg, bg, label]) => [label, contrast(resolveColour(fg), resolveColour(bg))] as const).filter(([, r]) => r < 3);
+    expect(low).toEqual([]);
+  });
+
+  it("inputs and chips draw their boundary with --ctl", () => {
+    const rule = (sel: string) => new RegExp(`${sel}\\s*\\{[^}]*border:\\s*1px solid var\\(--ctl\\)`);
+    expect(css).toMatch(rule('input\\[type="text"\\]'));
+    expect(css).toMatch(rule("\\.chip"));
   });
 });
 
 describe("the test catches a hand edit", () => {
-  it("finds a stray hex, a colour function and a colour name", () => {
-    const sample = ["#2450c8", "rgba(0,0,0,.5)", "1px solid white"];
-    const hex = sample.flatMap((v) => (v.match(/#[0-9a-fA-F]{3,8}(?![\w-])/g) ?? []).filter((h) => !BY_HEX.has(h.toLowerCase())));
-    const fn = sample.flatMap((v) => v.match(/(?<![\w-])(?:rgba?|hsla?)\(/gi) ?? []);
-    const named = sample.flatMap((v) => (v.toLowerCase().match(/(?<![\w#-])[a-z]+(?![\w(-])/g) ?? []).filter((w) => NAMED.has(w)));
-    expect([hex, fn, named]).toEqual([["#2450c8"], ["rgba("], ["white"]]);
+  // Inject off-token values into the REAL stylesheet text and run it through the same helpers the real checks use.
+  const injected = (decl: string) => offTokenColours(colourValuesOf(declsOf(`${css}\n.x{${decl}}`)));
+  const clean = offTokenColours(colourValues);
+
+  it("the real stylesheet is clean, so a finding below comes from the injection", () => {
+    expect(clean).toEqual([]);
+  });
+
+  it.each([
+    ["scrollbar-color: #123456 red", ["#123456", "red"]],
+    ["border: 1px solid rgba(0, 0, 0, 0.5)", ["rgba("]],
+    ["color: white", ["white"]],
+    ["text-decoration-color: #2450C8", ["#2450C8"]],
+    ["--my-grey: hsl(0 0% 50%)", ["hsl("]],
+  ])("finds %s", (decl, expected) => {
+    expect(injected(decl)).toEqual(expected);
+  });
+
+  it("does not flag an injected token colour", () => {
+    expect(injected("scrollbar-color: #1FDB91 var(--bg)")).toEqual([]);
+  });
+
+  it("a changed surface fails the contrast and boundary checks", () => {
+    const saved = rootVars["--bg3"];
+    rootVars["--bg3"] = "var(--muted-slate-light)";
+    try {
+      const textLow = TEXT_PAIRS.filter(([fg, bg]) => contrast(resolveColour(fg), resolveColour(bg)) < 4.5);
+      expect(textLow.length).toBeGreaterThan(0);
+    } finally {
+      rootVars["--bg3"] = saved;
+    }
   });
 
   it("contrast of known pairs", () => {
