@@ -1,4 +1,5 @@
-/* Fonts served from this site (SIL Open Font License 1.1, public/fonts/). Latin subset, @fontsource 5.3.0. */
+/* Fonts served from this site (SIL Open Font License 1.1, public/fonts/). Latin subset, @fontsource 5.3.0.
+   IBM Plex Sans (the display face) is named in --font-display but no file is vendored yet; it resolves to an installed copy or the fallbacks. */
 @font-face {
   font-family: 'IBM Plex Mono';
   font-style: normal;
@@ -20,27 +21,6 @@
   font-display: swap;
   src: url('fonts/ibm-plex-mono-latin-600-normal.woff2') format('woff2');
 }
-@font-face {
-  font-family: 'Space Grotesk';
-  font-style: normal;
-  font-weight: 500;
-  font-display: swap;
-  src: url('fonts/space-grotesk-latin-500-normal.woff2') format('woff2');
-}
-@font-face {
-  font-family: 'Space Grotesk';
-  font-style: normal;
-  font-weight: 600;
-  font-display: swap;
-  src: url('fonts/space-grotesk-latin-600-normal.woff2') format('woff2');
-}
-@font-face {
-  font-family: 'Space Grotesk';
-  font-style: normal;
-  font-weight: 700;
-  font-display: swap;
-  src: url('fonts/space-grotesk-latin-700-normal.woff2') format('woff2');
-}
 
 /* ============================================================
    Force-Field Console — Spin State Labs
@@ -48,23 +28,32 @@
    ============================================================ */
 
 :root {
-  --bg: #04050e;
-  --bg1: #07091a;
-  --bg2: #0c1020;
-  --bg3: #111828;
-  --bdr: #1a2440;
-  --bdr2: #243060;
-  --teal: #00dba8;
-  --teal2: #009e7a;
-  --purp: #8b6bff;
-  --purp2: #6b4fdd;
-  --amber: #f0a020;
-  --red: #ff3d5a;
-  --text: #dce8ff;
-  --text2: #a0b4d0;
-  --muted: #4a6090;
+  /* Brand tokens: vendor/force-field-tokens.json (pinned, tests/tokens.test.ts). Hex values appear only here. */
+  --spin-mint: #1FDB91;
+  --labs-purple: #8C5CF7;
+  --deep-space: #04050C;
+  --muted-slate: #5A6080;
+  --muted-slate-light: #8892AA;
+  --light-ground: #F0F4FF;
+  --amber: #F0A020;
+  --signal-red: #FF3D5A;
+  /* Dark-theme roles, derived from the tokens only. */
+  --bg: var(--deep-space);
+  --bg1: color-mix(in srgb, var(--deep-space) 96%, var(--muted-slate));
+  --bg2: color-mix(in srgb, var(--deep-space) 92%, var(--muted-slate));
+  --bg3: color-mix(in srgb, var(--deep-space) 88%, var(--muted-slate));
+  --bdr: color-mix(in srgb, var(--deep-space) 75%, var(--muted-slate));
+  --bdr2: color-mix(in srgb, var(--deep-space) 60%, var(--muted-slate));
+  --teal: var(--spin-mint);
+  --teal2: color-mix(in srgb, var(--spin-mint) 60%, var(--deep-space));
+  --purp: var(--labs-purple);
+  --purp2: color-mix(in srgb, var(--labs-purple) 70%, var(--deep-space));
+  --red: var(--signal-red);
+  --text: var(--light-ground);
+  --text2: color-mix(in srgb, var(--light-ground) 60%, var(--muted-slate-light));
+  --muted: var(--muted-slate-light);
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --font-display: 'Space Grotesk', 'IBM Plex Mono', system-ui, sans-serif;
+  --font-display: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
 }
 
 * { box-sizing: border-box; }
@@ -161,7 +150,7 @@ a:hover { text-decoration: underline; }
 
 .logo-dot {
   color: var(--purp);
-  text-shadow: 0 0 6px var(--purp), 0 0 16px rgba(139, 107, 255, 0.65);
+  text-shadow: 0 0 6px var(--purp), 0 0 16px color-mix(in srgb, var(--purp) 65%, transparent);
   padding: 0 0.15rem;
 }
 
@@ -195,7 +184,7 @@ a:hover { text-decoration: underline; }
 .btn-primary {
   background: var(--purp2);
   border-color: var(--purp);
-  color: #ffffff;
+  color: var(--text);
 }
 .btn-primary:hover:not(:disabled) { background: var(--purp); }
 
@@ -206,7 +195,7 @@ a:hover { text-decoration: underline; }
 }
 .btn-secondary:hover:not(:disabled) {
   border-color: var(--teal);
-  background: rgba(0, 219, 168, 0.08);
+  background: color-mix(in srgb, var(--teal) 8%, transparent);
 }
 
 .btn-danger {
@@ -214,7 +203,7 @@ a:hover { text-decoration: underline; }
   border-color: var(--red);
   color: var(--red);
 }
-.btn-danger:hover:not(:disabled) { background: rgba(255, 61, 90, 0.10); }
+.btn-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--red) 10%, transparent); }
 
 .btn-small { padding: 0.3rem 0.75rem; font-size: 0.8rem; }
 .btn-wide { width: 100%; }
@@ -373,19 +362,19 @@ pre.code code {
 .chip-ok {
   color: var(--teal);
   border-color: var(--teal2);
-  background: rgba(0, 219, 168, 0.10);
+  background: color-mix(in srgb, var(--teal) 10%, transparent);
 }
 
 .chip-warn {
   color: var(--amber);
   border-color: var(--amber);
-  background: rgba(240, 160, 32, 0.10);
+  background: color-mix(in srgb, var(--amber) 10%, transparent);
 }
 
 .chip-err {
   color: var(--red);
   border-color: var(--red);
-  background: rgba(255, 61, 90, 0.10);
+  background: color-mix(in srgb, var(--red) 10%, transparent);
 }
 
 /* ---------- pricing ---------- */
@@ -496,7 +485,7 @@ input::placeholder { color: var(--muted); }
 
 .error-box {
   border: 1px solid var(--red);
-  background: rgba(255, 61, 90, 0.08);
+  background: color-mix(in srgb, var(--red) 8%, transparent);
   color: var(--red);
   border-radius: 6px;
   padding: 0.6rem 0.8rem;
@@ -610,7 +599,7 @@ td {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(4, 5, 14, 0.82);
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -625,7 +614,7 @@ td {
   max-width: 580px;
   width: 100%;
   padding: 1.6rem 1.7rem;
-  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.6);
+  box-shadow: 0 12px 48px color-mix(in srgb, var(--bg) 60%, transparent);
 }
 
 .modal-actions {
@@ -682,19 +671,19 @@ td {
 .progress-steps li { display: flex; align-items: center; gap: 0.5rem; font-size: 0.9rem; color: var(--muted); }
 .progress-steps li::before { content: "\25CB"; width: 1.2em; display: inline-block; text-align: center; }
 .progress-steps li.done { color: inherit; }
-.progress-steps li.done::before { content: "\2713"; color: var(--ok, #2ecc71); }
+.progress-steps li.done::before { content: "\2713"; color: var(--teal); }
 .progress-steps li.current { color: inherit; font-weight: 600; }
-.progress-steps li.current::before { content: "\25B6"; color: var(--purp, #7c5cff); }
-.progress-steps li.failed::before { content: "\2717"; color: var(--err, #ff3d5a); }
+.progress-steps li.current::before { content: "\25B6"; color: var(--purp); }
+.progress-steps li.failed::before { content: "\2717"; color: var(--red); }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 0.3rem 1rem; margin: 0.8rem 0; font-size: 0.85rem; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; word-break: break-all; }
 .form-grid { display: grid; gap: 0.4rem; margin: 0.6rem 0; }
 .form-grid label { font-size: 0.85rem; color: var(--muted); margin-top: 0.4rem; }
 .form-grid input, .form-grid textarea { width: 100%; box-sizing: border-box; font-family: inherit; }
-.chip-muted { background: rgba(128, 128, 128, 0.15); color: var(--muted); }
+.chip-muted { background: color-mix(in srgb, var(--muted) 15%, transparent); color: var(--muted); }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.panel-highlight { outline: 2px solid var(--purp, #7c5cff); outline-offset: 2px; }
+.panel-highlight { outline: 2px solid var(--purp); outline-offset: 2px; }
 
 /* ============================================================
    Estate setup pages (setup.html). Reuses the console tokens above.
