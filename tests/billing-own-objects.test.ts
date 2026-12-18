@@ -6,7 +6,7 @@ import { freshStore, type MemStore } from "./helpers";
 import { createUser, getUserById, saveUser, type User } from "../src/lib/users";
 import { issueSession, sessionCookie } from "../src/lib/session";
 import { checkoutOpen, createCheckoutSession, createPortalSession, effectiveTier, stripeConfig } from "../src/lib/stripe";
-import { FOREIGN_EVENTS_KEY, handleStripeEvent, isGrantingUser } from "../src/lib/billing";
+import { FOREIGN_EVENTS_KEY, UNAPPLIED_PURCHASES_PREFIX, handleStripeEvent, isGrantingUser } from "../src/lib/billing";
 import { getEstate } from "../src/lib/estates";
 
 const ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_ours" };
@@ -195,6 +195,7 @@ describe("mode is kept", () => {
     const answer = globalThis.fetch;
     globalThis.fetch = (async (url: string, init?: any) => (url.endsWith("/v1/subscriptions/sub_gone") ? ok({ id: "sub_gone", status: "canceled" }) : answer(url, init))) as typeof fetch;
     expect((await buy()).status).toBe(200);
+    expect(await store.get(UNAPPLIED_PURCHASES_PREFIX + "cs_1")).toMatchObject({ user_id: user.id, subscription_id: "sub_gone" });
   });
 
   it("test_record_cannot_block_or_grant_live", async () => {
