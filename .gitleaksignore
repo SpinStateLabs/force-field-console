@@ -24,3 +24,5 @@ f974b80c30745b08eae3b76a76e29c18fb666f41:public/app.js:curl-auth-header:328
 b721e5fcff5c82eb60cbbd973dfa959408fe5de6:tests/gateway-allowlist.test.ts:generic-api-key:18
 # made-up token id used as a URL part in route tests (re-attributed to a merge-from-main commit by --diff-merges=first-parent; same blob as a7ba70b)
 b2e553111791be53f551bc3ef5b668bfcb784f9d:tests/gateway-allowlist.test.ts:generic-api-key:18
+# made-up key-shaped string in a health test (asserts it is never echoed); the file now builds it at run time, but this commit still holds the literal
+0d4b1fa74f1501e40ab03ae993b0946e9aeaaafa:tests/health-guard-fields.test.ts:stripe-access-token:95
