@@ -22,7 +22,6 @@ const DOCUMENTED: [string, string][] = [
   ["POST", "/registry/agents"],
   ["GET", "/registry/agents"],
   ["POST", "/delegation/tokens"],
-  ["POST", `/delegation/tokens/${TOKEN}/revoke`],
   ["POST", "/sentinel/check"],
   ["POST", "/gateway/v1/messages"],
   ["GET", "/gateway/presets"],
@@ -76,7 +75,9 @@ const EXCLUDED: [string, string][] = [
   ["GET", "/registry/agents/invoice-bot"],
   ["POST", "/registry/agents/invoice-bot/attest"],
   ["POST", "/registry/discover"],
-  // delegation beyond mint/revoke
+  // delegation beyond mint (revoke is an operator action, not a customer route: decision line 34 A)
+  ["POST", `/delegation/tokens/${TOKEN}/revoke`],
+  ["GET", `/delegation/tokens/${TOKEN}/revoke`],
   ["GET", `/delegation/tokens/${TOKEN}`],
   ["POST", "/delegation/introspect"],
   ["POST", "/delegation/oauth/introspect"],
@@ -112,7 +113,6 @@ const WRONG_METHOD: [string, string][] = [
   ["DELETE", "/registry/agents"],
   ["PATCH", "/delegation/tokens"],
   ["GET", "/delegation/tokens"], // the token list is not forwarded: the path exists only for POST (mint)
-  ["GET", `/delegation/tokens/${TOKEN}/revoke`],
   ["GET", "/gateway/v1/messages"],
   ["POST", "/ledger/health"],
   ["HEAD", "/ledger/health"],
