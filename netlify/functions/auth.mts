@@ -1,9 +1,10 @@
 // auth.mts — Force-Field Console v0.1.0
-// Registration, login, logout. Session is an HS256 JWT in the ff_session cookie.
+// Registration, login, logout. A session is a signed cookie plus a record on the server (src/lib/session.ts).
 // Never log emails, passwords, or tokens.
 import type { Context, Config } from "@netlify/functions";
-import { createUser, verifyUser, BadEmail, WeakPassword, EmailTaken } from "../../src/lib/users";
-import { issueSession, sessionCookie, clearSessionCookie } from "../../src/lib/session";
+import { createUser, BadEmail, WeakPassword, EmailTaken } from "../../src/lib/users";
+import { issueSession, endSession, sessionCookie, clearSessionCookie } from "../../src/lib/session";
+import { verifyLogin } from "../../src/lib/account-sessions";
 import { effectiveTier } from "../../src/lib/stripe";
 import { takeAttempt } from "../../src/lib/authlimit";
 import { env } from "../../src/lib/store";
@@ -28,6 +29,16 @@ export default async (req: Request, context: Context): Promise<Response> => {
   }
 
   if (pathname === "/api/auth/logout") {
+    try {
+      await endSession(req);
+    } catch (e: any) {
+      console.error("ALERT logout_failed", String(e?.message ?? e).slice(0, 200));
+      return json(
+        503,
+        { error: { code: "logout_failed", message: "This browser is signed out, but the server could not record it. Sign in and use Log out everywhere." } },
+        { "set-cookie": clearSessionCookie() },
+      );
+    }
     return new Response(null, {
       status: 204,
       headers: { "set-cookie": clearSessionCookie() },
@@ -80,11 +91,12 @@ export default async (req: Request, context: Context): Promise<Response> => {
   }
 
   if (pathname === "/api/auth/login") {
-    const user = await verifyUser(email, password);
-    if (!user) {
+    const checked = await verifyLogin(email, password);
+    if (!checked) {
       return err(401, "invalid_credentials", "Email or password is incorrect.");
     }
-    const token = await issueSession(user.id);
+    const { user } = checked;
+    const token = await issueSession(user.id, checked.credVersion);
     return json(200, { email: user.email, tier: effectiveTier(user) }, { "set-cookie": sessionCookie(token) });
   }
 

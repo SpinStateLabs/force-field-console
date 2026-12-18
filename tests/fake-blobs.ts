@@ -10,6 +10,8 @@ export class FakeBlobs {
   failNextConditional: number | null = null;
   /** The next conditional write is applied, then answered 500. */
   loseNextAnswer = false;
+  /** Every delete is answered like this and removes nothing. */
+  failDelete: number | null = null;
 
   fetch = async (input: any, init: any = {}): Promise<Response> => {
     const url = new URL(String(input));
@@ -31,6 +33,7 @@ export class FakeBlobs {
       return current ? new Response(current.body, { status: 200, headers: { etag: current.etag } }) : new Response(null, { status: 404 });
     }
     if (method === "DELETE") {
+      if (this.failDelete !== null) return new Response(null, { status: this.failDelete });
       this.records.delete(key);
       return new Response(null, { status: 204 });
     }
