@@ -6,7 +6,7 @@
 // rehearsal test; the live restore rehearsal is owed to the deployer.
 
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync, renameSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "./db";
@@ -16,10 +16,14 @@ import { DatabaseSync as Db } from "./db";
 
 const MAGIC = Buffer.from("FFEWBK1\n");
 
-/** Write, read and list; no delete (D5c). `put` fails when the key exists. */
+/** Write, read and list; no delete (D5c). `put` fails when the key exists. `exists` and `list` serve the D5d epoch
+ *  fence and receiver re-seed. */
 export interface BackupTarget {
   put(key: string, bytes: Buffer): void;
   get(key: string): Buffer;
+  exists(key: string): boolean;
+  /** Every key that starts with `prefix`, in no promised order. */
+  list(prefix: string): string[];
 }
 
 export class LocalTarget implements BackupTarget {
@@ -32,10 +36,30 @@ export class LocalTarget implements BackupTarget {
   get(key: string): Buffer {
     return readFileSync(join(this.root, key));
   }
+  exists(key: string): boolean {
+    return existsSync(join(this.root, key));
+  }
+  list(prefix: string): string[] {
+    const out: string[] = [];
+    const walk = (rel: string): void => {
+      const abs = join(this.root, rel);
+      if (!existsSync(abs)) return;
+      for (const e of readdirSync(abs, { withFileTypes: true })) {
+        const k = rel ? `${rel}/${e.name}` : e.name;
+        if (e.isDirectory()) walk(k); else if (k.startsWith(prefix)) out.push(k);
+      }
+    };
+    walk("");
+    return out;
+  }
+}
+
+export function backupPrefix(epoch: number): string {
+  return `backups/${String(epoch).padStart(12, "0")}/`;
 }
 
 export function backupKey(epoch: number, seq: number): string {
-  return `backups/${String(epoch).padStart(12, "0")}/${String(seq).padStart(16, "0")}.sqlite.enc`;
+  return `${backupPrefix(epoch)}${String(seq).padStart(16, "0")}.sqlite.enc`;
 }
 
 function aad(objectKey: string): Buffer {
