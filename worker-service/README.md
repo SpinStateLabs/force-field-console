@@ -38,5 +38,6 @@ Tests: `tests/worker-service/` (run by the repository's `npx vitest run`).
   here); owed with the image eligibility work.
 - **Open question for C-W4-16 check (k):** the item row asks for health "reachable only on the worker's own network",
   while D4a asks that nothing on that network can open the port. The bind here is the private address; which reading
-  holds is for that check.
+  holds is for that check. The same check must confirm that Fly's `[checks]` probe reaches a port bound only to
+  the private (6PN) address; if it does not, the check fails and the deploy stops (fails closed, nothing exposed).
 - **Image build:** the Dockerfile and the CI digest pin (D3a) come with the image release path.
