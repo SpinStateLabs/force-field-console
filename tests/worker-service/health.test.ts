@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { request } from "node:http";
 import { checkHealthHost, HEALTH_BODY, startHealth } from "../../worker-service/src/health";
 
-describe("health on the private network only (ADR-0165 D3a, D4a)", () => {
+describe("health on the private network only (ADR-0165 D4a)", () => {
   it("refuses a wildcard or public bind", () => {
     for (const h of [undefined, "", "0.0.0.0", "::", "[::]", "203.0.113.7", "example.com"]) {
       expect(() => checkHealthHost(h)).toThrow();
