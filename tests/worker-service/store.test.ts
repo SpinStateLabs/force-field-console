@@ -1,12 +1,15 @@
-import { describe, expect, it, afterEach } from "vitest";
+import { describe, expect, it, afterEach, beforeEach } from "vitest";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "../../worker-service/src/db";
 import { openStore, StoreLocked, storeSeq } from "../../worker-service/src/store";
 import { appendAudit, verifyAudit, GENESIS } from "../../worker-service/src/audit";
 import { tempDir } from "./helpers";
 
-let t = tempDir();
-afterEach(() => { t.cleanup(); t = tempDir(); });
+let t: ReturnType<typeof tempDir>;
+beforeEach(() => { t = tempDir(); });
+afterEach(() => t.cleanup());
 
 describe("worker store (ADR-0165 D5a, D5 (c))", () => {
   it("a second writer on the same file refuses to start", () => {
@@ -16,6 +19,16 @@ describe("worker store (ADR-0165 D5a, D5 (c))", () => {
     first.close();
     openStore(path).close(); // the lock goes with the first process
   });
+
+  it("a second OS process is refused while the first holds the store, and opens once it is closed", () => {
+    const path = join(t.dir, "w.sqlite");
+    const child = () => execFileSync(fileURLToPath(new URL("../../node_modules/.bin/vite-node", import.meta.url)),
+      [fileURLToPath(new URL("./lock-child.ts", import.meta.url)), path], { encoding: "utf8" });
+    const first = openStore(path);
+    expect(child()).toMatch(/^LOCKED$/m);
+    first.close();
+    expect(child()).toMatch(/^OPENED$/m);
+  }, 60_000);
 
   it("the lock holds on an existing store too, where opening writes nothing new", () => {
     const path = join(t.dir, "w.sqlite");

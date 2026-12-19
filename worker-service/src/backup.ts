@@ -6,9 +6,9 @@
 // rehearsal test; the live restore rehearsal is owed to the deployer.
 
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync, renameSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
-import { tmpdir } from "node:os";
 import type { DatabaseSync } from "./db";
 import { verifyAudit } from "./audit";
 import { storeSeq } from "./store";
@@ -46,9 +46,13 @@ export function sameKey(a: Buffer, b: Buffer): boolean {
   return a.length === b.length && a.equals(b);
 }
 
-/** Snapshot, encrypt and write the store; returns the object key. */
-export function backup(db: DatabaseSync, key: Buffer, target: BackupTarget, epoch: number): string {
-  const dir = mkdtempSync(join(tmpdir(), "ffew-bk-"));
+const TAG = 16;
+const HEADER = MAGIC.length + 12 + TAG;
+
+/** Snapshot, encrypt and write the store; returns the object key. `scratchDir` must be on the store's own encrypted
+ *  volume (the store's folder): the plain snapshot exists there only until it is encrypted. */
+export function backup(db: DatabaseSync, key: Buffer, target: BackupTarget, epoch: number, scratchDir: string): string {
+  const dir = mkdtempSync(join(scratchDir, ".ffew-bk-"));
   try {
     const snap = join(dir, "snap.sqlite");
     db.prepare("VACUUM INTO ?").run(snap);
@@ -69,21 +73,29 @@ export function backup(db: DatabaseSync, key: Buffer, target: BackupTarget, epoc
 export function restore(target: BackupTarget, objectKey: string, key: Buffer, freshPath: string): { seq: number; hash: string } {
   if (existsSync(freshPath)) throw new Error("restore needs a fresh path");
   const blob = target.get(objectKey);
-  if (!blob.subarray(0, MAGIC.length).equals(MAGIC)) throw new Error("not a worker backup");
+  if (blob.length <= HEADER || !blob.subarray(0, MAGIC.length).equals(MAGIC)) throw new Error("not a worker backup");
   const nonce = blob.subarray(MAGIC.length, MAGIC.length + 12);
-  const tag = blob.subarray(MAGIC.length + 12, MAGIC.length + 28);
-  const decipher = createDecipheriv("aes-256-gcm", key, nonce);
+  const decipher = createDecipheriv("aes-256-gcm", key, nonce, { authTagLength: TAG });
   decipher.setAAD(aad(objectKey));
-  decipher.setAuthTag(tag);
-  const plain = Buffer.concat([decipher.update(blob.subarray(MAGIC.length + 28)), decipher.final()]);
-  writeFileSync(freshPath, plain, { flag: "wx" });
-  const db = new Db(freshPath);
+  decipher.setAuthTag(blob.subarray(MAGIC.length + 12, HEADER));
+  const plain = Buffer.concat([decipher.update(blob.subarray(HEADER)), decipher.final()]);
+  // Checked under a temporary name and renamed only when whole, so a refused restore leaves nothing at freshPath.
+  const staging = `${freshPath}.restoring-${randomUUID()}`;
+  writeFileSync(staging, plain, { flag: "wx" });
   try {
-    const head = verifyAudit(db);
+    const db = new Db(staging);
+    let head: { seq: number; hash: string };
+    try {
+      head = verifyAudit(db);
+    } finally {
+      db.close();
+    }
     const want = Number(objectKey.split("/")[2].split(".")[0]);
     if (head.seq !== want) throw new Error(`restored head ${head.seq} is not the backup's sequence ${want}`);
+    if (existsSync(freshPath)) throw new Error("restore needs a fresh path");
+    renameSync(staging, freshPath);
     return head;
   } finally {
-    db.close();
+    rmSync(staging, { force: true });
   }
 }

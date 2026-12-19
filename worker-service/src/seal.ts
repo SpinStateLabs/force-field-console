@@ -4,6 +4,7 @@
 
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "./db";
+import { appendAudit } from "./audit";
 
 export function parseKey(name: string, value: string | undefined): Buffer {
   const key = value ? Buffer.from(value, "base64") : Buffer.alloc(0);
@@ -21,8 +22,17 @@ export function seal(db: DatabaseSync, key: Buffer, estateId: string, name: stri
   const cipher = createCipheriv("aes-256-gcm", key, nonce);
   cipher.setAAD(aad(estateId, name, version));
   const ciphertext = Buffer.concat([cipher.update(value), cipher.final()]);
-  db.prepare("INSERT INTO sealed_secrets (estate_id, name, version, nonce, ciphertext, tag, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .run(estateId, name, version, nonce, ciphertext, cipher.getAuthTag(), now.toISOString());
+  // Every write appends an audit row in the same transaction, so the store sequence (the audit head) counts it.
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare("INSERT INTO sealed_secrets (estate_id, name, version, nonce, ciphertext, tag, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(estateId, name, version, nonce, ciphertext, cipher.getAuthTag(), now.toISOString());
+    appendAudit(db, "sealed", { estate_id: estateId, name, version }, now);
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
 }
 
 /** The plain value, or an error when the key is wrong or the row was altered or moved. */
@@ -30,7 +40,7 @@ export function unseal(db: DatabaseSync, key: Buffer, estateId: string, name: st
   const r = db.prepare("SELECT nonce, ciphertext, tag FROM sealed_secrets WHERE estate_id = ? AND name = ? AND version = ?")
     .get(estateId, name, version);
   if (!r) throw new Error("no such sealed secret");
-  const decipher = createDecipheriv("aes-256-gcm", key, r.nonce as Uint8Array);
+  const decipher = createDecipheriv("aes-256-gcm", key, r.nonce as Uint8Array, { authTagLength: 16 });
   decipher.setAAD(aad(estateId, name, version));
   decipher.setAuthTag(r.tag as Uint8Array);
   return Buffer.concat([decipher.update(r.ciphertext as Uint8Array), decipher.final()]);

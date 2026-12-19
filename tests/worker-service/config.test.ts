@@ -14,6 +14,15 @@ describe("ff-estate-worker fly.toml (ADR-0165 D4a, D5d Suspend)", () => {
     expect(lines.some((l) => /suspend/i.test(l))).toBe(false);
   });
 
+  it("declares Fly's machine check on the health route, the one inbound source (D4a)", () => {
+    expect(toml).toMatch(/^\[checks\]$/m);
+    const block = toml.slice(toml.indexOf("[checks.health]"));
+    expect(block).toMatch(/type = "http"/);
+    expect(block).toMatch(/port = 8080/);
+    expect(block).toMatch(/path = "\/health"/);
+    expect(toml).toMatch(/WORKER_HEALTH_PORT = "8080"/);
+  });
+
   it("is the worker app with its store on its own volume and health on the private address", () => {
     expect(toml).toMatch(/^app = "ff-estate-worker"$/m);
     expect(toml).toMatch(/destination = "\/data"/);

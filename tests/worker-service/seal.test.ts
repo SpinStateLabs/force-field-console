@@ -1,12 +1,13 @@
-import { describe, expect, it, afterEach } from "vitest";
+import { describe, expect, it, afterEach, beforeEach } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { openStore } from "../../worker-service/src/store";
 import { parseKey, seal, unseal } from "../../worker-service/src/seal";
 import { key, tempDir } from "./helpers";
 
-let t = tempDir();
-afterEach(() => { t.cleanup(); t = tempDir(); });
+let t: ReturnType<typeof tempDir>;
+beforeEach(() => { t = tempDir(); });
+afterEach(() => t.cleanup());
 
 describe("sealed secrets (ADR-0165 D6)", () => {
   it("a sealed row opens with the worker key and cannot be read without it", () => {

@@ -4,8 +4,9 @@
 # [build] block names one here. Region, machine size and volume size are [placeholder] (D3c, money; C-W4-34).
 #
 # No [http_service] and no [[services]] block: the Fly proxy forwards nothing to this app (D4a: no inbound traffic),
-# and with no service block no proxy auto-stop or suspend applies (D5d "Suspend"). Health is served on the private
-# address only (src/health.ts). tests/worker-service/config.test.ts holds these rules.
+# and with no service block no proxy auto-stop or suspend applies (D5d "Suspend"). The one inbound source is Fly's own
+# machine check under [checks] (D4a); the route answers a fixed status with no data (src/health.ts). The deployer
+# allocates no public and no Flycast address (D4a). tests/worker-service/config.test.ts holds these rules.
 
 app = "ff-estate-worker"
 
@@ -17,3 +18,12 @@ app = "ff-estate-worker"
 [[mounts]]
   source = "ffew_store"
   destination = "/data"
+
+[checks]
+  [checks.health]
+    type = "http"
+    port = 8080
+    path = "/health"
+    method = "get"
+    interval = "30s"
+    timeout = "5s"

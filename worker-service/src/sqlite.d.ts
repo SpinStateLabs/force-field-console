@@ -1,4 +1,4 @@
-// The part of Node's built-in `node:sqlite` (Node >= 22.12, no flag) that the worker uses. The repository pins
+// The part of Node's built-in, experimental `node:sqlite` that the worker uses (on the pinned Node, src/db.ts NODE_PIN). The repository pins
 // @types/node 20, which has no declaration for it; this file declares only what is called, so a wrong call still fails
 // the type check. Remove it when @types/node is raised to 22.
 declare module "node:sqlite" {

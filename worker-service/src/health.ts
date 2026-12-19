@@ -1,7 +1,9 @@
-// Health route reachable only on the worker's own private network (ADR-0165 D3a, D4a). The server binds to one
-// address that must be the machine's private (6PN) address, given as WORKER_HEALTH_HOST; a wildcard or loopback-free
-// public bind is refused at start. The Fly configuration declares no service, so the Fly proxy forwards nothing to
-// it (fly.toml; tests/worker-service/config.test.ts). The answer carries the store sequence and nothing secret.
+// Health route for Fly's machine check (ADR-0165 D4a). The server binds to one address, WORKER_HEALTH_HOST, which must
+// be the machine's private (6PN) address or loopback; a wildcard or public address is refused at start. Loopback is
+// accepted for tests and is unreachable from off the machine. The Fly configuration declares no service, so the Fly
+// proxy forwards nothing to it, and declares the check under [checks] (fly.toml; config.test.ts). The route accepts no
+// body and answers a fixed status with no data (D4a). Whether anything else on the worker's own network can open the
+// port is C-W4-16 check (k).
 
 import { createServer, type Server } from "node:http";
 
@@ -15,15 +17,22 @@ export function checkHealthHost(host: string | undefined): string {
   return h;
 }
 
-export function startHealth(host: string | undefined, port: number, seq: () => number): Promise<Server> {
+export const HEALTH_BODY = "ok";
+
+export function startHealth(host: string | undefined, port: number): Promise<Server> {
   const bind = checkHealthHost(host);
   const server = createServer((req, res) => {
     if (req.method !== "GET" || req.url !== "/health") {
       res.writeHead(404).end();
       return;
     }
-    res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-    res.end(JSON.stringify({ status: "ok", store_seq: seq() }));
+    const length = Number(req.headers["content-length"] ?? "0");
+    if (length !== 0 || req.headers["transfer-encoding"] !== undefined) {
+      res.writeHead(400).end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" });
+    res.end(HEALTH_BODY);
   });
   return new Promise((resolve, reject) => {
     server.once("error", reject);
