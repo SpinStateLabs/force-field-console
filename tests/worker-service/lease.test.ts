@@ -520,7 +520,7 @@ describe("a claim writes its epoch and audit row in one transaction", () => {
 
 describe("test-only reference receiver stays out of the worker's source", () => {
   it("no file under worker-service/src imports receiver-ref", () => {
-    for (const f of readdirSync("worker-service/src")) {
+    for (const f of readdirSync("worker-service/src", { recursive: true }).map(String).filter((n) => n.endsWith(".ts"))) {
       expect(readFileSync(join("worker-service/src", f), "utf8")).not.toMatch(/receiver-ref/);
     }
   });
