@@ -56,7 +56,13 @@ netlify dev
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `SESSION_SECRET` | Yes | HMAC secret for HS256 session JWTs. Auth endpoints fail without it. |
+| `SESSION_SECRET` | Yes | HMAC key of the attempt counters (`src/lib/authlimit.ts`). Sessions are server-side records and no longer use it. Auth endpoints fail without it. |
+| `CONSOLE_OIDC` | No (default off) | Only the exact value `on` mounts the OIDC client (`/auth/start`, `/auth/callback`) and the claim start (`/api/auth/claim`); anything else answers 404 and the legacy login works as before. |
+| `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | With `CONSOLE_OIDC=on` | The `ff-console` client of the account plane's tenant (`infra/auth0/clients.yaml`), `client_secret_post`. Set by name in Netlify; never committed. |
+| `OIDC_REDIRECT_URI` | No | Must equal `https://ops-console.force-field.ai/auth/callback`; any other value refuses to start. |
+| `CLAIM_PENDING_TTL_S` | With `CONSOLE_OIDC=on` | Lifetime of a pending claim, whole seconds. REQUIRED: canonical digits, 3600 to 7776000; unset or outside refuses claims (`open_value_unset`). The value to set is `[placeholder]` for Don. |
+| `OIDC_TOKEN_TIMEOUT_MS` | No | Timeout of the token exchange; `[placeholder]` default 10000. |
+| `OIDC_IAT_SKEW_S` | No (default 0) | How far an ID token's `iat` may be ahead of the clock (open value `IAT_SKEW_S` of `specs/handoff-protocol.md`). |
 | `STRIPE_SECRET_KEY` | For billing | Stripe secret key. Billing is configured only when all four `STRIPE_*` variables are set. |
 | `STRIPE_WEBHOOK_SECRET` | For billing | Signing secret of the `/api/billing/webhook` endpoint (`whsec_…`). |
 | `STRIPE_PRICE_OPERATOR` | For billing | Stripe Price id billed for Operator. |
@@ -70,6 +76,93 @@ netlify dev
 | `FLY_REGION` | No | Region for new estates (default `yyz`). |
 | `FLY_ESTATE_MEMORY_MB` | No | Machine memory (default 2048; the thirteen services need it). |
 | `URL` | Set by Netlify | Used for the Stripe success/cancel/return URLs; falls back to the request origin. |
+
+## Sign-in and claim (C-W2-21a; ADR-0159 I3, I8, I9, I10)
+
+- The Console is an OIDC client of `https://login.force-field.ai/` (authorization code, PKCE S256, state in a
+  `__Host-ff_prelogin` cookie, nonce, exact issuer, audience = our client id, RS256 only; `src/lib/oidc.ts`).
+  Behind `CONSOLE_OIDC`, default off. Only `(issuer, subject)` is taken; the subject must be one of the three frozen
+  shapes (`infra/auth0/ISSUER.md`). Organisation and seat from the account plane are not read yet (owed, below).
+- **Claim** of a legacy account (`POST /api/auth/claim`, then the callback): needs a live legacy password session AND
+  a live `ff_live_` key of the SAME account in one flow. Under the account's lock it writes the claim marker
+  (`pending`), binds the account to the subject, ends EVERY session of the account (a session floor plus the records),
+  revokes EVERY key record owned by the account (by the owner field of each `keys/*` record, from a fresh read, not
+  only the list on the user record) except the proving key, writes a revocation event to a local outbox, and only then
+  marks the claim `done`. From the moment the marker exists (pending or done) the account has no password sign-in
+  (login answers 401, the same as a wrong password) and no legacy session is honoured. Key issue and revoke take the
+  same lock.
+- A claim cut short (for example the feed cannot be written) stays `pending`; the SAME subject finishes it by signing in
+  again (`/auth/start`). It lapses after `CLAIM_PENDING_TTL_S` with a `claim_expired` audit event, frees the subject's
+  seat row, and the account can then be claimed again with the same proof as a first claim. The value is required: unset
+  or invalid refuses every claim step with `open_value_unset`. The value is canonical ASCII digits within 3600 to 7776000
+  (1 hour to 90 days; coordinator ruling 2026-12-20, same bounds as the cost-optimizer claim TTL); the value to set is
+  `[placeholder]` for Don. A lapsed claim keeps the account closed until it is processed (login does it, audit first).
+  The FIRST subject to open a claim on an account keeps priority for good: after a lapse only that subject may claim
+  it; any other gets the neutral `key_unknown`, with `claim_subject_locked` in the audit and log. An operator reset of
+  that priority is OWED (not built).
+  The first-claimant record is written only once the claim stays (after the estate and seat checks), so a refused first
+  claim locks nothing. A resume refused for estate secrets ENDS the claim at once (a `claim_ended` audit event first; if
+  it cannot be written the claim stays pending): the marker and seat row go, the password login reopens, and the
+  first-claimant record stays. Markers and outbox events carry `subject_hash` (sha256 of issuer, newline, subject), never
+  the raw subject; outbox keys are unique and create-only. A lock timeout in the callback redirects with
+  `claim_error=busy` (the pre-login record is spent), not a retryable 503; login still answers 503 and checks the password first.
+  The pending marker itself also binds the first claimant (a store error can cut a claim before the record is written): a
+  different subject is refused with the neutral answer and the audit, and every path that keeps or ends a claim that STAYED (resume,
+  the first path once its checks pass, the end on estate secrets at resume) writes the record first, after a
+  `claim_subject_recorded` outbox event; if either write fails nothing proceeds and the marker stays. A first-path refusal
+  before its checks pass (estate secrets, a seat held elsewhere) drops its marker and writes no record. A lapse writes the record only under the round-8 rule below. A lapse or an end on estate secrets also raises the session
+  floor before the marker goes, so a session minted before a cut claim does not return. OIDC session records store
+  `subject_hash`, never the raw subject. The marker format before round 4 (raw `subject`) never shipped (C-W2-21a was never
+  pushed or deployed, and `CONSOLE_OIDC` is off), so no migration is needed.
+  A subject that already holds a seat in another account is refused in the callback BEFORE the marker is written (neutral
+  `key_unknown` outside; a `claim_refused` event and log, hashed subject; no marker, no record). A lapse writes no
+  first-claimant record for a subject whose claim is DONE on another account (`claim_subject_not_recorded`, reason
+  `subject_done_elsewhere`); a subject only PENDING elsewhere is recorded. A lost record race writes a compensating
+  `claim_subject_record_lost` event. `claim_subject_locked` and `claim_refused` events are capped per subject hash AND account
+  (the login per-account numbers, reused); over the cap the refusal and the log line stand and no event is written.
+  A lapse is NEVER blocked by the first-claimant record (round 8): audit event, floor, seat freed, marker deleted, whatever the
+  record says. The record decides only whether the lapse WRITES one for the marker's subject (none exists, the subject is not
+  released and not DONE on another account; otherwise a `claim_subject_not_recorded` event says why); an existing record is left
+  untouched. Only a store or feed FAULT stops a lapse (the marker stays, access stays closed, retry).
+  RUNBOOK: the stuck state "record and marker name different subjects" is no longer reachable from ordinary operation plus
+  faults (a stale record is voided or refused BEFORE a marker is written, and a lapse ignores it). The operator reset stays for
+  CORRUPTION only (a hand-edited or damaged `claim_subject/<uid>` or `claims/<uid>`); until it exists an operator repairs them by
+  hand under the account's lock.
+  READ-TIME N2 (coordinator, rounds 7 and 8): a first-claimant record, or a pending marker, whose subject is DONE on a DIFFERENT
+  account does not bind. "Done" is read from the authoritative state: the seat row `identity/<hash>` names the other account and
+  THAT account's marker `claims/<other>` is `done` for this subject (the seat row carries no status). A subject only PENDING
+  elsewhere still binds (its seat can still be freed). The read is under the account lock, in the same critical section as the
+  void. A stale record is evaluated BEFORE the marker is written (and in a resume before anything is written): if it binds the
+  caller is refused (neutral, audited); if not, the void runs now: the `claim_subject_released` event (hashed subject), then the
+  create-only tombstone `claim_subject_released/<uid>/<hash>`, then the delete. If the void cannot complete (event, tombstone
+  or delete fails) the caller is refused and nothing is written for it (no marker, no seat); a tombstone failure also writes a
+  compensating `claim_subject_release_failed` event and a log line. A crash after the tombstone leaves a record that the next
+  claim voids; a subject with a tombstone never gains priority on that account again (refused neutrally and audited), even
+  after it frees its other seat. If the seat lookup throws the record binds; if the lookup throws where a record would be written
+  (the defence check) no record is written and the failure is retryable.
+  Race between the two reads (residual accepted by coordinator ruling 2026-12-20; narrowed in round 9): the seat row and the other account's marker are read
+  separately, outside that account's lock. A DONE marker is terminal (only `finalize` writes `done`; every delete of `claims/`
+  is of a pending marker), so a done read cannot be undone afterwards; until the operator reset exists no path undoes it. The
+  remaining window is a pending claim that lapses, or is replaced, between the two reads: "done elsewhere" therefore requires the
+  marker to be present, `done`, AND name this subject; otherwise the record binds (tests "S-1 guard"). A stale read can only
+  err toward binding.
+  Outbox consumers: a void retried after a tombstone failure emits `claim_subject_released` again (released, release_failed,
+  released), so consumers de-duplicate on (account, subject_hash, type). Outbox keys embed the type name, so within one
+  millisecond they do not sort in event order: order by the event's `at` and arrival, never by key (events from one request share `at`; arrival sequencing is owed by
+  C-W2-16, the signed and sequenced feed).
+  Every refusal logs its TRUE code (`claim_subject_locked`, `claim_refused`, ...); the person sees only `key_unknown`. A subject
+  seated elsewhere that loses the race at the seat write gets the same neutral answer and `claim_refused` event as the pre-marker
+  check. `claim_refused` and `claim_subject_locked` events share one cap, keyed by subject hash plus account.
+- Refusal reason codes: `no_password_session`, `key_unknown`, `key_revoked`, `key_other_account`, `already_claimed`,
+  `subject_shape_invalid`, `estate_secrets`, `too_many_attempts`, `revocation_feed_failed`,
+  `open_value_unset`; each is logged by code, nothing else. An account with per-estate secrets derived for it (any
+  estate record, or a released-estate copy) is refused and stays on the legacy login until C-W2-21b.
+- The password login stays, as claim proof only; it is not closed here (C-W6-37..39). Only `auth.mts` reads a
+  password (`tests/password-route-guard.test.ts`).
+- Counts before the change: `npx vite-node scripts/legacy-counts.ts` (read-only, counts only, no personal data); the
+  deployer runs it against the live store.
+- Owed (not built): the account plane's signed revocation feed (the outbox is a local stub); organisation and seat from the
+  account plane; audited operator reset of the first-claimant priority, CLI only, no UI (follow-up plan row).
 
 ## Deploy (Netlify)
 
@@ -350,8 +443,13 @@ verified, not what a mature SaaS would do.
   if the tick is not running (previews, a paused site) they lapse and the gateway's own calls
   are refused until the next tick.
 - **No email verification.** Any address matching a basic format check can register.
-- **Sessions are not server-revocable.** Session JWTs are stateless; logout clears the
-  cookie but an already-issued token remains valid until its 7-day expiry.
+- **Sessions are server-side and revocable** (C-W2-21a). The `__Host-ff_session` cookie holds an opaque id; the
+  store holds its hash, a CSRF token and a 7-day expiry. Logout deletes the record; a claim ends every session of the
+  account. Every write needs the CSRF token in `x-csrf-token` (returned by login, register and `/api/me`). The
+  cookie is `__Host-` prefixed, `HttpOnly`, `Secure`, `Path=/`, no `Domain`, `SameSite=Lax` (Lax, not Strict: the
+  claim callback must see the legacy session on the redirect back from the identity provider; CSRF is the token's
+  job, not SameSite's). Releasing this signs everyone out once (docs/release.md section 6). The old `ff_session` JWT
+  cookie is no longer read.
 - **There is no shared estate.** The Sandbox tier has no engine behind it: the gateway refuses its
   keys until the account has a ready dedicated estate of its own.
 - **No streaming through the gateway.** Upstream responses are buffered; requests time

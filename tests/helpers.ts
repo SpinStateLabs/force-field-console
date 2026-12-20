@@ -80,3 +80,10 @@ export async function readyEstate(user: User): Promise<Estate> {
   await saveEstate(e);
   return e;
 }
+
+/** Headers for a state-changing request made with a session cookie "__Host-ff_session=<id>": the cookie plus its CSRF token. */
+export async function csrfHeaders(cookie: string): Promise<Record<string, string>> {
+  const { csrfFor } = await import("../src/lib/session");
+  const sid = cookie.slice(cookie.indexOf("=") + 1);
+  return { cookie, "x-csrf-token": (await csrfFor(sid)) ?? "" };
+}

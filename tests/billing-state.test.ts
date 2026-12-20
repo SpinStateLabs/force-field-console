@@ -7,7 +7,7 @@ import { checkoutOpen, effectiveTier, signPayload } from "../src/lib/stripe";
 import { createUser, getUserById, saveUser } from "../src/lib/users";
 import { issueKey } from "../src/lib/keys";
 import { issueSession, sessionCookie } from "../src/lib/session";
-import { freshStore } from "./helpers";
+import { freshStore, csrfHeaders } from "./helpers";
 
 const ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
 let saved: string | undefined;
@@ -28,7 +28,7 @@ afterEach(() => {
 async function checkout() {
   const user = await createUser("pay@example.com", "sufficiently-long-pass");
   const cookie = sessionCookie(await issueSession(user.id)).split(";")[0];
-  return billing(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: { cookie }, body: JSON.stringify({ tier: "operator" }) }), {} as any);
+  return billing(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ tier: "operator" }) }), {} as any);
 }
 const flags = async () => (await health(new Request("http://portal.test/api/health"), {} as any)).json();
 
@@ -50,7 +50,7 @@ describe("billing availability", () => {
     user.billing = { customer_id: "cus_1", subscription_id: "sub_1", status: "active", price_id: "price_op", tier: "operator", current_period_end: null, updated_at: "x", test_mode: true };
     await saveUser(user);
     const cookie = sessionCookie(await issueSession(user.id)).split(";")[0];
-    const r = await billing(new Request("http://portal.test/api/billing/portal", { method: "POST", headers: { cookie } }), {} as any);
+    const r = await billing(new Request("http://portal.test/api/billing/portal", { method: "POST", headers: await csrfHeaders(cookie) }), {} as any);
     expect(r.status).toBe(501);
     expect((await r.json()).error.code).toBe("billing_not_open");
     expect(calls.length).toBe(0);
