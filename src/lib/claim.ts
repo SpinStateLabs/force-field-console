@@ -64,7 +64,19 @@ export type RevocationEvent =
   | { type: "claim_refused"; account: string; issuer: string; subject_hash: string; reason: "subject_has_seat"; at: string }
   | { type: "claim_subject_record_lost"; account: string; issuer: string; subject_hash: string; at: string }
   | { type: "claim_subject_locked"; account: string; issuer: string; subject_hash: string; at: string }
-  | { type: "claim_expired"; account: string; issuer: string; subject_hash: string; started_at: string; expired_at: string; at: string };
+  | { type: "claim_expired"; account: string; issuer: string; subject_hash: string; started_at: string; expired_at: string; at: string }
+  // C-W2-40 (operator reset, src/lib/claim-reset.ts). Free text (operator, reason) is the operator's; everything else is hashed.
+  | {
+      type: "claim_priority_reset";
+      account: string;
+      issuer: string | null;
+      subject_hash: string;
+      operator: string;
+      reason: string;
+      before: { record_hash: string | null; marker: { status: string; subject_hash: string | null } | null };
+      commit: string;
+      at: string;
+    };
 export interface RevocationFeed {
   emit(event: RevocationEvent): Promise<void>;
 }
@@ -114,7 +126,7 @@ export async function checkProof(sessionReq: Request, hash: string | null, now: 
   return { ok: true, userId: s.userId, keyHash: hash, sessionHash: sha256hex(s.sid) };
 }
 
-const releasedKey = (userId: string, hash: string) => "claim_subject_released/" + userId + "/" + hash;
+export const releasedKey = (userId: string, hash: string) => "claim_subject_released/" + userId + "/" + hash;
 /** True when the release tombstone for this subject on this account exists: it never gains priority here again. */
 const released = async (userId: string, hash: string): Promise<boolean> => (await (await portalStore()).get(releasedKey(userId, hash), { type: "json" })) !== null;
 /**

@@ -98,8 +98,8 @@ netlify dev
   (1 hour to 90 days; coordinator ruling 2026-12-20, same bounds as the cost-optimizer claim TTL); the value to set is
   `[placeholder]` for Don. A lapsed claim keeps the account closed until it is processed (login does it, audit first).
   The FIRST subject to open a claim on an account keeps priority for good: after a lapse only that subject may claim
-  it; any other gets the neutral `key_unknown`, with `claim_subject_locked` in the audit and log. An operator reset of
-  that priority is OWED (not built).
+  it; any other gets the neutral `key_unknown`, with `claim_subject_locked` in the audit and log. An audited operator reset of
+  that priority exists (C-W2-40; "Operator reset", below).
   The first-claimant record is written only once the claim stays (after the estate and seat checks), so a refused first
   claim locks nothing. A resume refused for estate secrets ENDS the claim at once (a `claim_ended` audit event first; if
   it cannot be written the claim stays pending): the marker and seat row go, the password login reopens, and the
@@ -125,9 +125,8 @@ netlify dev
   released and not DONE on another account; otherwise a `claim_subject_not_recorded` event says why); an existing record is left
   untouched. Only a store or feed FAULT stops a lapse (the marker stays, access stays closed, retry).
   RUNBOOK: the stuck state "record and marker name different subjects" is no longer reachable from ordinary operation plus
-  faults (a stale record is voided or refused BEFORE a marker is written, and a lapse ignores it). The operator reset stays for
-  CORRUPTION only (a hand-edited or damaged `claim_subject/<uid>` or `claims/<uid>`); until it exists an operator repairs them by
-  hand under the account's lock.
+  faults (a stale record is voided or refused BEFORE a marker is written, and a lapse ignores it). The operator reset (C-W2-40, below) is for
+  CORRUPTION only (a hand-edited or damaged `claim_subject/<uid>` or `claims/<uid>`) only; a release is never undone by it.
   READ-TIME N2 (coordinator, rounds 7 and 8): a first-claimant record, or a pending marker, whose subject is DONE on a DIFFERENT
   account does not bind. "Done" is read from the authoritative state: the seat row `identity/<hash>` names the other account and
   THAT account's marker `claims/<other>` is `done` for this subject (the seat row carries no status). A subject only PENDING
@@ -142,7 +141,7 @@ netlify dev
   (the defence check) no record is written and the failure is retryable.
   Race between the two reads (residual accepted by coordinator ruling 2026-12-20; narrowed in round 9): the seat row and the other account's marker are read
   separately, outside that account's lock. A DONE marker is terminal (only `finalize` writes `done`; every delete of `claims/`
-  is of a pending marker), so a done read cannot be undone afterwards; until the operator reset exists no path undoes it. The
+  is of a pending marker), so a done read cannot be undone afterwards; the operator reset refuses it too (a DONE marker is out of its scope). The
   remaining window is a pending claim that lapses, or is replaced, between the two reads: "done elsewhere" therefore requires the
   marker to be present, `done`, AND name this subject; otherwise the record binds (tests "S-1 guard"). A stale read can only
   err toward binding.
@@ -161,8 +160,28 @@ netlify dev
   password (`tests/password-route-guard.test.ts`).
 - Counts before the change: `npx vite-node scripts/legacy-counts.ts` (read-only, counts only, no personal data); the
   deployer runs it against the live store.
+- Operator reset of the first-claimant priority (C-W2-40; CLI only, no route, no UI; run by the deployer). Use it for
+  corruption of `claim_subject/<uid>` or of a pending `claims/<uid>`. A RELEASE CANNOT BE UNDONE, not even by this reset: the
+  release tombstones `claim_subject_released/<uid>/*` are never read, deleted or touched (accepted ADR-0159 I3.P1: "A released
+  subject never regains priority on that account"). A real case for undoing a release goes to Don as an ADR-0159 Delta.
+  ALWAYS dry run first (no `--confirm`: reads, prints hashes and the plan, writes nothing):
+  `npx vite-node scripts/claim-reset.ts --account-id ID --operator-name NAME --reason TEXT --expect-subject-hash HASH|none`
+  then repeat the same line with `--confirm`.
+  Under the account lock, in order: the `claim_priority_reset` event (operator, reason, before-state, git commit; an AUDIT line
+  too), delete `claim_subject/<uid>`, then a pending marker is cleared with the steps of a lapse (session floor raised, this
+  account's seat row freed, marker deleted; NO `claim_expired` event and NO priority record is written). A DONE marker is never
+  reset (refused). With a record, `--expect-subject-hash` is the record's `subject_hash`; with no record but a marker (a pending
+  marker binds priority before the record exists), it is the marker's; when there is neither a record nor a marker there
+  is nothing to reset and the run is a NO-OP whatever the hash (exit 0, no event, nothing written; chosen over a refusal so that
+  "re-run with the same arguments" is always safe); `none` is accepted as a placeholder for "no record" and never matches an existing record. A record AND a pending marker naming
+  different subjects are refused (`record_marker_differ`, exit 1, fail closed; repair by hand). The commit comes from `git rev-parse HEAD` of the checkout it runs from; if it cannot be read
+  the run is refused. Exit codes: 0 done, no-op or dry run; 1 refused, nothing written (empty reason or operator, missing
+  argument, expect-hash mismatch, record and marker naming different subjects, DONE marker, lock busy: retry); 2 store or feed fault: the audit event may exist without the
+  change; re-run with the same arguments (the output lists `completed`). A second identical run after success finds neither
+  record nor marker and is a no-op (exit 0, no event). The next sign-in of a different subject can then claim the account. Do not put a raw
+  subject in `--reason`.
 - Owed (not built): the account plane's signed revocation feed (the outbox is a local stub); organisation and seat from the
-  account plane; audited operator reset of the first-claimant priority, CLI only, no UI (follow-up plan row).
+  account plane.
 
 ## Deploy (Netlify)
 
