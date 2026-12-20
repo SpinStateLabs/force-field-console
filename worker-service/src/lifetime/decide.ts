@@ -102,6 +102,8 @@ export function decideEvent(e: EstateRecord, kind: EventKind, rec: RecordInForce
       return { prev: e, next: { ...e, state: "stopped", stop_reason: reason, window_record_sequence: null },
         effects: STOP_EFFECTS(reason!), alerts: [], row: row.id };
     case "mark_pending_stop": // row 2b: no ready assertion, stop at completion
+      // T12: a pending dispute is never replaced by a later non-dispute reason (only won/lost clears a dispute).
+      if (e.pending_stop_reason === "dispute") return noChange(e);
       return { prev: e, next: { ...e, pending_stop_reason: reason }, effects: [], alerts: [], row: row.id };
     case "stop_at_ready": { // row 2b completion
       if (!e.pending_stop_reason) return noChange(e);

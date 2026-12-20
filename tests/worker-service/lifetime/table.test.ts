@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  STATES, apply, decide, decideEvent, gatewayAnswer, startExportOnly, type EstateRecord, type EstateState, type Input,
+  STATES, apply, decide, decideEvent, gatewayAnswer, type EstateRecord, type EstateState, type Input,
 } from "../../../worker-service/src/lifetime/index.ts";
 import { NOW, base, fakePorts, fixture, fromFixture, rec } from "./helpers";
 
@@ -159,7 +159,8 @@ describe("apply (executor)", () => {
   it("failed stop call is not persisted as stopped and alerts", async () => {
     const p = fakePorts({ stopFails: true });
     const r = await apply(decide(base(), rec("past_due"), NOW), p, NOW);
-    expect(r).toMatchObject({ applied: false }); expect(r.record).toEqual(base()); expect(p.calls).toContain("alert");
+    expect(r).toMatchObject({ applied: false }); expect({ ...r.record, record: null }).toEqual({ ...base(), record: null });
+    expect(p.calls).toContain("alert");
   });
   it("lease not held: zero port calls beyond the lease check (row 22)", async () => {
     for (const input of [rec("past_due"), rec("hold"), rec("active")]) {
@@ -195,23 +196,40 @@ describe("apply (executor)", () => {
   });
 });
 
-describe("export-only start (decision C, T5)", () => {
-  it("starts export-only, no re-mint, runs job, stops again, never opens gateway", async () => {
-    const e = stoppedBase("stopped"); const p = fakePorts();
-    const r = await startExportOnly(e, p);
-    expect(p.calls).toEqual(["leaseHeld", "startMachine:export-only", "export", "stopMachine"]);
-    expect(r.record).toBe(e);
-  });
-  it("refused under an open dispute, for dispute reason, or when not stopped / reason outside T5", async () => {
-    for (const e of [{ ...stoppedBase("stopped"), dispute_open: true }, { ...stoppedBase("stopped"), stop_reason: "dispute" as const },
-      stoppedBase("running"), { ...stoppedBase("stopped"), stop_reason: null }]) {
-      const p = fakePorts(); expect((await startExportOnly(e, p)).applied).toBe(false); expect(p.calls).toEqual([]);
+describe("review fixes (PR 70 review at aaf8a40)", () => {
+  it("unhealthy resume from destroy-eligible or awaiting-protected-act goes to `stopped` (row 13 failure, T6)", async () => {
+    for (const st of ["destroy-eligible", "awaiting-protected-act"] as const) {
+      const e = stoppedBase(st);
+      const d = decide(e, rec("active"), NOW); expect(d.row).toBe("13");
+      const r = await apply(d, fakePorts({ healthy: false }), NOW);
+      expect(r.record).toMatchObject({ state: "stopped", stop_reason: "failed_renewal", stopped_at: e.stopped_at,
+        destroy_after: e.destroy_after, destroy_hold: { reason: "resume failed", set_by: "worker", until: null } });
     }
   });
-  it("machine is stopped again even if the export job fails", async () => {
-    const p = fakePorts(); p.runExportJob = async () => { throw new Error("boom"); };
-    await startExportOnly(stoppedBase("stopped"), p);
-    expect(p.calls).toContain("stopMachine");
+  it("a gateway-open failure fails the resume: back to stopped, machine stopped, alert", async () => {
+    const e = stoppedBase("stopped"); const p = fakePorts();
+    p.setGatewayAnswer = async () => { p.calls.push("gateway"); throw new Error("gw down"); };
+    const r = await apply(decide(e, rec("active"), NOW), p, NOW);
+    expect(r.record.state).toBe("stopped"); expect(p.calls).toEqual(expect.arrayContaining(["stopMachine", "alert"]));
+  });
+  it("provisioning: a later non-dispute record never replaces a pending dispute (T12)", () => {
+    const e = base({ state: "provisioning", stop_reason: null });
+    const d1 = decide(e, rec("hold", { sequence: 11 }), NOW);
+    expect(d1.next.pending_stop_reason).toBe("dispute");
+    const d2 = decide(d1.next, rec("past_due", { sequence: 12 }), NOW + 1);
+    expect(d2.next.pending_stop_reason).toBe("dispute");
+    const done = decide(d2.next, { type: "provisioned" }, NOW + 2);
+    expect(done.next).toMatchObject({ state: "stopped", stop_reason: "dispute", dispute_open: true, destroy_after: null });
+  });
+  it("a failed stop keeps the verified removing record, so a sweep with no new record retries it (row 8)", async () => {
+    const r1 = await apply(decide(base(), rec("past_due"), NOW), fakePorts({ stopFails: true }), NOW);
+    expect(r1.applied).toBe(false); expect(r1.record.state).toBe("running"); expect(r1.record.record?.status).toBe("past_due");
+    const r2 = await apply(decide(r1.record, { type: "none" }, NOW + 60), fakePorts(), NOW + 60);
+    expect(r2.record).toMatchObject({ state: "stopped", stop_reason: "failed_renewal" });
+  });
+  it("no export-only start path is exported outside the table (T15)", async () => {
+    const mod: Record<string, unknown> = await import("../../../worker-service/src/lifetime/index.ts");
+    expect(mod.startExportOnly).toBeUndefined();
   });
 });
 

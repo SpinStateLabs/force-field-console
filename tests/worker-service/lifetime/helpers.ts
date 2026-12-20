@@ -35,7 +35,6 @@ export function fakePorts(o: { lease?: boolean; healthy?: boolean; stopFails?: b
     addonsDormant: async () => { calls.push("addonsDormant"); },
     setGatewayAnswer: async (a) => { calls.push(`gateway:${a.answer}:${a.reason}`); },
     requestNotice: async () => { calls.push("notice"); f.notices++; return o.noticeOk ?? true; },
-    runExportJob: async () => { calls.push("export"); },
     alert: (m) => { calls.push(`alert`); void m; },
   };
   return f;
