@@ -9,12 +9,16 @@ const $ = (id) => document.getElementById(id);
 // fetch helpers
 // ---------------------------------------------------------------------------
 
+// CSRF token of the server-side session (ADR-0159 I8 / C-W2-21a): kept in memory only, sent on every write.
+let csrfToken = null;
+
 async function api(path, opts = {}) {
   const init = {
     method: opts.method || "GET",
     credentials: "same-origin",
     headers: {},
   };
+  if (csrfToken && init.method !== "GET") init.headers["x-csrf-token"] = csrfToken;
   if (opts.body !== undefined) {
     init.headers["content-type"] = "application/json";
     init.body = JSON.stringify(opts.body);
@@ -31,6 +35,7 @@ async function api(path, opts = {}) {
   } catch {
     // 204 or non-JSON body — leave data null.
   }
+  if (data && typeof data.csrf_token === "string") csrfToken = data.csrf_token;
   return { status: res.status, ok: res.ok, data };
 }
 

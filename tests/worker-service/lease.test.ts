@@ -5,7 +5,7 @@ import { ReferenceReceiver } from "./receiver-ref";
 import { backup, backupKey, restore } from "../../worker-service/src/backup";
 import { appendAudit } from "../../worker-service/src/audit";
 import { storeSeq } from "../../worker-service/src/store";
-import { LeaseError, LeaseManager } from "../../worker-service/src/lease";
+import { LeaseError, LeaseManager, storedEpoch } from "../../worker-service/src/lease";
 import { FIX, ManualClock, WrappedReceiver, localTarget, worker } from "./lease-helpers";
 import { openStore } from "../../worker-service/src/store";
 import { key, tempDir } from "./helpers";
@@ -524,4 +524,51 @@ describe("test-only reference receiver stays out of the worker's source", () => 
       expect(readFileSync(join("worker-service/src", f), "utf8")).not.toMatch(/receiver-ref/);
     }
   });
+});
+
+describe("a stored epoch that is not a number refuses (PR 69 review, finding 1; Delta 2026-12-19 (b) S3)", () => {
+  it("storedEpoch reads 0 when unset and the integer when set", () => {
+    const db = openStore(join(t.dir, "e.sqlite"));
+    expect(storedEpoch(db)).toBe(0);
+    db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('lease_epoch', ?)").run("7");
+    expect(storedEpoch(db)).toBe(7);
+  });
+
+  for (const bad of ["x", "", "-1", "1.5", "01", " 3", "3 ", "1e3", "NaN", "Infinity", "9007199254740993"]) {
+    it(`refuses ${JSON.stringify(bad)}, so no manager is built and no epoch compare is skipped`, () => {
+      const db = openStore(join(t.dir, "e.sqlite"));
+      db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('lease_epoch', ?)").run(bad);
+      expect(() => storedEpoch(db)).toThrow(LeaseError);
+      try { storedEpoch(db); } catch (e) { expect((e as LeaseError).code).toBe("epoch_unreadable"); }
+      const receiver = new ReferenceReceiver(new ManualClock(), { leaseS: FIX.leaseS, marginS: FIX.marginS });
+      expect(() => new LeaseManager({ db, receiver, target: localTarget(t.dir), clock: new ManualClock(),
+        constants: { leaseS: FIX.leaseS, ackS: FIX.ackS }, alert: () => {} })).toThrow(/not a non-negative integer/);
+    });
+  }
+});
+
+describe("every failed renewal alerts and does not stop (PR 69 review, finding 3; failure (j))", () => {
+  const cases: [string, (r: WrappedReceiver) => void, string, string][] = [
+    ["the receiver is down", (r) => { r.down = true; }, "receiver_unreachable", "receiver_unreachable"],
+    ["the receiver is behind this epoch", (r) => { r.tamper = () => ({ ok: false, reason: "bad_epoch" }); }, "bad_epoch", "receiver_epoch_behind"],
+    ["the receiver refuses for another reason", (r) => { r.tamper = () => ({ ok: false, reason: "seq_not_above" }); }, "seq_not_above", "receiver_renew_refused"],
+    ["the answer names another epoch", (r) => { r.tamper = (a) => ({ ...a, epoch: 99 }); }, "bad_answer", "receiver_bad_answer"],
+    ["the answer has no valid grant", (r) => { r.tamper = (a) => ({ ...a, lease_granted_s: 0 }); }, "bad_answer", "receiver_bad_answer"],
+  ];
+  for (const [name, breakIt, reason, alert] of cases) {
+    it(`${name}: reason ${reason}, alert ${alert}, lease not extended`, async () => {
+      const { receiver, target } = rig();
+      const ca = new ManualClock(0);
+      const a = worker(t.dir, "a", receiver, target, ca);
+      await a.mgr.start();
+      const before = a.alerts.length;
+      breakIt(receiver);
+      ca.advance(5);
+      expect(await a.mgr.renew()).toEqual({ ok: false, reason });
+      expect(a.alerts.slice(before).map((x) => x.code)).toEqual([alert]);
+      expect(a.mgr.stopped).toBeNull();
+      ca.advance(FIX.leaseS);
+      expect(await code(() => a.mgr.guardAct())).toBe("lease_expired"); // fails closed: the lease ran down
+    });
+  }
 });

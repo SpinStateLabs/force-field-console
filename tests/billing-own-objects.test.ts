@@ -2,7 +2,7 @@
 // keeps the Stripe mode, and has at most one payable checkout session per account. There is no trial.
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import handler from "../netlify/functions/billing.mts";
-import { freshStore, type MemStore } from "./helpers";
+import { freshStore, type MemStore, csrfHeaders } from "./helpers";
 import { createUser, getUserById, saveUser, type User } from "../src/lib/users";
 import { issueSession, sessionCookie } from "../src/lib/session";
 import { checkoutOpen, createCheckoutSession, createPortalSession, effectiveTier, stripeConfig } from "../src/lib/stripe";
@@ -38,7 +38,7 @@ function stripeStandIn() {
 async function buy(): Promise<Response> {
   await store.delete("checkout_claims/" + user.id); // the 60 s claim has passed
   const cookie = sessionCookie(await issueSession(user.id)).split(";")[0];
-  return handler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: { cookie }, body: JSON.stringify({ tier: "operator" }) }), {} as any);
+  return handler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ tier: "operator" }) }), {} as any);
 }
 
 beforeEach(async () => {

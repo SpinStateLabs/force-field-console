@@ -14,6 +14,9 @@ export const SUB_LOCK_TTL_MS = 5 * 60_000;
 export const SUB_LOCK_TRIES = 30;
 export const SUB_LOCK_WAIT_MS = 100;
 
+/** A lock that stayed taken for every try: callers answer 503 and the caller retries (never an unhandled 500). */
+export class LockBusyError extends Error {}
+
 async function withLock<T>(key: string, label: string, fn: () => Promise<T>): Promise<T> {
   const store = await portalStore();
   const token = randomUUID();
@@ -36,7 +39,7 @@ async function withLock<T>(key: string, label: string, fn: () => Promise<T>): Pr
     }
     await new Promise((r) => setTimeout(r, SUB_LOCK_WAIT_MS));
   }
-  throw new Error(label + " is busy; the event will be redelivered");
+  throw new LockBusyError(label + " is busy; the event will be redelivered");
 }
 
 export function withUserLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {

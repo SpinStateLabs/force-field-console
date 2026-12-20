@@ -77,8 +77,10 @@ Closed by their flags and left closed by any release that does not say otherwise
 Every release record states the value of each flag read from `/api/health` after the publish, and the site's
 publish mechanism (section 1 answer).
 
-The session cookie rename from `ff_session` to a `__Host-` name (Force-Field plan ref P69; `src/lib/session.ts:11`) is a Console
-release. It is its own release, recorded in the order, because it signs out every current session once.
+The session cookie rename from `ff_session` to `__Host-ff_session` (Force-Field plan ref P69; `src/lib/cookies.ts`) with a server-side session
+record (C-W2-21a) is a Console release. It is its own release, recorded in the order, because it signs out every current session once
+(the old JWT cookie is no longer read). It changes no flag: `CONSOLE_OIDC` stays unset (off), checkout and sign-up stay closed.
+Before it, the deployer runs `npx vite-node scripts/legacy-counts.ts` against the live store and records the counts.
 
 ## 7. The release hold (Force-Field plan ref B1)
 
