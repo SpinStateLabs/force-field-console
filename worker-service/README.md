@@ -90,9 +90,13 @@ walk is C-W4-31.
 | Notice signer behind `Ports.notice`. The two templates, `estate_export_window_open` and `estate_sandbox_expired`, are in FFE PR 233 (draft); their wording is `[placeholder]` | C-W2-30 / FFE |
 | Ready-assertion signer behind `Ports.assertReady` (row 2; withheld, billingd refunds under E8b (a)) | billingd / C-W3-17 owner |
 | Wiring the sweeper into `main.ts` with the lease manager's `guardAct` | after slice 2b |
-| Acceptance of `WORKER_SWEEP_INTERVAL_S` = 300 and `WORKER_SWEEP_SKEW_TOLERANCE_S` = 30 (in `fly.toml`, PROPOSED in FFE ADR-0170 Revision 11, PR 233). No deploy with them until accepted | ADR-0170 editor / Don |
 | Row 2a (branch 1b, `capture_failed`) | not built: row 1b does not exist until Don rules |
 | Merge of the C4 corrections in FFE PR 233. Correction 5: the accepted record is stored beside each stamp. Addition 6: the export notice is sent only inside `[ready+22d, ready+29d)`, which is built here, so c2 holds for the whole record | C4 owner (FFE) |
+
+Sweep values: `WORKER_SWEEP_INTERVAL_S` = 300 and `WORKER_SWEEP_SKEW_TOLERANCE_S` = 30 in `fly.toml`, FFE ADR-0170
+Revision 11, accepted by Don 2026-12-20T22:47:25Z. A skew refusal is not re-baselined: it repeats (alerting each sweep)
+until the wall clock agrees with the boot clock again, so a host clock that was stepped needs correcting before
+expiry resumes (fail closed). Overlapping sweeps are refused (`sweep_overlap`).
 
 Residual risks: a wall-clock jump while the worker is down is not seen by the boot-clock cross-check (the first sweep
 after start has no baseline; the backward high-water mark is per process); a crash between the stop call and the

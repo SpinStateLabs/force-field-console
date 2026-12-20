@@ -14,8 +14,8 @@ app = "ff-estate-worker"
   WORKER_STORE_PATH = "/data/worker.sqlite"
   WORKER_HEALTH_HOST = "fly-local-6pn"
   WORKER_HEALTH_PORT = "8080"
-  # C-W4-27 sweeper. PROPOSED values, FFE ADR-0170 Revision 11 (FFE PR 233), not accepted: no deploy with them
-  # until accepted. Unset or non-positive values make start-up refuse (open_value_unset).
+  # C-W4-27 sweeper. FFE ADR-0170 Revision 11 (FFE PR 233), accepted by Don 2026-12-20T22:47:25Z ("accept 170").
+  # Unset or non-positive values make start-up refuse (open_value_unset).
   WORKER_SWEEP_INTERVAL_S = "300"
   WORKER_SWEEP_SKEW_TOLERANCE_S = "30"
 

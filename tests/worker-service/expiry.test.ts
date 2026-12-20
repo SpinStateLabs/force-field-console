@@ -44,15 +44,18 @@ class FakePorts implements Ports {
   assertFails = false;
   paid: "paid_upgrade" | "not_upgraded" | "unavailable" = "not_upgraded";
   leaseLive = true;
+  stopGate: Promise<void> | null = null;
+  wrongRequestId = false;
   private n = 0;
   async stop(e: EstateRecord, reason: StopReason): Promise<void> {
+    if (this.stopGate) await this.stopGate;
     if (this.stopFails) throw new Error("fly stop failed");
     this.stops.push({ estate: e.estate_id, reason });
   }
   async notice(e: EstateRecord, template: string, request: string): Promise<NoticeAccepted> {
     if (this.noticeRefusal) throw new Error(this.noticeRefusal);
     this.notices.push({ template, request });
-    return { notice_id: `n-${this.notices.length}`, request_id: request, template_id: template, recipients: 1, accepted_at: "2027-01-01T00:00:00Z" };
+    return { notice_id: `n-${this.notices.length}`, request_id: this.wrongRequestId ? "req-other" : request, template_id: template, recipients: 1, accepted_at: "2027-01-01T00:00:00Z" };
   }
   async assertReady(e: EstateRecord) {
     if (this.assertFails) throw new Error("billingd unreachable");
@@ -161,6 +164,12 @@ describe("rows 2, 2b, 3: the clock starts once, at ready, for a Sandbox only", (
     await expect(markReady(repo, ports, provisioning(), 1_800_000_000, true)).rejects.toMatchObject({ code: "removing_record_in_force" });
     expect(ports.asserted).toHaveLength(0);
     expect(repo.audit).toHaveLength(0);
+  });
+  it("markReady without a live lease writes no clock start", async () => {
+    ports.leaseLive = false;
+    await expect(markReady(repo, ports, provisioning(), 1_800_000_000, false)).rejects.toThrow("lease_expired");
+    expect(repo.list().filter((r) => r.ready_at !== null)).toHaveLength(0);
+    expect(ports.asserted).toHaveLength(0);
   });
   it("row 3: a provisioning failure never starts the clock and the sweeper never stops it", async () => {
     const got = markProvisionFailed(repo, provisioning(), 1_800_000_000);
@@ -304,6 +313,40 @@ describe("guards, each negated", () => {
     await sweeper.sweep();
     expect(ports.alerts).toContain("clock_skew");
     expect(ports.stops).toHaveLength(0);
+  });
+  it("a forward jump keeps refusing on later sweeps (no re-baseline) until the wall clock agrees again", async () => {
+    await running();
+    const agreed = { wall: clocks.wall, boot: clocks.boot };
+    clocks.wall = READY + 30 * DAY_S; // wall jumps 30 days, boot moves 0
+    await sweeper.sweep();
+    for (let i = 0; i < 3; i++) { clocks.wall += 300; clocks.boot += 300; await sweeper.sweep(); } // normal intervals after the jump
+    expect(ports.alerts.filter((a) => a === "clock_skew")).toHaveLength(4);
+    expect(ports.stops).toHaveLength(0);
+    expect(repo.get(id()).state).toBe("running");
+    clocks.wall = agreed.wall + (clocks.boot - agreed.boot); // the wall clock is corrected
+    await sweeper.sweep();
+    expect(ports.alerts.filter((a) => a === "clock_skew")).toHaveLength(4);
+    expect(ports.stops).toHaveLength(0);
+  });
+  it("an overlapping sweep is refused while one is in flight; no second stop", async () => {
+    await running();
+    let release!: () => void;
+    ports.stopGate = new Promise<void>((r) => { release = r; });
+    clocks.set(READY + 30 * DAY_S);
+    const first = sweeper.sweep();
+    await sweeper.sweep();
+    expect(ports.alerts).toContain("sweep_overlap");
+    release();
+    await first;
+    expect(ports.stops).toHaveLength(1);
+  });
+  it("an accepted record for another request id is not stored as sent", async () => {
+    await running();
+    ports.wrongRequestId = true;
+    await sweepAt(READY + 22 * DAY_S);
+    expect(repo.get(id()).notice_export_window_sent_at).toBeNull();
+    expect(repo.get(id()).notice_export_window_accepted ?? null).toBeNull();
+    expect(ports.alerts).toContain("notice_not_sent");
   });
   it("backward wall clock refuses the sweep", async () => {
     await running();

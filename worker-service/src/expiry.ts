@@ -120,6 +120,7 @@ export async function markReady(repo: EstateRepo, ports: Ports, rec: EstateRecor
   if (removingRecordInForce) {
     throw new ExpiryRefused("removing_record_in_force", "row 2b: provisioning completes into stopped (C-W4-53); clock not started");
   }
+  ports.guardAct(); // the clock start is written only under a live lease
   const next: EstateRecord = {
     ...rec,
     state: "running",
@@ -189,8 +190,9 @@ export class ExpirySweeper {
       const wallMoved = wall - this.last.wall;
       const bootMoved = boot - this.last.boot;
       if (Math.abs(wallMoved - bootMoved) > this.o.config.skewToleranceS) {
+        // No re-baseline: every later sweep is judged against the last agreeing baseline, so a jump keeps refusing
+        // (alerting each sweep) until the wall clock agrees again. Re-baselining here would accept the jump one interval later.
         this.o.ports.alert("clock_skew", `wall moved ${wallMoved}s, boot moved ${bootMoved}s: sweep refused`);
-        this.last = { wall, boot }; // re-baseline so the next sweep is judged on its own interval
         return null;
       }
     }
@@ -199,15 +201,27 @@ export class ExpirySweeper {
     return wall;
   }
 
+  private running = false;
+
+  /** One sweep at a time: an overlapping call is refused, never interleaved (no duplicate notices or competing commits). */
   async sweep(): Promise<void> {
-    const now = this.checkClocks();
-    if (now === null) return;
-    for (const rec of this.o.repo.list()) {
-      try {
-        await this.one(rec, now);
-      } catch (err) {
-        this.o.ports.alert("sweep_estate_failed", errText(err), rec.estate_id);
+    if (this.running) {
+      this.o.ports.alert("sweep_overlap", "a sweep is still running: this one is refused");
+      return;
+    }
+    this.running = true;
+    try {
+      const now = this.checkClocks();
+      if (now === null) return;
+      for (const rec of this.o.repo.list()) {
+        try {
+          await this.one(rec, now);
+        } catch (err) {
+          this.o.ports.alert("sweep_estate_failed", errText(err), rec.estate_id);
+        }
       }
+    } finally {
+      this.running = false;
     }
   }
 
@@ -285,15 +299,16 @@ export class ExpirySweeper {
                        store: "notice_stop_accepted" | "notice_export_window_accepted"): Promise<void> {
     const { repo, ports } = this.o;
     let accepted: NoticeAccepted;
+    const requestId = ports.newRequestId();
     try {
       ports.guardAct();
-      accepted = await ports.notice(rec, templateId, ports.newRequestId());
+      accepted = await ports.notice(rec, templateId, requestId);
     } catch (err) {
       ports.alert("notice_not_sent", `${templateId}: ${errText(err)}`, rec.estate_id);
       return;
     }
-    if (accepted.template_id !== templateId) {
-      ports.alert("notice_not_sent", `${templateId}: accepted record names ${accepted.template_id}`, rec.estate_id);
+    if (accepted.template_id !== templateId || accepted.request_id !== requestId) {
+      ports.alert("notice_not_sent", `${templateId}: accepted record names ${accepted.template_id} / ${accepted.request_id}`, rec.estate_id);
       return;
     }
     const next: EstateRecord = { ...rec, [stamp]: now, [store]: accepted };
