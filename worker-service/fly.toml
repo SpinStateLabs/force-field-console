@@ -1,0 +1,30 @@
+# ff-estate-worker (C-W4-17; ADR-0165 D3a, D4a, D5). Internal organisation, its own private network.
+# Not deployed by this file's item: the app, its network, its volume and its secrets are created by the deployer
+# with the D3d deploy credential (class G, not minted). The image is pinned by digest by that pipeline (D3a), so no
+# [build] block names one here. Region, machine size and volume size are [placeholder] (D3c, money; C-W4-34).
+#
+# No [http_service] and no [[services]] block: the Fly proxy forwards nothing to this app (D4a: no inbound traffic),
+# and with no service block no proxy auto-stop or suspend applies (D5d "Suspend"). The one inbound source is Fly's own
+# machine check under [checks] (D4a); the route answers a fixed status with no data (src/health.ts). The deployer
+# allocates no public and no Flycast address (D4a). tests/worker-service/config.test.ts holds these rules.
+
+app = "ff-estate-worker"
+
+[env]
+  WORKER_STORE_PATH = "/data/worker.sqlite"
+  WORKER_HEALTH_HOST = "fly-local-6pn"
+  WORKER_HEALTH_PORT = "8080"
+
+[[mounts]]
+  source = "ffew_store"
+  destination = "/data"
+
+[checks]
+  [checks.health]
+    type = "http"
+    port = 8080
+    path = "/health"
+    method = "get"
+    # interval and timeout are chosen defaults, not measured: [placeholder] until the live rehearsal.
+    interval = "30s"
+    timeout = "5s"
