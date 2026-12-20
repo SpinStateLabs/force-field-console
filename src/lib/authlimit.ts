@@ -180,7 +180,10 @@ export async function takeAttempt(
     try {
       g = await count(store, `authlimit/prelogin_global/${window}`, cap, 1 + flush);
     } finally {
-      // a write that did not land (including one that threw, e.g. StorageWriteError) gives the pending back to its window
+      // a write that did not land (including one that threw, e.g. StorageWriteError) gives the pending back to its window.
+      // A write that threw may still have landed (store.ts: nothing may be assumed about the record): the pending is then
+      // counted twice by the next write. Accepted on purpose: it over-counts, so the cap only gets stricter (fail closed),
+      // where dropping the pending could under-count and weaken it.
       if (g !== "ok" && contention.window === window) contention.pending += flush;
     }
     if (g === "full") return { allowed: false, retry_after_s: retry };

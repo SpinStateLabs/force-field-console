@@ -299,7 +299,7 @@ describe("global counter contention (F2) and ALERT limits (F6)", () => {
     // ... and the TTL 503 comes after the attempt is counted, as the unset-cap 503 does (the global counter moved).
     const w = Math.floor(Date.now() / 1000 / 900); // the handler uses the real clock; read this window and the one before it
     const g = async (n: number) => Number(((await (await portalStore()).get(`authlimit/prelogin_global/${n}`, { type: "json" })) as any)?.count ?? 0);
-    expect((await g(w)) + (await g(w - 1))).toBeGreaterThan(0);
+    expect((await g(w)) + (await g(w - 1))).toBe(3); // the three TTL-unset posts; the non-JSON one is refused before counting
     delete process.env.CLAIM_PENDING_TTL_S;
     // 3 requests so far in one 60 s window: exactly one ALERT line, the claim_pending_ttl_unset one
     const lines = errLines(log, "claim_pending_ttl_unset");
