@@ -107,9 +107,10 @@ netlify dev
   the raw subject; outbox keys are unique and create-only. A lock timeout in the callback redirects with
   `claim_error=busy` (the pre-login record is spent), not a retryable 503; login still answers 503 and checks the password first.
   The pending marker itself also binds the first claimant (a store error can cut a claim before the record is written): a
-  different subject is refused with the neutral answer and the audit, and every path that consumes a marker (resume, the
-  first path, the end on estate secrets) writes the record first, after a `claim_subject_recorded` outbox event; if either
-  write fails nothing proceeds and the marker stays. A lapse writes it only under the round-8 rule below. A lapse or an end on estate secrets also raises the session
+  different subject is refused with the neutral answer and the audit, and every path that keeps or ends a claim that STAYED (resume,
+  the first path once its checks pass, the end on estate secrets at resume) writes the record first, after a
+  `claim_subject_recorded` outbox event; if either write fails nothing proceeds and the marker stays. A first-path refusal
+  before its checks pass (estate secrets, a seat held elsewhere) drops its marker and writes no record. A lapse writes the record only under the round-8 rule below. A lapse or an end on estate secrets also raises the session
   floor before the marker goes, so a session minted before a cut claim does not return. OIDC session records store
   `subject_hash`, never the raw subject. The marker format before round 4 (raw `subject`) never shipped (C-W2-21a was never
   pushed or deployed, and `CONSOLE_OIDC` is off), so no migration is needed.
@@ -147,7 +148,8 @@ netlify dev
   err toward binding.
   Outbox consumers: a void retried after a tombstone failure emits `claim_subject_released` again (released, release_failed,
   released), so consumers de-duplicate on (account, subject_hash, type). Outbox keys embed the type name, so within one
-  millisecond they do not sort in event order: order by the event's `at` and arrival, never by key.
+  millisecond they do not sort in event order: order by the event's `at` and arrival, never by key (events from one request share `at`; arrival sequencing is owed by
+  C-W2-16, the signed and sequenced feed).
   Every refusal logs its TRUE code (`claim_subject_locked`, `claim_refused`, ...); the person sees only `key_unknown`. A subject
   seated elsewhere that loses the race at the seat write gets the same neutral answer and `claim_refused` event as the pre-marker
   check. `claim_refused` and `claim_subject_locked` events share one cap, keyed by subject hash plus account.

@@ -204,7 +204,7 @@ async function settleStaleRecord(userId: string, hash: string, feed: RevocationF
 /**
  * Make sure the first-claimant record exists for this subject hash, create-only, under the lock. The `claim_subject_recorded`
  * event is written BEFORE the record; if it cannot be, nothing is written ("feed_failed"). A record naming another
- * subject is "locked". Every path that consumes a marker calls this first (F-R5-1).
+ * subject is "locked". Every path that keeps or ends a claim that STAYED calls this first (a first-path refusal drops its marker, no record); a lapse only under the round-8 rule (F-R5-1).
  */
 async function ensureSubjectRecord(userId: string, issuer: string, hash: string, feed: RevocationFeed, now: Date): Promise<"ok" | "locked" | "feed_failed" | "has_seat"> {
   const store = await portalStore();
