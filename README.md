@@ -116,33 +116,45 @@ netlify dev
   A subject that already holds a seat in another account is refused in the callback BEFORE the marker is written (neutral
   `key_unknown` outside; a `claim_refused` event and log, hashed subject; no marker, no record), and a lapse never writes a
   first-claimant record for such a subject (`claim_subject_not_recorded`). A lost record race writes a compensating
-  `claim_subject_record_lost` event. `claim_subject_locked` events are capped per subject hash (the login per-account numbers,
-  reused); over the cap the refusal and the log line stand and no event is written.
-  RUNBOOK (operator reset required, OWED, not built): if the first-claimant record and the pending marker name different
-  subjects (a corrupted or hand-edited state) the account stays shut: login answers 401, resume answers the true code
-  `claim_subject_locked`, and the claim is not cleared by a lapse. Until the reset exists, an operator must repair
-  `claim_subject/<uid>` and `claims/<uid>` by hand under the account's lock.
-  READ-TIME N2 (coordinator, round 7): a first-claimant record, or a pending marker, whose subject currently holds a seat on a
-  DIFFERENT account (read from `identity/<hash>`, under the account lock, in the same critical section as the void) does not bind.
-  The void is permanent: the `claim_subject_released` event (hashed subject) is written first, then the create-only tombstone
-  `claim_subject_released/<uid>/<hash>`, then the record is deleted (the next first subject whose claim stays writes a new one,
-  create-only). A crash after the tombstone leaves a record that the next claim voids; a subject with a tombstone never gains
-  priority on that account again (refused neutrally and audited), even after it frees its other seat. If the seat lookup throws,
-  the record binds; if the release event cannot be written, nothing is voided.
-  Remaining race, accepted (coordinator ruling 2026-12-20): the seat row is written under the OTHER account's lock, so the seat
-  read is time-of-check/time-of-use. If S2's other seat is freed just after the read, S2 is still voided. That only costs S2 its
-  priority; it never shuts the account, and the tombstone makes it permanent.
+  `claim_subject_record_lost` event. `claim_subject_locked` and `claim_refused` events are capped per subject hash AND account
+  (the login per-account numbers, reused); over the cap the refusal and the log line stand and no event is written.
+  A lapse is NEVER blocked by the first-claimant record (round 8): audit event, floor, seat freed, marker deleted, whatever the
+  record says. The record decides only whether the lapse WRITES one for the marker's subject (none exists, the subject is not
+  released and not DONE on another account; otherwise a `claim_subject_not_recorded` event says why); an existing record is left
+  untouched. Only a store or feed FAULT stops a lapse (the marker stays, access stays closed, retry).
+  RUNBOOK: the stuck state "record and marker name different subjects" is no longer reachable from ordinary operation plus
+  faults (a stale record is voided or refused BEFORE a marker is written, and a lapse ignores it). The operator reset stays for
+  CORRUPTION only (a hand-edited or damaged `claim_subject/<uid>` or `claims/<uid>`); until it exists an operator repairs them by
+  hand under the account's lock.
+  READ-TIME N2 (coordinator, rounds 7 and 8): a first-claimant record, or a pending marker, whose subject is DONE on a DIFFERENT
+  account does not bind. "Done" is read from the authoritative state: the seat row `identity/<hash>` names the other account and
+  THAT account's marker `claims/<other>` is `done` for this subject (the seat row carries no status). A subject only PENDING
+  elsewhere still binds (its seat can still be freed). The read is under the account lock, in the same critical section as the
+  void. A stale record is evaluated BEFORE the marker is written (and in a resume before anything is written): if it binds the
+  caller is refused (neutral, audited); if not, the void runs now: the `claim_subject_released` event (hashed subject), then the
+  create-only tombstone `claim_subject_released/<uid>/<hash>`, then the delete. If the void cannot complete (event, tombstone
+  or delete fails) the caller is refused and nothing is written for it (no marker, no seat); a tombstone failure also writes a
+  compensating `claim_subject_release_failed` event and a log line. A crash after the tombstone leaves a record that the next
+  claim voids; a subject with a tombstone never gains priority on that account again (refused neutrally and audited), even
+  after it frees its other seat. If the seat lookup throws the record binds; if the lookup throws where a record would be written
+  (the defence check) no record is written and the failure is retryable.
+  Remaining race, accepted (coordinator ruling 2026-12-20): the seat row is written under the OTHER account's lock, so the read
+  of "done elsewhere" is time-of-check/time-of-use. If S2's other claim is undone just after the read, S2 is still voided. That
+  only costs S2 its priority; it never shuts the account, and the tombstone makes it permanent. A subject only pending elsewhere
+  is not exposed to this (it keeps binding).
   Every refusal logs its TRUE code (`claim_subject_locked`, `claim_refused`, ...); the person sees only `key_unknown`. A subject
   seated elsewhere that loses the race at the seat write gets the same neutral answer and `claim_refused` event as the pre-marker
-  check. `claim_refused` and `claim_subject_locked` events share one cap, keyed by subject hash AND account.
+  check. `claim_refused` and `claim_subject_locked` events share one cap, keyed by subject hash plus account.
 - Refusal reason codes: `no_password_session`, `key_unknown`, `key_revoked`, `key_other_account`, `already_claimed`,
-  `subject_has_seat`, `subject_shape_invalid`, `estate_secrets`, `too_many_attempts`, `revocation_feed_failed`,
+  `subject_shape_invalid`, `estate_secrets`, `too_many_attempts`, `revocation_feed_failed`,
   `open_value_unset`; each is logged by code, nothing else. An account with per-estate secrets derived for it (any
   estate record, or a released-estate copy) is refused and stays on the legacy login until C-W2-21b.
 - The password login stays, as claim proof only; it is not closed here (C-W6-37..39). Only `auth.mts` reads a
   password (`tests/password-route-guard.test.ts`).
 - Counts before the change: `npx vite-node scripts/legacy-counts.ts` (read-only, counts only, no personal data); the
   deployer runs it against the live store.
+- Owed (not built): the account plane's signed revocation feed (the outbox is a local stub); organisation and seat from the
+  account plane; audited operator reset of the first-claimant priority, CLI only, no UI (follow-up plan row).
 
 ## Deploy (Netlify)
 

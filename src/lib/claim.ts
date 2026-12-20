@@ -32,7 +32,6 @@ export type ClaimRefusal =
   | "key_revoked"
   | "key_other_account"
   | "already_claimed"
-  | "subject_has_seat"
   | "subject_shape_invalid"
   | "estate_secrets"
   | "too_many_attempts"
@@ -60,7 +59,8 @@ export type RevocationEvent =
   | { type: "claim_ended"; account: string; issuer: string; subject_hash: string; reason: "estate_secrets"; started_at: string; at: string }
   | { type: "claim_subject_recorded"; account: string; issuer: string; subject_hash: string; at: string }
   | { type: "claim_subject_released"; account: string; issuer: string; subject_hash: string; reason: "subject_has_seat"; at: string }
-  | { type: "claim_subject_not_recorded"; account: string; issuer: string; subject_hash: string; reason: "subject_has_seat"; at: string }
+  | { type: "claim_subject_release_failed"; account: string; issuer: string; subject_hash: string; at: string }
+  | { type: "claim_subject_not_recorded"; account: string; issuer: string; subject_hash: string; reason: "subject_has_seat" | "released" | "record_exists"; at: string }
   | { type: "claim_refused"; account: string; issuer: string; subject_hash: string; reason: "subject_has_seat"; at: string }
   | { type: "claim_subject_record_lost"; account: string; issuer: string; subject_hash: string; at: string }
   | { type: "claim_subject_locked"; account: string; issuer: string; subject_hash: string; at: string }
@@ -118,26 +118,37 @@ const releasedKey = (userId: string, hash: string) => "claim_subject_released/" 
 /** True when the release tombstone for this subject on this account exists: it never gains priority here again. */
 const released = async (userId: string, hash: string): Promise<boolean> => (await (await portalStore()).get(releasedKey(userId, hash), { type: "json" })) !== null;
 /**
- * Read-time N2 (coordinator, round 7): true when this subject's seat row (the authoritative `identity/<hash>`) points at a
- * DIFFERENT account. A subject seated elsewhere can never complete a claim here, so it does not bind. A lookup that throws
- * answers false: the record binds (fail closed).
+ * Where the subject's seat is, from the AUTHORITATIVE rows: the seat row `identity/<hash>` names an account; "done" is read
+ * from THAT account's marker (`claims/<other>`: status done and naming this subject). The seat row carries no status, so the
+ * marker is the authority (coordinator ruling, round 8). Throws when a read throws.
+ */
+async function seatState(userId: string, hash: string): Promise<"none" | "here" | "pending_elsewhere" | "done_elsewhere"> {
+  const seat = (await (await portalStore()).get("identity/" + hash, { type: "json" })) as { user_id?: string } | null;
+  if (!seat?.user_id) return "none";
+  if (seat.user_id === userId) return "here";
+  const m = await getClaim(seat.user_id);
+  return m && m.status === "done" && m.subject_hash === hash ? "done_elsewhere" : "pending_elsewhere";
+}
+/**
+ * Read-time N2 (rounds 7 and 8): true only when the subject's claim is DONE on a DIFFERENT account. Such a subject can never
+ * complete a claim here, so its record does not bind. A subject only PENDING elsewhere still binds (its seat can still be
+ * freed). A lookup that throws answers false: the record binds (fail closed).
  */
 async function seatedElsewhere(userId: string, hash: string): Promise<boolean> {
   try {
-    const seat = (await (await portalStore()).get("identity/" + hash, { type: "json" })) as { user_id?: string } | null;
-    return !!seat?.user_id && seat.user_id !== userId;
+    return (await seatState(userId, hash)) === "done_elsewhere";
   } catch {
     return false;
   }
 }
-/** A first-claimant record, or a pending marker, of this subject binds unless it was released (tombstone) or is seated elsewhere. */
+/** A first-claimant record, or a pending marker, of this subject binds unless it was released (tombstone) or is DONE elsewhere. */
 const binds = async (userId: string, hash: string): Promise<boolean> => !(await released(userId, hash)) && !(await seatedElsewhere(userId, hash));
 
 /**
  * True when the account's first claimant is a different subject: a subject with a release tombstone on this account never
- * gains priority again; the durable `claim_subject` record (survives expiry) binds unless its subject is seated on another
+ * gains priority again; the durable `claim_subject` record (survives expiry) binds unless its subject is done on another
  * account (read-time rule); and the marker, when the record is missing (a store error cut the claim before it was written),
- * binds under the same rule (round 5, F-R5-1). Read-only: the void itself happens in `ensureSubjectRecord`, under the lock.
+ * binds under the same rule (round 5, F-R5-1). Read-only: the void itself is `settleStaleRecord`, under the lock.
  */
 async function lockedAgainst(userId: string, issuer: string, subject: string): Promise<boolean> {
   const h = subjectHash(issuer, subject);
@@ -149,26 +160,45 @@ async function lockedAgainst(userId: string, issuer: string, subject: string): P
 }
 
 /**
- * Under the account lock: void a first-claimant record that no longer binds (tombstoned, or its subject seated on another
- * account). Order: the `claim_subject_released` event, then the create-only tombstone, then the delete; a crash after the
- * tombstone leaves a record that the next call voids (the tombstone alone is enough). If the event cannot be written nothing
- * is voided. "binds" when the record still binds.
+ * Under the account lock, BEFORE a marker is written (or a resume writes anything): evaluate a `claim_subject` record that
+ * names another subject than `hash`. "clear": none, or it names `hash`, or it was voided now. "binds": it still binds (refuse,
+ * neutral, audited). "failed": the void could not complete (event, tombstone or delete failed): refuse and write nothing.
+ * The void: the `claim_subject_released` event, then the create-only tombstone (if that write fails, a compensating
+ * `claim_subject_release_failed` event and a log line, best-effort), then the delete. A crash after the tombstone leaves a
+ * tombstoned record that the next call voids (the tombstone alone is enough, no second event).
  */
-async function voidIfNotBinding(userId: string, rec: { issuer?: string; subject_hash?: string }, feed: RevocationFeed, now: Date): Promise<"voided" | "binds" | "feed_failed"> {
+async function settleStaleRecord(userId: string, hash: string, feed: RevocationFeed, now: Date): Promise<"clear" | "binds" | "failed"> {
   const store = await portalStore();
+  const rec = (await store.get(claimSubjectKey(userId), { type: "json" })) as { issuer?: string; subject_hash?: string } | null;
+  if (!rec || rec.subject_hash === hash) return "clear";
   const h = rec.subject_hash ?? "";
   if (!(await released(userId, h))) {
     if (!(await seatedElsewhere(userId, h))) return "binds";
     try {
       await feed.emit({ type: "claim_subject_released", account: userId, issuer: rec.issuer ?? "", subject_hash: h, reason: "subject_has_seat", at: now.toISOString() });
     } catch {
-      return "feed_failed";
+      return "failed";
     }
     console.error("AUDIT claim_subject_released", JSON.stringify({ account: userId, subject_hash: h, reason: "subject_has_seat", at: now.toISOString() }));
-    await store.setJSONIfNew(releasedKey(userId, h), { at: now.toISOString() });
+    try {
+      await store.setJSONIfNew(releasedKey(userId, h), { at: now.toISOString() });
+    } catch {
+      // F8-2: the event said released and the tombstone is not there: say so (best-effort), then refuse.
+      console.error("AUDIT claim_subject_release_failed", JSON.stringify({ account: userId, subject_hash: h, at: now.toISOString() }));
+      try {
+        await feed.emit({ type: "claim_subject_release_failed", account: userId, issuer: rec.issuer ?? "", subject_hash: h, at: now.toISOString() });
+      } catch {
+        // the refusal stands
+      }
+      return "failed";
+    }
   }
-  await store.delete(claimSubjectKey(userId));
-  return "voided";
+  try {
+    await store.delete(claimSubjectKey(userId));
+  } catch {
+    return "failed";
+  }
+  return "clear";
 }
 
 /**
@@ -180,18 +210,17 @@ async function ensureSubjectRecord(userId: string, issuer: string, hash: string,
   const store = await portalStore();
   const read = async () => (await store.get(claimSubjectKey(userId), { type: "json" })) as { subject_hash?: string } | null;
   if (await released(userId, hash)) return "locked"; // a released subject never gains priority again
-  let rec = await read();
-  if (rec && rec.subject_hash !== hash) {
-    const v = await voidIfNotBinding(userId, rec as { issuer?: string; subject_hash?: string }, feed, now);
-    if (v === "feed_failed") return "feed_failed";
-    // The record still binds: a subject seated elsewhere (a lapsing marker) needs no record; any other is a conflict.
-    if (v === "binds") return (await seatedElsewhere(userId, hash)) ? "has_seat" : "locked";
-    rec = null;
+  const rec = await read();
+  // The void happens BEFORE the marker (`settleStaleRecord`); a record naming another subject here is a race: refuse.
+  if (rec) return rec.subject_hash === hash ? "ok" : "locked";
+  // RT6-4 (defence in depth; the claim is refused before the marker when the seat is elsewhere): a subject whose claim is
+  // DONE on another account never becomes this account's first claimant. N-3: a lookup that throws fails CLOSED: no record
+  // is written and the caller gets a retryable failure.
+  try {
+    if ((await seatState(userId, hash)) === "done_elsewhere") return "has_seat";
+  } catch {
+    return "feed_failed";
   }
-  if (rec) return "ok";
-  // RT6-4 (defence in depth; the claim is refused before the marker when the seat is elsewhere): a subject whose seat row
-  // points at ANOTHER account never becomes this account's first claimant.
-  if (await seatedElsewhere(userId, hash)) return "has_seat";
   try {
     await feed.emit({ type: "claim_subject_recorded", account: userId, issuer, subject_hash: hash, at: now.toISOString() });
   } catch {
@@ -214,30 +243,30 @@ export type ClaimResult = { ok: true; userId: string; revoked_keys: number } | {
 
 /**
  * Inside the account lock: if the account's pending claim has lapsed, write the audit event and clear it (marker and
- * the subject's seat row), so the account can be claimed afresh. False when the audit event could not be written (the
- * marker is then kept: fail closed).
+ * the subject's seat row), so the account can be claimed afresh. "feed_failed" only for a store or feed FAULT (the marker is
+ * then kept: fail closed, retryable). NEVER blocked by the first-claimant record (round 8): the record decides only whether
+ * the lapse WRITES a record for the marker's subject (none exists, the subject is not released and not done elsewhere); an
+ * existing record is left untouched, whatever subject it names.
  */
-async function expireIfDue(userId: string, feed: RevocationFeed, now: Date): Promise<"ok" | "locked" | "feed_failed"> {
+async function expireIfDue(userId: string, feed: RevocationFeed, now: Date): Promise<"ok" | "feed_failed"> {
   const store = await portalStore();
   const m = await getClaim(userId);
   if (!m || !pendingExpired(m, now)) return "ok";
-  // The first-claimant record must exist before the marker goes (F-R5-1); a different one, or a failed write, leaves it.
-  const ens = await ensureSubjectRecord(userId, m.issuer, m.subject_hash, feed, now);
-  if (ens === "locked") {
-    // The record and the marker name different subjects: the account stays shut until an operator reset (OWED). The true
-    // code is kept for the caller; the events are capped per subject hash (auditLocked).
-    await auditLocked(feed, m.issuer, m.subject_hash, now, userId);
-    return "locked";
+  let skipped: "subject_has_seat" | "released" | "record_exists" | null = null;
+  if (!(await store.get(claimSubjectKey(userId), { type: "json" }))) {
+    const ens = await ensureSubjectRecord(userId, m.issuer, m.subject_hash, feed, now);
+    if (ens === "feed_failed") return "feed_failed";
+    if (ens === "has_seat") skipped = "subject_has_seat";
+    else if (ens === "locked") skipped = (await released(userId, m.subject_hash)) ? "released" : "record_exists";
   }
-  if (ens === "feed_failed") return "feed_failed";
-  if (ens === "has_seat") {
-    // RT6-4: no record for this subject; the lapse goes ahead, with an audit event first (fail closed if it cannot be written).
+  if (skipped) {
+    // No record for this subject; the lapse goes ahead, with an audit event first (fail closed if it cannot be written).
     try {
-      await feed.emit({ type: "claim_subject_not_recorded", account: userId, issuer: m.issuer, subject_hash: m.subject_hash, reason: "subject_has_seat", at: now.toISOString() });
+      await feed.emit({ type: "claim_subject_not_recorded", account: userId, issuer: m.issuer, subject_hash: m.subject_hash, reason: skipped, at: now.toISOString() });
     } catch {
       return "feed_failed";
     }
-    console.error("AUDIT claim_subject_not_recorded", JSON.stringify({ account: userId, subject_hash: m.subject_hash, reason: "subject_has_seat", at: now.toISOString() }));
+    console.error("AUDIT claim_subject_not_recorded", JSON.stringify({ account: userId, subject_hash: m.subject_hash, reason: skipped, at: now.toISOString() }));
   }
   const evt = { type: "claim_expired" as const, account: userId, issuer: m.issuer, subject_hash: m.subject_hash, started_at: m.at, expired_at: m.expires_at ?? "none", at: now.toISOString() };
   try {
@@ -278,6 +307,10 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
   // F-R5-1: a resumed claim whose first-claimant record was never written (a store error cut it) gets it now, before
   // anything else; nothing proceeds if that fails. On the first path the record is written after both first-path checks.
   if (!first) {
+    // Before anything is written: a stale record of another subject is voided now, or binds (refuse).
+    const settled = await settleStaleRecord(userId, subjectHash(issuer, subject), feed, now);
+    if (settled === "binds") return await refuseLocked(no("claim_subject_locked"), feed, issuer, subject, now, userId);
+    if (settled === "failed") return no("revocation_feed_failed");
     const ens = await ensureSubjectRecord(userId, issuer, subjectHash(issuer, subject), feed, now);
     if (ens === "locked") return await refuseLocked(no("claim_subject_locked"), feed, issuer, subject, now, userId);
     if (ens === "feed_failed") return no("revocation_feed_failed");
@@ -434,8 +467,7 @@ export async function completeClaim(
   if (proof.userId !== bind.user_id || proof.sessionHash !== bind.session_hash) return no("no_password_session");
   const userId = proof.userId;
   return withUserLock(userId, async () => {
-    const due = await expireIfDue(userId, feed, now);
-    if (due !== "ok") return no(due === "locked" ? "claim_subject_locked" : "revocation_feed_failed");
+    if ((await expireIfDue(userId, feed, now)) !== "ok") return no("revocation_feed_failed");
     const user = await getUserById(userId);
     if (!user) return no("key_unknown");
     // Re-check under the lock: the session, the key and the estate state may have changed since the proof was read.
@@ -449,6 +481,11 @@ export async function completeClaim(
     // (A subject that holds the seat of THIS account is allowed through: a resume or a re-claim by the owner.)
     const heldSeat = (await store.get(identityKey(issuer, subject), { type: "json" })) as { user_id?: string } | null;
     if (heldSeat?.user_id && heldSeat.user_id !== userId) return refuseSeated(feed, userId, issuer, subject, now);
+    // Round 8 (B-1): a stale first-claimant record is voided, or refuses the caller, BEFORE the marker is written: no path
+    // writes a marker while a record of another subject still exists. If the void cannot complete, nothing is written.
+    const settled = await settleStaleRecord(userId, subjectHash(issuer, subject), feed, now);
+    if (settled === "binds") return await refuseLocked(no("claim_subject_locked"), feed, issuer, subject, now, userId);
+    if (settled === "failed") return no("revocation_feed_failed");
     const marker: ClaimMarker = { issuer, subject_hash: subjectHash(issuer, subject), status: "pending", proof_key: proof.keyHash, at: now.toISOString(), expires_at: expires.toISOString() };
     if (!(await store.setJSONIfNew(claimKey(userId), marker))) return no("already_claimed");
     return finalize(userId, issuer, subject, proof.keyHash, feed, now, true);
@@ -489,8 +526,7 @@ export async function resumeClaim(issuer: string, subject: string, feed: Revocat
     return no("open_value_unset");
   }
   return withUserLock(userId, async () => {
-    const due = await expireIfDue(userId, feed, now);
-    if (due !== "ok") return no(due === "locked" ? "claim_subject_locked" : "revocation_feed_failed");
+    if ((await expireIfDue(userId, feed, now)) !== "ok") return no("revocation_feed_failed");
     const m = await getClaim(userId);
     if (!m || m.status !== "pending" || m.issuer !== issuer || m.subject_hash !== subjectHash(issuer, subject)) return null;
     if (await lockedAgainst(userId, issuer, subject)) return await refuseLocked(no("claim_subject_locked"), feed, issuer, subject, now, userId);
