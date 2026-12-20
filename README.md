@@ -122,6 +122,19 @@ netlify dev
   subjects (a corrupted or hand-edited state) the account stays shut: login answers 401, resume answers the true code
   `claim_subject_locked`, and the claim is not cleared by a lapse. Until the reset exists, an operator must repair
   `claim_subject/<uid>` and `claims/<uid>` by hand under the account's lock.
+  READ-TIME N2 (coordinator, round 7): a first-claimant record, or a pending marker, whose subject currently holds a seat on a
+  DIFFERENT account (read from `identity/<hash>`, under the account lock, in the same critical section as the void) does not bind.
+  The void is permanent: the `claim_subject_released` event (hashed subject) is written first, then the create-only tombstone
+  `claim_subject_released/<uid>/<hash>`, then the record is deleted (the next first subject whose claim stays writes a new one,
+  create-only). A crash after the tombstone leaves a record that the next claim voids; a subject with a tombstone never gains
+  priority on that account again (refused neutrally and audited), even after it frees its other seat. If the seat lookup throws,
+  the record binds; if the release event cannot be written, nothing is voided.
+  Remaining race, accepted (coordinator ruling 2026-12-20): the seat row is written under the OTHER account's lock, so the seat
+  read is time-of-check/time-of-use. If S2's other seat is freed just after the read, S2 is still voided. That only costs S2 its
+  priority; it never shuts the account, and the tombstone makes it permanent.
+  Every refusal logs its TRUE code (`claim_subject_locked`, `claim_refused`, ...); the person sees only `key_unknown`. A subject
+  seated elsewhere that loses the race at the seat write gets the same neutral answer and `claim_refused` event as the pre-marker
+  check. `claim_refused` and `claim_subject_locked` events share one cap, keyed by subject hash AND account.
 - Refusal reason codes: `no_password_session`, `key_unknown`, `key_revoked`, `key_other_account`, `already_claimed`,
   `subject_has_seat`, `subject_shape_invalid`, `estate_secrets`, `too_many_attempts`, `revocation_feed_failed`,
   `open_value_unset`; each is logged by code, nothing else. An account with per-estate secrets derived for it (any

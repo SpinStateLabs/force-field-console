@@ -138,8 +138,11 @@ describe("claim (I3 (b))", () => {
       if (k === identityKey(PINNED_ISSUER, SUB_A)) await raceStore.setJSON(k, { user_id: a.user.id }); // the seat is taken between the pre-check and the write
       return realNewSeat(k, v);
     };
-    const r = await claim(b.user, b.key, SUB_A);
-    expect(r).toEqual({ ok: false, code: "subject_has_seat" });
+    const raceEvents: any[] = [];
+    const r = await claim(b.user, b.key, SUB_A, undefined, { emit: async (e) => void raceEvents.push(e) });
+    // F7-3: the race refusal gives the same neutral answer and the same event as the pre-marker check
+    expect(r).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(raceEvents.filter((e) => e.type === "claim_refused")).toEqual([expect.objectContaining({ account: b.user.id, reason: "subject_has_seat", subject_hash: subjectHash(PINNED_ISSUER, SUB_A) })]);
     expect(await getClaim(b.user.id)).toBeNull();
     expect((await lookupKey(extra.plaintext))!.ref.revoked).toBe(false);
   });
@@ -632,6 +635,282 @@ describe("claim (I3 (b))", () => {
     expect((await checkSession(reqWith(old))).ok).toBe(false);
   });
 
+  // ---- round 7 ----
+  const relKey = (uid: string, sub: string) => "claim_subject_released/" + uid + "/" + subjectHash(PINNED_ISSUER, sub);
+  const hookStore = async (fn: (store: any, real: { new: any; get: any; del: any }) => void) => {
+    const store = (await portalStore()) as any;
+    fn(store, { new: store.setJSONIfNew.bind(store), get: store.get.bind(store), del: store.delete.bind(store) });
+  };
+  // S2 (SUB_B) was the first claimant of `b`, its claim cut at the final `claim` event, then lapsed; S2 now holds the seat of a DIFFERENT account.
+  const s2RecordedThenSeatedElsewhere = async () => {
+    const b = await account();
+    const downAtClaim = { emit: async (e: any) => { if (e.type === "claim") throw new Error("feed down"); } };
+    expect(await claim(b.user, b.key, SUB_B, undefined, downAtClaim)).toEqual({ ok: false, code: "revocation_feed_failed" });
+    expect((await recordOf(b.user.id)).subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_B));
+    await lapse(b.user.id);
+    expect((await loginReq(b.user)).status).toBe(200); // the lapse: seat freed, record kept
+    const a = await account();
+    expect((await claim(a.user, a.key, SUB_B)).ok).toBe(true); // S2 is now seated in A
+    return { a, b };
+  };
+
+  it("RT7-1: a record whose subject is seated on ANOTHER account is voided when the real owner claims: audited, tombstoned, the owner succeeds", async () => {
+    const { b } = await s2RecordedThenSeatedElsewhere();
+    const events: any[] = [];
+    const { out, logged } = await captureLog(() => claim(b.user, b.key, SUB_A, undefined, { emit: async (e) => void events.push(e) }));
+    expect(out).toMatchObject({ ok: true });
+    const rel = events.filter((e) => e.type === "claim_subject_released");
+    expect(rel).toEqual([expect.objectContaining({ account: b.user.id, reason: "subject_has_seat", subject_hash: subjectHash(PINNED_ISSUER, SUB_B) })]);
+    expect(JSON.stringify(events)).not.toContain(SUB_B);
+    expect(logged.some((x) => x[0] === "AUDIT claim_subject_released")).toBe(true);
+    expect(await (await portalStore()).get(relKey(b.user.id, SUB_B), { type: "json" })).not.toBeNull();
+    expect((await recordOf(b.user.id)).subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_A));
+    expect(events.map((e) => e.type).indexOf("claim_subject_released")).toBeLessThan(events.map((e) => e.type).indexOf("claim_subject_recorded"));
+  });
+
+  it("RT7-2: a record written on a resume for a subject that then got a seat elsewhere is voided; after the lapse the real owner claims", async () => {
+    const a = await account();
+    const off = await cutAtSeat((await portalStore()) as any);
+    await expect(claim(a.user, a.key, SUB_B)).rejects.toThrow("store error");
+    off();
+    const b = await account();
+    const store = (await portalStore()) as any;
+    const realNew = store.setJSONIfNew.bind(store);
+    store.setJSONIfNew = async (k: string, v: any) => {
+      const ok = await realNew(k, v);
+      if (k === "claim_subject/" + a.user.id) { // S2 claims B (B's lock) right after A's record write
+        await store.setJSON(identityKey(PINNED_ISSUER, SUB_B), { user_id: b.user.id });
+        await store.setJSON(claimKey(b.user.id), { issuer: PINNED_ISSUER, subject_hash: subjectHash(PINNED_ISSUER, SUB_B), status: "done", proof_key: "x", at: new Date().toISOString() });
+      }
+      return ok;
+    };
+    expect(await resumeClaim(PINNED_ISSUER, SUB_B)).toEqual({ ok: false, code: "claim_subject_locked" }); // F7-3: neutral
+    store.setJSONIfNew = realNew;
+    await lapse(a.user.id);
+    expect((await loginReq(a.user)).status).toBe(200);
+    expect((await claim(a.user, a.key, SUB_A)).ok).toBe(true);
+    expect((await recordOf(a.user.id)).subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_A));
+  });
+
+  it("revival and crash: a crash between the tombstone and the delete leaves a tombstoned record; the voided subject is refused even after it frees its other seat; the next claim finishes the void without a second event", async () => {
+    const { a, b } = await s2RecordedThenSeatedElsewhere();
+    const store = (await portalStore()) as any;
+    const realDel = store.delete.bind(store);
+    let crash = true;
+    store.delete = async (k: string) => {
+      if (crash && k === "claim_subject/" + b.user.id) throw new Error("crash");
+      return realDel(k);
+    };
+    const events: any[] = [];
+    const feed = { emit: async (e: any) => void events.push(e) };
+    await expect(claim(b.user, b.key, SUB_A, undefined, feed)).rejects.toThrow("crash");
+    crash = false;
+    expect(await store.get(relKey(b.user.id, SUB_B), { type: "json" })).not.toBeNull(); // tombstone written first
+    expect((await recordOf(b.user.id)).subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_B)); // the delete never happened
+    await realDel(identityKey(PINNED_ISSUER, SUB_B)); // S2 frees its other seat (A's claim is gone)
+    expect(a.user.id).toBeTruthy();
+    // S1's marker is pending on B (the crash happened after it): S1 resumes and the void completes
+    expect(await resumeClaim(PINNED_ISSUER, SUB_A, feed)).toMatchObject({ ok: true });
+    expect(events.filter((e) => e.type === "claim_subject_released")).toHaveLength(1); // the recovery wrote no second event
+    expect((await recordOf(b.user.id)).subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_A));
+  });
+
+  it("revival: a subject with a tombstone never gains priority again, even after it frees its other seat (no record left to hold it)", async () => {
+    const { b } = await s2RecordedThenSeatedElsewhere();
+    const store = (await portalStore()) as any;
+    // S1's claim is cut after the void, before its own record: tombstone present, no record
+    const realNew = store.setJSONIfNew.bind(store);
+    let on = true;
+    store.setJSONIfNew = async (k: string, v: any) => {
+      if (on && k === "claim_subject/" + b.user.id) throw new Error("store error");
+      return realNew(k, v);
+    };
+    await expect(claim(b.user, b.key, SUB_A)).rejects.toThrow("store error");
+    on = false;
+    expect(await recordOf(b.user.id)).toBeNull();
+    expect(await store.get(relKey(b.user.id, SUB_B), { type: "json" })).not.toBeNull();
+    await lapse(b.user.id);
+    await store.delete(claimKey(b.user.id)); // the cut claim is gone: nothing binds but the tombstone
+    await store.delete(identityKey(PINNED_ISSUER, SUB_B)); // S2 frees its other seat
+    const events: any[] = [];
+    const c2 = await cookieOf(b.user);
+    const r = await completeClaim(reqWith(c2), await bindOf(b.user, b.key, c2), PINNED_ISSUER, SUB_B, { emit: async (e) => void events.push(e) });
+    expect(r).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(await recordOf(b.user.id)).toBeNull();
+    expect(events.map((e) => e.type)).toEqual(["claim_subject_locked"]);
+  });
+
+  it("a seat lookup that throws: the record binds (nothing is voided)", async () => {
+    const { b } = await s2RecordedThenSeatedElsewhere();
+    await hookStore((store, real) => {
+      store.get = async (k: string, o?: any) => {
+        if (k === identityKey(PINNED_ISSUER, SUB_B)) throw new Error("lookup failed");
+        return real.get(k, o);
+      };
+    });
+    const events: any[] = [];
+    expect(await claim(b.user, b.key, SUB_A, undefined, { emit: async (e) => void events.push(e) })).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(events.map((e) => e.type)).toEqual(["claim_subject_locked"]);
+    const store = (await portalStore()) as any;
+    expect((await recordOf(b.user.id)).subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_B));
+    expect(await store.list({ prefix: "claim_subject_released/" })).toEqual({ blobs: [] });
+  });
+
+  it("the release event cannot be written: nothing is voided (no tombstone, the record stays), the claim stays pending", async () => {
+    const { b } = await s2RecordedThenSeatedElsewhere();
+    const r = await claim(b.user, b.key, SUB_A, undefined, { emit: async (e) => { if (e.type === "claim_subject_released") throw new Error("down"); } });
+    expect(r).toEqual({ ok: false, code: "revocation_feed_failed" });
+    const store = (await portalStore()) as any;
+    expect((await recordOf(b.user.id)).subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_B));
+    expect((await store.list({ prefix: "claim_subject_released/" })).blobs).toHaveLength(0);
+    expect((await getClaim(b.user.id))!.status).toBe("pending");
+  });
+
+  it("the release event is written BEFORE the tombstone", async () => {
+    const { b } = await s2RecordedThenSeatedElsewhere();
+    const store = (await portalStore()) as any;
+    const seen: boolean[] = [];
+    expect((await claim(b.user, b.key, SUB_A, undefined, { emit: async (e) => { if (e.type === "claim_subject_released") seen.push((await store.get(relKey(b.user.id, SUB_B), { type: "json" })) === null && (await recordOf(b.user.id)) !== null); } })).ok).toBe(true);
+    expect(seen).toEqual([true]);
+  });
+
+  it("F7-3: a race that seats the subject elsewhere after the pre-check refuses with the same neutral code and claim_refused event", async () => {
+    const a = await account();
+    const b = await account();
+    const store = (await portalStore()) as any;
+    const realNew = store.setJSONIfNew.bind(store);
+    store.setJSONIfNew = async (k: string, v: any) => {
+      const ok = await realNew(k, v);
+      if (k === claimKey(a.user.id)) await store.setJSON(identityKey(PINNED_ISSUER, SUB_B), { user_id: b.user.id });
+      return ok;
+    };
+    const events: any[] = [];
+    expect(await claim(a.user, a.key, SUB_B, undefined, { emit: async (e) => void events.push(e) })).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(events.map((e) => e.type)).toEqual(["claim_refused"]);
+    expect(await getClaim(a.user.id)).toBeNull();
+    expect(await recordOf(a.user.id)).toBeNull();
+  });
+
+  it("F7-3: a resume racing a seat elsewhere is refused neutrally with the claim_refused event", async () => {
+    const a = await account();
+    const b = await account();
+    const off = await cutAtSeat((await portalStore()) as any);
+    await expect(claim(a.user, a.key, SUB_B)).rejects.toThrow("store error");
+    off();
+    const store = (await portalStore()) as any;
+    const realGet = store.get.bind(store);
+    let first = true;
+    store.get = async (k: string, o?: any) => {
+      if (first && k === identityKey(PINNED_ISSUER, SUB_B)) { // resume reads "no seat row", then S2 is seated on B
+        first = false;
+        await store.setJSON(k, { user_id: b.user.id });
+        return null;
+      }
+      return realGet(k, o);
+    };
+    const events: any[] = [];
+    expect(await resumeClaim(PINNED_ISSUER, SUB_B, { emit: async (e) => void events.push(e) })).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(events.map((e) => e.type)).toEqual(["claim_refused"]);
+  });
+
+  it("F7-4: claim_refused events are capped like the locked events (the refusal itself still stands)", async () => {
+    const b = await account();
+    expect((await claim(b.user, b.key, SUB_B)).ok).toBe(true);
+    const a = await account();
+    const { logged } = await captureLog(async () => {
+      for (let i = 0; i < 55; i++) expect(await claim(a.user, a.key, SUB_B)).toEqual({ ok: false, code: "claim_subject_locked" });
+    });
+    expect((await outboxTypes()).filter((e) => e.type === "claim_refused")).toHaveLength(50);
+    expect(logged.filter((x) => x[0] === "AUDIT claim_refused")).toHaveLength(55);
+  });
+
+  it("F7-5: the cap counts per subject AND account: 50 refusals on a stuck account A do not suppress S1's audit on account X", async () => {
+    const { user, key } = await account();
+    const off = await cutAtSeat((await portalStore()) as any);
+    await expect(claim(user, key, SUB_A)).rejects.toThrow("store error");
+    off();
+    await (await portalStore()).setJSON("claim_subject/" + user.id, { issuer: PINNED_ISSUER, subject_hash: subjectHash(PINNED_ISSUER, SUB_B), at: "t" });
+    await lapse(user.id);
+    for (let i = 0; i < 55; i++) expect(await resumeClaim(PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect((await outboxTypes()).filter((e) => e.type === "claim_subject_locked" && e.account === user.id)).toHaveLength(50);
+    const x = await account();
+    expect((await claim(x.user, x.key, SUB_B)).ok).toBe(true);
+    const events: any[] = [];
+    const r = await completeClaim(reqWith("x=1"), { user_id: x.user.id, key_hash: proofKeyHash(x.key)!, session_hash: "x" }, PINNED_ISSUER, SUB_A, { emit: async (e) => void events.push(e) });
+    expect(r).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(events.filter((e) => e.type === "claim_subject_locked" && e.account === x.user.id)).toHaveLength(1);
+  });
+
+  it("E1: completeClaim answers the true code claim_subject_locked when the lapse of a conflicting marker cannot clear it", async () => {
+    const { user, key } = await account();
+    const cookie = await cookieOf(user);
+    const bind = await bindOf(user, key, cookie);
+    const store = (await portalStore()) as any;
+    const realNew = store.setJSONIfNew.bind(store);
+    store.setJSONIfNew = async (k: string, v: any) => {
+      const ok = await realNew(k, v);
+      if (k === "user_locks/" + user.id) { // another actor's state appears as the lock is taken: a lapsed marker (SUB_B) and a record (SUB_A)
+        await expiredMarker(user.id, SUB_B);
+        await store.setJSON("claim_subject/" + user.id, { issuer: PINNED_ISSUER, subject_hash: subjectHash(PINNED_ISSUER, SUB_A), at: "t" });
+      }
+      return ok;
+    };
+    expect(await completeClaim(reqWith(cookie), bind, PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "claim_subject_locked" });
+  });
+
+  it("E2: a counter that cannot be written writes no event, and the refusal and the log line stand", async () => {
+    const { user, key } = await account();
+    expect((await claim(user, key, SUB_A)).ok).toBe(true);
+    const store = (await portalStore()) as any;
+    const realGet = store.getWithEtag.bind(store);
+    store.getWithEtag = async (k: string) => {
+      if (k.startsWith("authlimit/")) throw new Error("counter down");
+      return realGet(k);
+    };
+    const events: any[] = [];
+    const { out, logged } = await captureLog(() => completeClaim(reqWith("x=1"), { user_id: user.id, key_hash: proofKeyHash(key)!, session_hash: "x" }, PINNED_ISSUER, SUB_B, { emit: async (e) => void events.push(e) }));
+    expect(out).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(events).toEqual([]);
+    expect(logged.some((x) => x[0] === "AUDIT claim_subject_locked")).toBe(true);
+  });
+
+  it("read-time rule for a marker: a pending marker whose subject is seated elsewhere does not bind S1 as the first claimant (S1 sees already_claimed until it lapses)", async () => {
+    const b = await account();
+    expect((await claim(b.user, b.key, SUB_B)).ok).toBe(true); // SUB_B holds B's seat
+    const { user, key } = await account();
+    const cookie = await cookieOf(user);
+    const bind = await bindOf(user, key, cookie);
+    await (await portalStore()).setJSON(claimKey(user.id), { issuer: PINNED_ISSUER, subject_hash: subjectHash(PINNED_ISSUER, SUB_B), status: "pending", proof_key: "x", at: "t", expires_at: new Date(Date.now() + 3600_000).toISOString() });
+    expect(await completeClaim(reqWith(cookie), bind, PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "already_claimed" });
+  });
+
+  it("tombstone: the proof check refuses a released subject on its own (neutral), whatever the seat and the record say", async () => {
+    const { user, key } = await account();
+    const cookie = await cookieOf(user);
+    await (await portalStore()).setJSON("claim_subject_released/" + user.id + "/" + subjectHash(PINNED_ISSUER, SUB_B), { at: "t" });
+    expect(await checkProof(reqWith(cookie), proofKeyHash(key), new Date(), { issuer: PINNED_ISSUER, subject: SUB_B })).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(await checkProof(reqWith(cookie), proofKeyHash(key), new Date(), { issuer: PINNED_ISSUER, subject: SUB_A })).toMatchObject({ ok: true });
+  });
+
+  it("tombstone: a tombstone that appears after the in-lock check still stops the record (ensureSubjectRecord refuses; marker and seat row dropped)", async () => {
+    const { user, key } = await account();
+    const cookie = await cookieOf(user);
+    const bind = await bindOf(user, key, cookie);
+    const store = (await portalStore()) as any;
+    const realNew = store.setJSONIfNew.bind(store);
+    store.setJSONIfNew = async (k: string, v: any) => {
+      const ok = await realNew(k, v);
+      if (k === claimKey(user.id)) await store.setJSON("claim_subject_released/" + user.id + "/" + subjectHash(PINNED_ISSUER, SUB_B), { at: "t" }); // a concurrent void
+      return ok;
+    };
+    const events: any[] = [];
+    expect(await completeClaim(reqWith(cookie), bind, PINNED_ISSUER, SUB_B, { emit: async (e) => void events.push(e) })).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(await getClaim(user.id)).toBeNull();
+    expect(await recordOf(user.id)).toBeNull();
+    expect(await store.get(identityKey(PINNED_ISSUER, SUB_B), { type: "json" })).toBeNull();
+    expect(events.map((e) => e.type)).toEqual(["claim_subject_locked"]);
+  });
+
   it("N5: resume finds the seatless pending claim of ITS subject among several accounts' pending claims", async () => {
     const a = await account();
     const b = await account();
@@ -676,7 +955,7 @@ describe("claim (I3 (b))", () => {
       if (k === identityKey(PINNED_ISSUER, SUB_A)) await raceStore.setJSON(k, { user_id: a.user.id }); // the seat is taken between the pre-check and the write
       return realNewSeat(k, v);
     };
-    expect(await claim(b.user, b.key, SUB_A)).toEqual({ ok: false, code: "subject_has_seat" });
+    expect(await claim(b.user, b.key, SUB_A)).toEqual({ ok: false, code: "claim_subject_locked" }); // F7-3: neutral, as the pre-check
     raceStore.setJSONIfNew = realNewSeat;
     await raceStore.delete(identityKey(PINNED_ISSUER, SUB_A)); // the raced seat row is not ours to keep in this test
     const store = await portalStore();
