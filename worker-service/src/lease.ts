@@ -35,9 +35,18 @@ export interface RenewResult { ok: boolean; sentAtS?: number; ackedAtS?: number;
 
 const EPOCH_META = "lease_epoch";
 
+/** The epoch this store last claimed; 0 when it never claimed one. A stored value that is not a canonical
+ *  non-negative safe integer refuses (`epoch_unreadable`): every epoch compare (S2, S3) must see a number, and a
+ *  NaN would make both of re-seed's checks false and let it through (PR 69 review, finding 1). */
 export function storedEpoch(db: DatabaseSync): number {
   const row = db.prepare("SELECT v FROM meta WHERE k = ?").get(EPOCH_META);
-  return row ? Number(row.v) : 0;
+  if (!row) return 0;
+  const v = String(row.v);
+  const n = Number(v);
+  if (!/^(0|[1-9][0-9]*)$/.test(v) || !Number.isSafeInteger(n)) {
+    throw new LeaseError("epoch_unreadable", `stored lease epoch is not a non-negative integer: ${JSON.stringify(v)}`);
+  }
+  return n;
 }
 
 function grantedS(a: { lease_granted_s?: unknown }): number | null {
@@ -117,16 +126,24 @@ export class LeaseManager {
     try {
       ans = await this.o.receiver.renew(this.epoch, seq);
     } catch {
+      // Failure (j): worker and receiver health are fleet alerts. Every failed renewal below fails closed (the
+      // lease runs down) and alerts (PR 69 review, finding 3).
+      this.raise("receiver_unreachable", "the receiver did not answer a renewal: the lease is not renewed");
       return { ok: false, reason: "receiver_unreachable" };
     }
     const ackedAtS = this.o.clock.nowS();
     if (!ans.ok) {
       if (ans.reason === "superseded" || ans.reason === "lower_epoch") throw this.stop("epoch_superseded", `renewal refused: ${ans.reason}`);
       if (ans.reason === "no_record") this.raise("receiver_record_missing", "the receiver has no record: the lease is not renewed");
+      else if (ans.reason === "bad_epoch") this.raise("receiver_epoch_behind", "the receiver is behind this worker's epoch (rolled back or replaced?): the lease is not renewed");
+      else this.raise("receiver_renew_refused", `the receiver refused a renewal (${String(ans.reason)}): the lease is not renewed`);
       return { ok: false, reason: ans.reason };
     }
     const g = grantedS(ans);
-    if (ans.epoch !== this.epoch || g === null) return { ok: false, reason: "bad_answer" };
+    if (ans.epoch !== this.epoch || g === null) {
+      this.raise("receiver_bad_answer", "the receiver's renewal answer names another epoch or no valid grant: the lease is not renewed");
+      return { ok: false, reason: "bad_answer" };
+    }
     this.setLease(sentAtS, g);
     return { ok: true, sentAtS, ackedAtS };
   }

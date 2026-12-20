@@ -31,7 +31,7 @@ jobs:
       - run: npx vitest run
 
   # The worker runs only on NODE_PIN (worker-service/src/db.ts); node:sqlite is experimental in Node 22, so its tests
-  # also run on exactly that version. tests/worker-service/runtime-pin.test.ts keeps this value equal to NODE_PIN.
+  # also run on exactly that version. tests/worker-service/runtime.test.ts keeps this value equal to NODE_PIN.
   worker-pinned-node:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

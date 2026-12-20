@@ -47,6 +47,14 @@ Tests: `tests/worker-service/` (run by the repository's `npx vitest run`). `test
   n). The receiver still holds its record, so re-seed refuses (`reseed_not_needed`): the only way out is a restore
   job. A failed claim transaction rethrows the SQLite error without an alert (fail closed, silent): alert owed.
   Recovery is a receiver question and is not built.
+- **PR 69 review notes, recorded (owed to 2b):** (2) `backup(db, key, target, epoch, ...)` takes its epoch from the
+  caller and checks no lease; when the manager is wired into `main.ts`, every backup write must call `guardAct()`
+  first and take its epoch from `LeaseManager.currentEpoch`, never from elsewhere. (6) Re-seed under epoch n with no
+  backup written under n compares against sequence 0, so any store at epoch n passes, an older copy of the holder's
+  volume included; this follows failure (f) to the letter and rests on backups existing. The receiver (2b) or an
+  ADR-0165 delta states it as a residual. Built from the same review: a stored epoch that is not a non-negative
+  integer refuses (`epoch_unreadable`), and every failed renewal alerts (`receiver_unreachable`,
+  `receiver_epoch_behind`, `receiver_renew_refused`, `receiver_bad_answer`).
 - **D5d, slice 2b (not built):** the Console receiver (durable record, atomic compare-and-set across Netlify instances,
   signed `FF-Worker-Request` JWS; it must hold a lost-record claim until loss time + `WORKER_LEASE_S` + margin, as the
   reference receiver does), the receiver store's name, the concurrent-instance claim and renewal test that gates
