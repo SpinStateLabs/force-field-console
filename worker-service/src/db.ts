@@ -2,7 +2,8 @@
 // fails to resolve a static import of it. Types still come from the declaration in sqlite.d.ts.
 //
 // `node:sqlite` is experimental in Node 22: its API can change between minor versions. The worker therefore runs only
-// on the exact Node version it was tested on (NODE_PIN, also package.json engines) and checks, before opening anything,
+// on the exact Node version it was tested on (NODE_PIN, also worker-service/package.json engines; CI job
+// worker-pinned-node runs the worker tests on it) and checks, before opening anything,
 // that the module and every function it calls are present (checkRuntime). Alternative if this is re-decided before the
 // live rehearsal: better-sqlite3 (a native dependency).
 import { createRequire } from "node:module";

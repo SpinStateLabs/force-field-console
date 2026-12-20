@@ -31,3 +31,17 @@ describe("runtime pin for the experimental node:sqlite (coordinator condition on
     expect(pkg.engines.node).toBe(NODE_PIN);
   });
 });
+
+describe("CI runs the worker tests on the pinned Node (PR 68 review, SHOULD)", () => {
+  const wf = readFileSync(new URL("../../.github/workflows/test.yml", import.meta.url), "utf8");
+  const job = wf.slice(wf.indexOf("\n  worker-pinned-node:"));
+
+  it("has a worker job whose Node version is exactly NODE_PIN", () => {
+    expect(wf).toContain("\n  worker-pinned-node:");
+    expect(job).toMatch(new RegExp(`node-version: "${NODE_PIN.replace(/\./g, "\\.")}"\\n`));
+  });
+
+  it("that job runs the worker tests", () => {
+    expect(job).toMatch(/- run: npx vitest run tests\/worker-service\n/);
+  });
+});
