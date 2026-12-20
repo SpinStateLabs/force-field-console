@@ -68,7 +68,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
     const kind = pathname === "/api/auth/login" ? "login" : "register";
     const attempt = await takeAttempt(kind, context?.ip || "unknown", email);
     if (!attempt.allowed && attempt.reason === "prelogin_cap_unset") {
-      return err(503, "open_value_unset", "Sign-in is unavailable: a required setting is missing.");
+      return err(503, "sign_in_unavailable", "Sign-in is unavailable.");
     }
     if (!attempt.allowed) {
       return json(

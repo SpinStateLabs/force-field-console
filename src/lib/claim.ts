@@ -13,7 +13,7 @@
 // session is honoured. A pending claim is finished by the SAME subject signing in again (resumeClaim); it lapses after
 // CLAIM_PENDING_TTL_S, with an audit event, and the account can then be claimed afresh.
 
-import { keyHash, lookupKeyByHash, ownedKeyRecords } from "./keys";
+import { keyHash, keyIndexKey, lookupKeyByHash, ownedKeyRecords } from "./keys";
 import { getUserById, saveUser } from "./users";
 import { getEstate, RELEASED_ESTATES_PREFIX } from "./estates";
 import { withUserLock } from "./locks";
@@ -390,6 +390,19 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
   await revokeAllSessions(userId, now);
   const revoked: string[] = [];
   const owned = await ownedKeyRecords(userId); // direct lookup through the per-owner index (backfilled lazily for old data)
+  // RT74-1: the UNION with the account's own key list. A key written without an index row (the pre-index `issueKey`, a rollback,
+  // an old deploy mid-rollout) still pushes its hash to user.keys; each candidate is checked against keys/<hash> (owner must be
+  // this account) before it is revoked, and its missing index row is written back (repair).
+  const listed = await getUserById(userId);
+  if (listed) {
+    for (const k of listed.keys) {
+      if (owned.some((o) => o.hash === k.hash)) continue;
+      const rec = (await store.get("keys/" + k.hash, { type: "json" })) as (Awaited<ReturnType<typeof ownedKeyRecords>>[number]["record"]) | null;
+      if (!rec || rec.user_id !== userId) continue;
+      await store.setJSON(keyIndexKey(userId, k.hash), { at: rec.created_at });
+      owned.push({ hash: k.hash, record: rec });
+    }
+  }
   for (const { hash, record: rec } of owned) {
     if (hash === proofKey) continue;
     revoked.push(hash); // the event names EVERY key of the account but the proving one, also on a resume
@@ -517,8 +530,9 @@ async function pendingClaimOf(issuer: string, subject: string): Promise<string |
   const row = (await store.get(claimIndexKey(h), { type: "json" })) as { user_id?: string } | null;
   if (typeof row?.user_id === "string" && row.user_id) {
     const m = await getClaim(row.user_id);
-    // The marker of that account names this subject: its status decides (a done marker is no pending claim).
-    if (m && m.issuer === issuer && m.subject_hash === h) return m.status === "pending" ? row.user_id : null;
+    if (m && m.issuer === issuer && m.subject_hash === h && m.status === "pending") return row.user_id;
+    // A done marker, a missing one or another subject's: not an answer. The scan decides (a pending claim of this subject may
+    // sit on another account while the row still names a finished claim: RT74-3).
   }
   const { blobs } = await store.list({ prefix: "claims/" });
   for (const b of blobs) {

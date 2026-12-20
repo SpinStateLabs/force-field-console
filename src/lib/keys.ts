@@ -28,7 +28,13 @@ type KeyRecord = {
  * Keys issued before this index exist have no row. `keys-by-user-complete/<user_id>` says "every key of this account
  * has a row"; until it exists the account's keys are found by the full `keys/` scan and the rows and the marker are
  * written then (LAZY BACKFILL, under the account lock, the same lock `issueKey` takes). A missing marker therefore
- * costs one scan and can never hide a key.
+ * costs one scan and does not hide a key.
+ * What is guaranteed: once the marker exists, `ownedKeyRecords` lists the index rows only, so a key written with NO row
+ * is not in its answer. The claim (`finalize`) therefore revokes the UNION of this list and the hashes in the account's
+ * `user.keys`, each checked against `keys/<hash>` (`user_id` must match), and writes the missing row back. That covers the
+ * pre-index `issueKey`, a rollback and an old-deploy call mid-rollout (all push to `user.keys`).
+ * RESIDUAL: a writer that updates NEITHER the index nor `user.keys` (a key record written directly) after the marker is
+ * set is not found by the claim.
  */
 export const keyIndexKey = (userId: string, hash: string) => "keys-by-user/" + userId + "/" + hash;
 export const keyIndexPrefix = (userId: string) => "keys-by-user/" + userId + "/";

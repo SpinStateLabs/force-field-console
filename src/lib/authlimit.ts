@@ -83,20 +83,39 @@ export function preloginGlobalCap(): number | null {
   return raw !== undefined && /^[1-9][0-9]{0,8}$/.test(raw) ? Number(raw) : null;
 }
 
-/** One counted attempt against `key`: false when the counter is full, or cannot be written after a few tries (fail closed). */
-async function count(store: Awaited<ReturnType<typeof portalStore>>, key: string, max: number): Promise<boolean> {
+/** One counted attempt against `key`: "ok", "full" (the counter is at its limit), or "contended" (not written after a few tries). */
+async function count(store: Awaited<ReturnType<typeof portalStore>>, key: string, max: number): Promise<"ok" | "full" | "contended"> {
   for (let i = 0; i < WRITE_TRIES; i++) {
     const cur = await store.getWithEtag(key);
     if (!cur) {
-      if (await store.setJSONIfNew(key, { count: 1 })) return true;
+      if (await store.setJSONIfNew(key, { count: 1 })) return "ok";
       continue;
     }
     const n = Number((cur.data as { count?: number }).count);
-    if (!Number.isFinite(n) || n >= max) return false;
-    if (await store.setJSONIfMatch(key, { count: n + 1 }, cur.etag)) return true;
+    if (!Number.isFinite(n) || n >= max) return "full";
+    if (await store.setJSONIfMatch(key, { count: n + 1 }, cur.etag)) return "ok";
   }
-  return false;
+  return "contended";
 }
+
+/**
+ * ALERT lines that can be hit by every request are limited to one per ALERT_EVERY_MS per instance (module-level state);
+ * the line carries the number of events since the previous line (including this one). Uses the caller's `now`.
+ */
+const ALERT_EVERY_MS = 60_000;
+const alertState = new Map<string, { last: number | null; n: number }>();
+function limitedAlert(name: string, detail: string, now: Date): void {
+  const st = alertState.get(name) ?? { last: null, n: 0 };
+  st.n++;
+  alertState.set(name, st);
+  const t = now.getTime();
+  if (st.last !== null && t - st.last >= 0 && t - st.last < ALERT_EVERY_MS) return;
+  console.error("ALERT " + name, detail, "count=" + st.n);
+  st.last = t;
+  st.n = 0;
+}
+/** Test hook: forget the alert rate-limit state. */
+export function _resetAlertState(): void { alertState.clear(); }
 
 export type AttemptResult =
   | { allowed: true }
@@ -120,7 +139,7 @@ export async function takeAttempt(
   const prelogin = PRELOGIN_KINDS.has(kind);
   const cap = prelogin ? preloginGlobalCap() : null;
   if (prelogin && cap === null) {
-    console.error("ALERT prelogin_global_cap_unset", PRELOGIN_CAP_VAR + " is missing or invalid; pre-login attempts are refused");
+    limitedAlert("prelogin_global_cap_unset", PRELOGIN_CAP_VAR + " is missing or invalid; pre-login attempts are refused", now);
     return { allowed: false, retry_after_s: 0, reason: "prelogin_cap_unset" };
   }
   const who = email.trim().toLowerCase().normalize("NFC");
@@ -128,15 +147,17 @@ export async function takeAttempt(
   for (const rule of ATTEMPT_RULES[kind]) {
     const window = Math.floor(seconds / rule.windowS);
     const key = counterKey(kind, rule, from, who, window);
-    if (!(await count(store, key, rule.max))) return { allowed: false, retry_after_s: Math.max(1, (window + 1) * rule.windowS - seconds) };
+    if ((await count(store, key, rule.max)) !== "ok") return { allowed: false, retry_after_s: Math.max(1, (window + 1) * rule.windowS - seconds) };
   }
   // The global counter is taken LAST: an attempt a per-source rule already refused never spends the shared budget, so one
   // source past its own limit cannot exhaust the cap for everyone else.
   if (prelogin && cap !== null) {
     const window = Math.floor(seconds / PRELOGIN_CAP_WINDOW_S);
-    if (!(await count(store, `authlimit/prelogin_global/${window}`, cap))) {
-      return { allowed: false, retry_after_s: Math.max(1, (window + 1) * PRELOGIN_CAP_WINDOW_S - seconds) };
-    }
+    const g = await count(store, `authlimit/prelogin_global/${window}`, cap);
+    if (g === "full") return { allowed: false, retry_after_s: Math.max(1, (window + 1) * PRELOGIN_CAP_WINDOW_S - seconds) };
+    // Contention (F2, coordinator ruling 2026-12-20, b): the shared counter could not be written after its tries. ADMIT: the
+    // per-source rules above already passed and stay hard; under contention the global cap is soft. Logged, rate-limited.
+    if (g === "contended") limitedAlert("prelogin_global_cap_contention", "global counter not writable; attempt admitted (per-source limits applied)", now);
   }
   return { allowed: true };
 }

@@ -96,6 +96,54 @@ describe("per-owner key index (H1)", () => {
   });
 });
 
+describe("claim revokes the union of the index and user.keys (RT74-1)", () => {
+  beforeEach(() => { freshStore(); process.env.CLAIM_PENDING_TTL_S = "259200"; });
+  afterEach(() => { delete process.env.CLAIM_PENDING_TTL_S; });
+
+  /** What the pre-index issueKey did: the record and the user.keys entry, no index row. */
+  async function oldIssue(user: User, hash: string, owner: string) {
+    const store = await portalStore();
+    await store.setJSON("keys/" + hash, rec(owner, "old"));
+    if (owner === user.id) {
+      const fresh = (await getUserById(user.id))!;
+      fresh.keys.push({ hash, label: "old", prefix: "ff_live_xxxx", created_at: "2026-01-01T00:00:00.000Z", revoked: false });
+      await (await import("../src/lib/users")).saveUser(fresh);
+    }
+  }
+
+  it("a key with no index row, written after the completeness marker, is revoked by the claim and its row is repaired", async () => {
+    const { user, key } = await account();
+    await ownedKeyRecords(user.id); // the marker is now set: the index alone is trusted
+    const store = await portalStore();
+    expect(await store.get(keyIndexCompleteKey(user.id))).not.toBeNull();
+    const h = "d".repeat(64);
+    await oldIssue(user, h, user.id);
+    expect(await store.get(keyIndexKey(user.id, h))).toBeNull();
+    const r = await claim(user, key);
+    expect(r).toMatchObject({ ok: true, revoked_keys: 1 });
+    expect(((await store.get("keys/" + h, { type: "json" })) as any).revoked).toBe(true);
+    expect((await getUserById(user.id))!.keys.find((k) => k.hash === h)!.revoked).toBe(true);
+    expect(await store.get(keyIndexKey(user.id, h))).not.toBeNull(); // repaired
+  });
+
+  it("a user.keys entry whose record belongs to another account (or is missing) is never revoked", async () => {
+    const { user, key } = await account();
+    await ownedKeyRecords(user.id);
+    const store = await portalStore();
+    const other = "e".repeat(64);
+    await store.setJSON("keys/" + other, rec("someone-else", "theirs"));
+    const fresh = (await getUserById(user.id))!;
+    fresh.keys.push({ hash: other, label: "x", prefix: "ff_live_xxxx", created_at: "t", revoked: false });
+    fresh.keys.push({ hash: "f".repeat(64), label: "gone", prefix: "ff_live_xxxx", created_at: "t", revoked: false });
+    await (await import("../src/lib/users")).saveUser(fresh);
+    const r = await claim(user, key);
+    expect(r).toMatchObject({ ok: true, revoked_keys: 0 });
+    expect(((await store.get("keys/" + other, { type: "json" })) as any).revoked).toBe(false);
+    expect(await store.get(keyIndexKey(user.id, other))).toBeNull();
+    expect(await store.get("keys/" + "f".repeat(64))).toBeNull();
+  });
+});
+
 describe("claims index (pendingClaimOf)", () => {
   beforeEach(() => { freshStore(); process.env.CLAIM_PENDING_TTL_S = "259200"; });
   afterEach(() => { delete process.env.CLAIM_PENDING_TTL_S; });
@@ -144,5 +192,19 @@ describe("claims index (pendingClaimOf)", () => {
     expect(await getClaim(user.id)).toBeNull();
     expect(await store.get(claimIndexKey(HASH_A()))).toBeNull();
     expect(await resumeClaim(PINNED_ISSUER, SUB_A, { emit: async () => {} })).toBeNull();
+  });
+  it("RT74-3: the row names a DONE marker of the subject; a pending claim of the same subject on another account is still found", async () => {
+    freshStore(); process.env.CLAIM_PENDING_TTL_S = "259200";
+    const x = await account();
+    expect(await claim(x.user, x.key, { emit: async () => {} })).toMatchObject({ ok: true }); // claims/X done for S
+    const store = await portalStore();
+    await store.delete(identityKey(PINNED_ISSUER, SUB_A)); // S has no seat
+    expect(await store.get(claimIndexKey(HASH_A()), { type: "json" })).toEqual({ user_id: x.user.id });
+    expect((await getClaim(x.user.id))!.status).toBe("done");
+    const y = await account();
+    await store.setJSON(claimKey(y.user.id), { issuer: PINNED_ISSUER, subject_hash: HASH_A(), status: "pending", proof_key: keyHash(y.key), at: new Date().toISOString(), expires_at: new Date(Date.now() + 3600_000).toISOString() });
+    const r = await resumeClaim(PINNED_ISSUER, SUB_A, { emit: async () => {} });
+    expect(r).not.toBeNull();
+    expect(r).toMatchObject({ userId: y.user.id });
   });
 });
