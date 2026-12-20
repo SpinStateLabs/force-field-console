@@ -105,8 +105,8 @@ export type AttemptResult =
 /**
  * Count one attempt against every rule of `kind`, in order; the first full rule refuses and the later ones are not
  * counted. `retry_after_s` is the time to the end of that rule's window.
- * A pre-login kind (login, register, claim, oidc_start) is first counted against the GLOBAL pre-login cap (one counter
- * for all sources). If that cap is not configured (`reason: "prelogin_cap_unset"`) the attempt is refused and an ALERT
+ * A pre-login kind (login, register, claim, oidc_start) that passes every per-source rule is then counted against the
+ * GLOBAL pre-login cap (one counter for all sources); an attempt refused by a per-source rule does not spend it. If that cap is not configured (`reason: "prelogin_cap_unset"`) the attempt is refused and an ALERT
  * line is logged: the caller answers 503, not 429.
  */
 export async function takeAttempt(
@@ -117,16 +117,11 @@ export async function takeAttempt(
 ): Promise<AttemptResult> {
   const store = await portalStore();
   const seconds = Math.floor(now.getTime() / 1000);
-  if (PRELOGIN_KINDS.has(kind)) {
-    const cap = preloginGlobalCap();
-    if (cap === null) {
-      console.error("ALERT prelogin_global_cap_unset", PRELOGIN_CAP_VAR + " is missing or invalid; pre-login attempts are refused");
-      return { allowed: false, retry_after_s: 0, reason: "prelogin_cap_unset" };
-    }
-    const window = Math.floor(seconds / PRELOGIN_CAP_WINDOW_S);
-    if (!(await count(store, `authlimit/prelogin_global/${window}`, cap))) {
-      return { allowed: false, retry_after_s: Math.max(1, (window + 1) * PRELOGIN_CAP_WINDOW_S - seconds) };
-    }
+  const prelogin = PRELOGIN_KINDS.has(kind);
+  const cap = prelogin ? preloginGlobalCap() : null;
+  if (prelogin && cap === null) {
+    console.error("ALERT prelogin_global_cap_unset", PRELOGIN_CAP_VAR + " is missing or invalid; pre-login attempts are refused");
+    return { allowed: false, retry_after_s: 0, reason: "prelogin_cap_unset" };
   }
   const who = email.trim().toLowerCase().normalize("NFC");
   const from = addressGroup(ip);
@@ -134,6 +129,14 @@ export async function takeAttempt(
     const window = Math.floor(seconds / rule.windowS);
     const key = counterKey(kind, rule, from, who, window);
     if (!(await count(store, key, rule.max))) return { allowed: false, retry_after_s: Math.max(1, (window + 1) * rule.windowS - seconds) };
+  }
+  // The global counter is taken LAST: an attempt a per-source rule already refused never spends the shared budget, so one
+  // source past its own limit cannot exhaust the cap for everyone else.
+  if (prelogin && cap !== null) {
+    const window = Math.floor(seconds / PRELOGIN_CAP_WINDOW_S);
+    if (!(await count(store, `authlimit/prelogin_global/${window}`, cap))) {
+      return { allowed: false, retry_after_s: Math.max(1, (window + 1) * PRELOGIN_CAP_WINDOW_S - seconds) };
+    }
   }
   return { allowed: true };
 }

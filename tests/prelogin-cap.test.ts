@@ -46,6 +46,17 @@ describe("global pre-login cap", () => {
     expect((await takeAttempt("login", "192.0.2.100", "z@example.com", new Date(at.getTime() + 900_000))).allowed).toBe(true);
   });
 
+  it("an attempt refused by a per-source rule does not spend the global cap (one source cannot exhaust it)", async () => {
+    process.env.PRELOGIN_GLOBAL_CAP = "40";
+    // oidc_start per-source limit is 30 / 900 s (src/lib/authlimit.ts): 30 pass, the next 20 are refused per source.
+    let passed = 0;
+    for (let i = 0; i < 50; i++) if ((await takeAttempt("oidc_start", "203.0.113.7", "", at)).allowed) passed++;
+    expect(passed).toBe(30);
+    // the global budget spent is 30, not 50: ten other sources still get through
+    for (let i = 0; i < 10; i++) expect((await takeAttempt("oidc_start", "198.51.100." + (20 + i), "", at)).allowed, "other " + i).toBe(true);
+    expect((await takeAttempt("oidc_start", "192.0.2.50", "", at)).allowed).toBe(false);
+  });
+
   it("locked_event (internal, not an entry point) is not counted", async () => {
     process.env.PRELOGIN_GLOBAL_CAP = "1";
     for (let i = 0; i < 3; i++) expect((await takeAttempt("locked_event", "", "subj" + i, at)).allowed).toBe(true);
