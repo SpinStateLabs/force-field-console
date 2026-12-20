@@ -1,0 +1,66 @@
+// One sweep of the lifetime reconciler (C-W4-53 slice 2). For each estate: hold the lease, load the record, decide()
+// from the injected record port, apply() through the injected effect ports, then write the result and its audit row in
+// one transaction. DEFAULT OFF: `enabled` must be exactly true (see lifetimeEnabled); anything else sweeps nothing.
+// The record pull and its verification are C-W3-17 / C-W4-51 and are not here: the default port answers {type:"none"},
+// which only re-applies the record already in force (T2) and never fetches or trusts anything new.
+import { classify, decide } from "./decide.ts";
+import { apply, type Ports } from "./apply.ts";
+import { estateIds, loadEstate, writeTransition } from "./persist.ts";
+import type { DatabaseSync } from "../db";
+import type { EstateRecord, Input } from "./types.ts";
+
+export interface LeaseGuard { guardAct(): void } // LeaseManager satisfies this (lease.ts)
+
+export interface ReconcileDeps {
+  enabled: boolean;
+  db: DatabaseSync;
+  lease: LeaseGuard;
+  /** Wall time in epoch seconds for expiry and the 90-day hold (T4). The lease clock (clock.ts) is NOT a wall clock. */
+  nowS(): number;
+  /** The verified record for an estate (C-W3-17 / C-W4-51). Default: none. A throw means no change for that estate. */
+  recordFor?(estate: EstateRecord): Promise<Input>;
+  ports(estate: EstateRecord): Omit<Ports, "leaseHeld">;
+  alert(message: string): void;
+}
+
+export interface Sweep { skipped?: "disabled" | "lease"; estates: { estate_id: string; outcome: string }[] }
+
+/** On only for the exact value "on" (fail closed on anything else, including unset). */
+export const lifetimeEnabled = (env: Record<string, string | undefined>): boolean => env.WORKER_LIFETIME_RECONCILER === "on";
+
+function leaseHeld(l: LeaseGuard): boolean {
+  try { l.guardAct(); return true; } catch { return false; }
+}
+
+export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
+  const out: Sweep = { estates: [] };
+  if (deps.enabled !== true) return { ...out, skipped: "disabled" };
+  for (const id of estateIds(deps.db)) {
+    const note = (outcome: string) => out.estates.push({ estate_id: id, outcome });
+    if (!leaseHeld(deps.lease)) { out.skipped = "lease"; note("lease"); continue; }
+    let estate: EstateRecord | null;
+    try { estate = loadEstate(deps.db, id); } catch (err) { deps.alert((err as Error).message); note("unreadable"); continue; }
+    if (!estate) { note("gone"); continue; }
+    let input: Input;
+    try { input = deps.recordFor ? await deps.recordFor(estate) : { type: "none" }; } catch {
+      deps.alert(`record port failed for ${id}: no change`); note("no_record"); continue;
+    }
+    const now = deps.nowS();
+    const d = decide(estate, input, now);
+    const ports: Ports = { ...deps.ports(estate), leaseHeld: () => leaseHeld(deps.lease) };
+    const applied = await apply(d, ports, now);
+    if (!applied.applied) { note("not_applied"); continue; }
+    if (JSON.stringify(applied.record) === JSON.stringify(d.prev)) { note("no_change"); continue; }
+    // The lease can lapse while effects ran: re-check before writing (fencing). Effects are idempotent; next sweep retries.
+    if (!leaseHeld(deps.lease)) { deps.alert(`lease lost before writing ${id}: not persisted`); note("lease"); continue; }
+    try {
+      writeTransition(deps.db, d, applied.record, {
+        event: classify(estate, input, now).kind,
+      }, new Date(now * 1000));
+      note(d.row ? `row_${d.row}` : "recorded");
+    } catch (err) {
+      deps.alert(`write failed for ${id}: ${(err as Error).message}; prior state kept`); note("write_failed");
+    }
+  }
+  return out;
+}
