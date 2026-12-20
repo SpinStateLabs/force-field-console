@@ -79,12 +79,12 @@ walk is C-W4-31.
 |---|---|
 | SQLite estate table and an `EstateRepo` whose `commit` writes the record and its audit row in one transaction | C-W4-18 |
 | The real stop path behind `Ports.stop` (idempotent: stopping a stopped machine succeeds) | C-W4-53 |
-| Notice signer behind `Ports.notice` and two templates, `estate_export_window_open` and `estate_sandbox_expired` (the existing `estate_stopped.txt` says "renewal did not complete", wrong for expiry) | C-W2-30 / FFE |
+| Notice signer behind `Ports.notice`. The two templates, `estate_export_window_open` and `estate_sandbox_expired`, are in FFE PR 233 (draft); their wording is `[placeholder]` | C-W2-30 / FFE |
 | Ready-assertion signer behind `Ports.assertReady` (row 2; withheld, billingd refunds under E8b (a)) | billingd / C-W3-17 owner |
 | Wiring the sweeper into `main.ts` with the lease manager's `guardAct` | after slice 2b |
-| `WORKER_SWEEP_INTERVAL_S`, `WORKER_SWEEP_SKEW_TOLERANCE_S` values | `[placeholder]`, ADR-0170 section 5 |
+| Acceptance of `WORKER_SWEEP_INTERVAL_S` = 300 and `WORKER_SWEEP_SKEW_TOLERANCE_S` = 30 (in `fly.toml`, PROPOSED in FFE ADR-0170 Revision 11, PR 233). No deploy with them until accepted | ADR-0170 editor / Don |
 | Row 2a (branch 1b, `capture_failed`) | not built: row 1b does not exist until Don rules |
-| C4 corrections: store the mail sender's accepted record (and billingd's ready acceptance) beside the integer stamps (T7 "recorded sent" is the record); case c2's "change: false" holds for row 7 only, since the export window is open at its `now` | C4 owner (FFE) |
+| Merge of the C4 corrections in FFE PR 233. Correction 5: the accepted record is stored beside each stamp. Addition 6: the export notice is sent only inside `[ready+22d, ready+29d)`, which is built here, so c2 holds for the whole record | C4 owner (FFE) |
 
 Residual risks: a wall-clock jump while the worker is down is not seen by the boot-clock cross-check (the first sweep
 after start has no baseline; the backward high-water mark is per process); a crash between the stop call and the

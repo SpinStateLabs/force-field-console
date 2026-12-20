@@ -123,11 +123,10 @@ describe("C4 cases c1 and c2 (row 7)", () => {
       const got = repo.get(rec.estate_id);
       expect(got.state).toBe(c.expect.state);
       if (c.expect.change === false) {
-        // Row 7 fields only. C4 correction owed: at c2's `now` the export window (ready_at + 22 d) is open and the
-        // record's export-window stamp is null, so T7 sends that notice; c2's "change: false" holds for row 7 only.
-        const row7 = (r: EstateRecord) => [r.state, r.stop_reason, r.stopped_at, r.destroy_after, r.notice_stop_sent_at];
-        expect(row7(got)).toEqual(row7(rec));
+        // Whole record: at c2's `now` (ready_at + 29 d + 86399 s) the export window [22 d, 29 d) is closed, so no notice.
+        expect(got).toEqual(rec);
         expect(ports.stops).toHaveLength(0);
+        expect(ports.notices).toHaveLength(0);
       } else {
         expect(got.stop_reason).toBe(c.expect.stop_reason);
         expect(got.stopped_at).toBe(c.expect.stopped_at);
@@ -201,6 +200,19 @@ describe("T4/T7 boundaries: one second before and at", () => {
     const got = repo.get(id());
     expect(got.notice_export_window_sent_at).toBe(READY + 22 * DAY_S);
     expect(got.notice_export_window_accepted?.template_id).toBe(TEMPLATE_EXPORT_WINDOW);
+  });
+  it("export-window notice: sent at ready + 29 d - 1 s, never at or after ready + 29 d (window closed)", async () => {
+    await start();
+    await sweepAt(READY + 29 * DAY_S - 1);
+    expect(ports.notices.map((n) => n.template)).toEqual([TEMPLATE_EXPORT_WINDOW]);
+  });
+  it("export-window notice missed (worker down days 22-29): not sent late; the record is unchanged", async () => {
+    await start();
+    const before = repo.get(id());
+    await sweepAt(READY + 29 * DAY_S);
+    await sweepAt(READY + 30 * DAY_S - 1);
+    expect(ports.notices).toHaveLength(0);
+    expect(repo.get(id())).toEqual(before);
   });
   it("stop: not at ready + 30 d - 1 s, at ready + 30 d, once, with its notice once", async () => {
     await start();

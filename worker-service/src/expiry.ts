@@ -10,6 +10,7 @@
 export const DAY_S = 86_400;
 export const SANDBOX_DAYS = 30;
 export const EXPORT_WINDOW_START_DAYS = 22; // window [ready_at + 22 d, ready_at + 29 d): days 23-29 (ADR-0170 T4)
+export const EXPORT_WINDOW_END_DAYS = 29;
 export const HOLD_DAYS = 90;
 /** Epoch seconds above this are refused as milliseconds misread as seconds (C4 section 0: times are seconds). */
 export const MAX_EPOCH_S = 99_999_999_999;
@@ -226,7 +227,9 @@ export class ExpirySweeper {
         await this.expire(rec, now);
         return;
       }
-      if (now >= readyAt + EXPORT_WINDOW_START_DAYS * DAY_S && rec.notice_export_window_sent_at === null) {
+      // Only inside the window: a late "export now" notice after ready_at + 29 d would be false (fail closed: unsent).
+      const inExportWindow = now >= readyAt + EXPORT_WINDOW_START_DAYS * DAY_S && now < readyAt + EXPORT_WINDOW_END_DAYS * DAY_S;
+      if (inExportWindow && rec.notice_export_window_sent_at === null) {
         await this.notify(rec, now, TEMPLATE_EXPORT_WINDOW, "notice_export_window_sent_at", "notice_export_window_accepted");
       }
       return;
