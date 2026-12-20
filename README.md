@@ -113,6 +113,15 @@ netlify dev
   floor before the marker goes, so a session minted before a cut claim does not return. OIDC session records store
   `subject_hash`, never the raw subject. The marker format before round 4 (raw `subject`) never shipped (C-W2-21a was never
   pushed or deployed, and `CONSOLE_OIDC` is off), so no migration is needed.
+  A subject that already holds a seat in another account is refused in the callback BEFORE the marker is written (neutral
+  `key_unknown` outside; a `claim_refused` event and log, hashed subject; no marker, no record), and a lapse never writes a
+  first-claimant record for such a subject (`claim_subject_not_recorded`). A lost record race writes a compensating
+  `claim_subject_record_lost` event. `claim_subject_locked` events are capped per subject hash (the login per-account numbers,
+  reused); over the cap the refusal and the log line stand and no event is written.
+  RUNBOOK (operator reset required, OWED, not built): if the first-claimant record and the pending marker name different
+  subjects (a corrupted or hand-edited state) the account stays shut: login answers 401, resume answers the true code
+  `claim_subject_locked`, and the claim is not cleared by a lapse. Until the reset exists, an operator must repair
+  `claim_subject/<uid>` and `claims/<uid>` by hand under the account's lock.
 - Refusal reason codes: `no_password_session`, `key_unknown`, `key_revoked`, `key_other_account`, `already_claimed`,
   `subject_has_seat`, `subject_shape_invalid`, `estate_secrets`, `too_many_attempts`, `revocation_feed_failed`,
   `open_value_unset`; each is logged by code, nothing else. An account with per-estate secrets derived for it (any

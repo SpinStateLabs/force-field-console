@@ -8,7 +8,7 @@
 import { createHmac } from "node:crypto";
 import { env, portalStore } from "./store";
 
-export type AttemptKind = "login" | "register" | "claim" | "oidc_start";
+export type AttemptKind = "login" | "register" | "claim" | "oidc_start" | "locked_event";
 type Rule = { name: string; max: number; windowS: number; value: (ip: string, email: string) => string };
 
 export const ATTEMPT_RULES: Record<AttemptKind, Rule[]> = {
@@ -19,6 +19,9 @@ export const ATTEMPT_RULES: Record<AttemptKind, Rule[]> = {
     // per account, higher
     { name: "email", max: 50, windowS: 900, value: (_ip, email) => email },
   ],
+  // Cap on `claim_subject_locked` outbox events per subject hash (RT6-7): the SAME numbers as the login per-account rule
+  // below (50 per 900 s), reused from login, not ruled separately. The second argument is the subject hash.
+  locked_event: [{ name: "subject", max: 50, windowS: 900, value: (_ip, subject) => subject }],
   register: [{ name: "ip", max: 5, windowS: 3600, value: (ip) => ip }],
   // Claim start (ADR-0159 I3): per source, per source and key, per key. ADR-0159 requires limits only for I3 (c); (b) is
   // proof-by-session-plus-key, so these are a defence in depth. The numbers are COPIED from the login rules, not ruled:
