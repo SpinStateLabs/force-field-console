@@ -13,14 +13,14 @@
 // session is honoured. A pending claim is finished by the SAME subject signing in again (resumeClaim); it lapses after
 // CLAIM_PENDING_TTL_S, with an audit event, and the account can then be claimed afresh.
 
-import { keyHash, lookupKeyByHash } from "./keys";
+import { keyHash, lookupKeyByHash, ownedKeyRecords } from "./keys";
 import { getUserById, saveUser } from "./users";
 import { getEstate, RELEASED_ESTATES_PREFIX } from "./estates";
 import { withUserLock } from "./locks";
 import { portalStore } from "./store";
 import { checkSession, revokeAllSessions } from "./session";
 import { sha256hex, subjectShapeOk } from "./oidc";
-import { claimKey, claimSubjectKey, claimPendingTtlS, getClaim, activeClaim, pendingExpired, subjectHash, type ClaimMarker } from "./claimstate";
+import { claimKey, claimIndexKey, writeClaimIndex, deleteClaimMarker, claimSubjectKey, claimPendingTtlS, getClaim, activeClaim, pendingExpired, subjectHash, type ClaimMarker } from "./claimstate";
 import { randomUUID } from "node:crypto";
 import { takeAttempt } from "./authlimit";
 
@@ -298,7 +298,7 @@ async function expireIfDue(userId: string, feed: RevocationFeed, now: Date): Pro
   const idKey = "identity/" + m.subject_hash;
   const held = (await store.get(idKey, { type: "json" })) as { user_id?: string } | null;
   if (held?.user_id === userId) await store.delete(idKey);
-  await store.delete(claimKey(userId));
+  await deleteClaimMarker(userId, m.subject_hash);
   return "ok";
 }
 
@@ -313,7 +313,7 @@ export async function processLapsedClaim(userId: string, feed: RevocationFeed = 
 
 /**
  * The steps after the marker exists, inside the account lock: the subject's seat row, then every session, then every
- * key but the proving one (from a fresh read, by the owner field of every `keys/*` record), then the event, then
+ * key but the proving one (from a fresh read, by the owner field of the records the per-owner index names (`keys-by-user/`; a full scan only for an account whose index is not yet complete)), then the event, then
  * `done`. A failure leaves the marker pending; the same subject finishes it by signing in again (resumeClaim).
  */
 async function finalize(userId: string, issuer: string, subject: string, proofKey: string, feed: RevocationFeed, now: Date, first: boolean, startedAt?: string): Promise<ClaimResult> {
@@ -337,7 +337,7 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
   if (await hasEstateSecrets(userId)) {
     // First path: nothing was done and no first-claimant record exists yet; drop the marker.
     if (first) {
-      await store.delete(claimKey(userId));
+      await deleteClaimMarker(userId, subjectHash(issuer, subject));
       return no("estate_secrets");
     }
     // Resume path (coordinator ruling (b), 2026-12-20): the pending claim ENDS at once. The audit event is written first;
@@ -357,7 +357,7 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
     }
     const seat = (await store.get(identityKey(issuer, subject), { type: "json" })) as { user_id?: string } | null;
     if (seat?.user_id === userId) await store.delete(identityKey(issuer, subject));
-    await store.delete(claimKey(userId));
+    await deleteClaimMarker(userId, subjectHash(issuer, subject));
     return no("estate_secrets");
   }
   // I2b: the subject holds ONE seat; create-only (an absent row is created here, also when resuming).
@@ -368,7 +368,7 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
   } else {
     const held = (await store.get(idKey, { type: "json" })) as { user_id?: string } | null;
     if (held?.user_id !== userId) {
-      if (first) await store.delete(claimKey(userId)); // nothing else was done yet and no first-claimant record: drop the marker
+      if (first) await deleteClaimMarker(userId, subjectHash(issuer, subject)); // nothing else was done yet and no first-claimant record: drop the marker
       return refuseSeated(feed, userId, issuer, subject, now); // F7-3: the same neutral answer and event as the pre-check
     }
   }
@@ -379,7 +379,7 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
     const ens = await ensureSubjectRecord(userId, issuer, subjectHash(issuer, subject), feed, now);
     if (ens === "locked") {
       if (createdSeat) await store.delete(idKey);
-      await store.delete(claimKey(userId));
+      await deleteClaimMarker(userId, subjectHash(issuer, subject));
       return await refuseLocked(no("claim_subject_locked"), feed, issuer, subject, now, userId);
     }
     // "feed_failed" (the record event or write failed: the claim stays pending). "has_seat" cannot happen here (this account
@@ -389,16 +389,13 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
   // I3: every session first (the floor makes any survivor dead), then the keys.
   await revokeAllSessions(userId, now);
   const revoked: string[] = [];
-  const owned = await store.list({ prefix: "keys/" });
-  for (const b of owned.blobs) {
-    const rec = (await store.get(b.key, { type: "json" })) as any;
-    if (!rec || rec.user_id !== userId) continue;
-    const hash = b.key.slice("keys/".length);
+  const owned = await ownedKeyRecords(userId); // direct lookup through the per-owner index (backfilled lazily for old data)
+  for (const { hash, record: rec } of owned) {
     if (hash === proofKey) continue;
     revoked.push(hash); // the event names EVERY key of the account but the proving one, also on a resume
     if (!rec.revoked) {
       rec.revoked = true;
-      await store.setJSON(b.key, rec);
+      await store.setJSON("keys/" + hash, rec);
     }
   }
   // The user record mirrors it (read fresh; saveUser never rolls a revoked flag back). A key owned but missing from the
@@ -406,11 +403,9 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
   const fresh = await getUserById(userId);
   if (fresh) {
     for (const k of fresh.keys) if (k.hash !== proofKey) k.revoked = true;
-    for (const b of owned.blobs) {
-      const hash = b.key.slice("keys/".length);
+    for (const { hash, record: rec } of owned) {
       if (hash === proofKey || fresh.keys.some((k) => k.hash === hash)) continue;
-      const rec = (await store.get(b.key, { type: "json" })) as any;
-      if (rec?.user_id === userId) fresh.keys.push({ hash, label: rec.label, prefix: rec.prefix, created_at: rec.created_at, revoked: true });
+      fresh.keys.push({ hash, label: rec.label, prefix: rec.prefix, created_at: rec.created_at, revoked: true });
     }
     await saveUser(fresh);
   }
@@ -504,21 +499,35 @@ export async function completeClaim(
     if (settled === "failed") return no("revocation_feed_failed");
     const marker: ClaimMarker = { issuer, subject_hash: subjectHash(issuer, subject), status: "pending", proof_key: proof.keyHash, at: now.toISOString(), expires_at: expires.toISOString() };
     if (!(await store.setJSONIfNew(claimKey(userId), marker))) return no("already_claimed");
+    await writeClaimIndex(userId, marker.subject_hash); // the pending-claim lookup row; a cut here is covered by pendingClaimOf's scan fallback
     return finalize(userId, issuer, subject, proof.keyHash, feed, now, true);
   });
 }
 
 /**
- * The account whose PENDING claim names this subject, found from the markers when the subject's seat row is missing (a
- * claim cut between the marker and the seat row). Scans `claims/` (a scale item: no per-subject index; see the open-values
- * file); runs only for a sign-in that has no seat row.
+ * The account whose PENDING claim names this subject, found when the subject's seat row is missing (a claim cut between
+ * the marker and the seat row). Direct lookup through `claims-by-subject/<hash>`, verified against the marker. When the
+ * row is missing, stale or names a marker of another subject (legacy data, a cut between marker and row, a deleted
+ * marker), FALL BACK to the scan of `claims/` and rewrite the row from what it finds (lazy backfill, still fail closed:
+ * the scan is the old behaviour). Runs only for a sign-in that has no seat row.
  */
 async function pendingClaimOf(issuer: string, subject: string): Promise<string | null> {
   const store = await portalStore();
+  const h = subjectHash(issuer, subject);
+  const row = (await store.get(claimIndexKey(h), { type: "json" })) as { user_id?: string } | null;
+  if (typeof row?.user_id === "string" && row.user_id) {
+    const m = await getClaim(row.user_id);
+    // The marker of that account names this subject: its status decides (a done marker is no pending claim).
+    if (m && m.issuer === issuer && m.subject_hash === h) return m.status === "pending" ? row.user_id : null;
+  }
   const { blobs } = await store.list({ prefix: "claims/" });
   for (const b of blobs) {
     const m = (await store.get(b.key, { type: "json" })) as ClaimMarker | null;
-    if (m && m.status === "pending" && m.issuer === issuer && m.subject_hash === subjectHash(issuer, subject)) return b.key.slice("claims/".length);
+    if (m && m.status === "pending" && m.issuer === issuer && m.subject_hash === h) {
+      const userId = b.key.slice("claims/".length);
+      await writeClaimIndex(userId, h);
+      return userId;
+    }
   }
   return null;
 }

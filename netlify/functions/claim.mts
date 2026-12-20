@@ -27,6 +27,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
   const hash = proofKeyHash(body?.api_key);
   // Counted before any read, per source and per key (a malformed key counts against the source alone).
   const attempt = await takeAttempt("claim", context?.ip || "unknown", hash ?? "malformed");
+  if (!attempt.allowed && attempt.reason === "prelogin_cap_unset") return refuse(503, "open_value_unset"); // PRELOGIN_GLOBAL_CAP missing or invalid (logged by takeAttempt)
   if (!attempt.allowed) console.error("claim refused", "too_many_attempts");
   if (!attempt.allowed) return json(429, { error: { code: "too_many_attempts", message: "Too many attempts." } }, { "retry-after": String(attempt.retry_after_s) });
   const proof = await checkProof(req, hash);

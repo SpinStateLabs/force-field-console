@@ -3,7 +3,7 @@
 // Fixed windows in the portal blob store, one counter per rule per window, incremented with the store's conditional
 // writes. A counter that cannot be written after a few tries refuses the attempt (fail closed); a store that cannot be
 // read throws, so the request fails rather than passing unlimited. Counter keys hold an HMAC of the address or e-mail
-// under SESSION_SECRET, never the value. Counter records are not deleted (a few bytes per window used).
+// under SESSION_SECRET, never the value. Pre-login attempts also count against one global cap (PRELOGIN_GLOBAL_CAP, required). Counter records are not deleted (a few bytes per window used).
 
 import { createHmac } from "node:crypto";
 import { env, portalStore } from "./store";
@@ -66,36 +66,74 @@ function counterKey(kind: AttemptKind, rule: Rule, ip: string, email: string, wi
   return `authlimit/${kind}/${rule.name}/${mac}/${window}`;
 }
 
+export const PRELOGIN_CAP_VAR = "PRELOGIN_GLOBAL_CAP";
+/** Same fixed window as every other rule. */
+export const PRELOGIN_CAP_WINDOW_S = 900;
+/** The attempt kinds made BEFORE a session exists; each also counts once against the global pre-login cap. (`locked_event` is internal, not an entry point.) */
+const PRELOGIN_KINDS: ReadonlySet<AttemptKind> = new Set<AttemptKind>(["login", "register", "claim", "oidc_start"]);
+
+/**
+ * The global pre-login cap: attempts allowed per PRELOGIN_CAP_WINDOW_S across ALL sources and all pre-login kinds.
+ * REQUIRED config with NO built-in default: ASCII digits, canonical (no sign, no space, no leading zero), 1 to 999999999
+ * (nine digits at most, so it is an exact integer). Anything else (unset, empty, zero, negative, fractional, text) is
+ * null and every pre-login entry point refuses (fail closed; see `takeAttempt`).
+ */
+export function preloginGlobalCap(): number | null {
+  const raw = env(PRELOGIN_CAP_VAR);
+  return raw !== undefined && /^[1-9][0-9]{0,8}$/.test(raw) ? Number(raw) : null;
+}
+
+/** One counted attempt against `key`: false when the counter is full, or cannot be written after a few tries (fail closed). */
+async function count(store: Awaited<ReturnType<typeof portalStore>>, key: string, max: number): Promise<boolean> {
+  for (let i = 0; i < WRITE_TRIES; i++) {
+    const cur = await store.getWithEtag(key);
+    if (!cur) {
+      if (await store.setJSONIfNew(key, { count: 1 })) return true;
+      continue;
+    }
+    const n = Number((cur.data as { count?: number }).count);
+    if (!Number.isFinite(n) || n >= max) return false;
+    if (await store.setJSONIfMatch(key, { count: n + 1 }, cur.etag)) return true;
+  }
+  return false;
+}
+
+export type AttemptResult =
+  | { allowed: true }
+  | { allowed: false; retry_after_s: number; reason?: "prelogin_cap_unset" };
+
 /**
  * Count one attempt against every rule of `kind`, in order; the first full rule refuses and the later ones are not
  * counted. `retry_after_s` is the time to the end of that rule's window.
+ * A pre-login kind (login, register, claim, oidc_start) is first counted against the GLOBAL pre-login cap (one counter
+ * for all sources). If that cap is not configured (`reason: "prelogin_cap_unset"`) the attempt is refused and an ALERT
+ * line is logged: the caller answers 503, not 429.
  */
 export async function takeAttempt(
   kind: AttemptKind,
   ip: string,
   email: string,
   now: Date = new Date(),
-): Promise<{ allowed: true } | { allowed: false; retry_after_s: number }> {
+): Promise<AttemptResult> {
   const store = await portalStore();
   const seconds = Math.floor(now.getTime() / 1000);
+  if (PRELOGIN_KINDS.has(kind)) {
+    const cap = preloginGlobalCap();
+    if (cap === null) {
+      console.error("ALERT prelogin_global_cap_unset", PRELOGIN_CAP_VAR + " is missing or invalid; pre-login attempts are refused");
+      return { allowed: false, retry_after_s: 0, reason: "prelogin_cap_unset" };
+    }
+    const window = Math.floor(seconds / PRELOGIN_CAP_WINDOW_S);
+    if (!(await count(store, `authlimit/prelogin_global/${window}`, cap))) {
+      return { allowed: false, retry_after_s: Math.max(1, (window + 1) * PRELOGIN_CAP_WINDOW_S - seconds) };
+    }
+  }
   const who = email.trim().toLowerCase().normalize("NFC");
   const from = addressGroup(ip);
   for (const rule of ATTEMPT_RULES[kind]) {
     const window = Math.floor(seconds / rule.windowS);
     const key = counterKey(kind, rule, from, who, window);
-    const refused = { allowed: false as const, retry_after_s: Math.max(1, (window + 1) * rule.windowS - seconds) };
-    let counted = false;
-    for (let i = 0; i < WRITE_TRIES && !counted; i++) {
-      const cur = await store.getWithEtag(key);
-      if (!cur) {
-        counted = await store.setJSONIfNew(key, { count: 1 });
-        continue;
-      }
-      const count = Number((cur.data as { count?: number }).count);
-      if (!Number.isFinite(count) || count >= rule.max) return refused;
-      counted = await store.setJSONIfMatch(key, { count: count + 1 }, cur.etag);
-    }
-    if (!counted) return refused;
+    if (!(await count(store, key, rule.max))) return { allowed: false, retry_after_s: Math.max(1, (window + 1) * rule.windowS - seconds) };
   }
   return { allowed: true };
 }

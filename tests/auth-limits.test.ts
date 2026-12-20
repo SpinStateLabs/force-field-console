@@ -83,7 +83,7 @@ describe("attempt limits", () => {
   it("no counter key holds an address or an e-mail", async () => {
     await takeAttempt("login", "203.0.113.7", "a@example.com", at);
     const keys = (await store.list({ prefix: "authlimit/" })).blobs.map((b) => b.key);
-    expect(keys.length).toBe(ATTEMPT_RULES.login.length);
+    expect(keys.length).toBe(ATTEMPT_RULES.login.length + 1); // the per-rule counters and the one global pre-login counter
     for (const k of keys) expect(k).not.toMatch(/203|example|@/);
   });
 });

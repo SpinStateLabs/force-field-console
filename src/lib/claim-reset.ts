@@ -43,7 +43,7 @@
 //    most 500 (audit-line size, not policy; coordinator ruling 2026-12-20): else `bad_text`.
 
 import { createHash } from "node:crypto";
-import { claimKey, claimSubjectKey } from "./claimstate";
+import { claimKey, claimSubjectKey, deleteClaimMarker } from "./claimstate";
 import { OutboxRevocationFeed, type RevocationFeed } from "./claim";
 import { LockBusyError, withUserLock } from "./locks";
 import { revokeAllSessions } from "./session";
@@ -238,7 +238,7 @@ export async function resetClaimPriority(input: ResetInput, feed: RevocationFeed
               completed.push(step);
             }
             step = "delete marker";
-            await store.delete(claimKey(accountId));
+            await deleteClaimMarker(accountId, e.s.m.unreadable ? undefined : (e.s.m.hash ?? undefined));
             completed.push(step);
           }
         }

@@ -60,6 +60,7 @@ netlify dev
 | `CONSOLE_OIDC` | No (default off) | Only the exact value `on` mounts the OIDC client (`/auth/start`, `/auth/callback`) and the claim start (`/api/auth/claim`); anything else answers 404 and the legacy login works as before. |
 | `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | With `CONSOLE_OIDC=on` | The `ff-console` client of the account plane's tenant (`infra/auth0/clients.yaml`), `client_secret_post`. Set by name in Netlify; never committed. |
 | `OIDC_REDIRECT_URI` | No | Must equal `https://ops-console.force-field.ai/auth/callback`; any other value refuses to start. |
+| `PRELOGIN_GLOBAL_CAP` | Yes | Attempts allowed per 900 s window across ALL sources, counted together over every pre-login entry point: `POST /api/auth/login`, `POST /api/auth/register`, `POST /api/auth/claim` and `GET /auth/start`. REQUIRED, no built-in default: canonical ASCII digits, 1 to 999999999. Unset or invalid refuses these four entry points with `503` (`open_value_unset`; `/auth/start` answers a bare 503) and logs `ALERT prelogin_global_cap_unset`; over the cap they answer `429` with `retry-after`. Recommended value: 600 per 900 s (coordinator ruling 2026-12-20, LOW; 20x the per-source oidc_start limit (30/900, src/lib/authlimit.ts:30), same 900 s window). The tests set their own value in `tests/setup-env.ts`; set one in local dev too. |
 | `CLAIM_PENDING_TTL_S` | With `CONSOLE_OIDC=on` | Lifetime of a pending claim, whole seconds. REQUIRED: canonical digits, 3600 to 7776000; unset or outside refuses claims (`open_value_unset`). The value to set is `[placeholder]` for Don. |
 | `OIDC_TOKEN_TIMEOUT_MS` | No | Timeout of the token exchange; `[placeholder]` default 10000. |
 | `OIDC_IAT_SKEW_S` | No (default 0) | How far an ID token's `iat` may be ahead of the clock (open value `IAT_SKEW_S` of `specs/handoff-protocol.md`). |
@@ -152,6 +153,20 @@ netlify dev
   Every refusal logs its TRUE code (`claim_subject_locked`, `claim_refused`, ...); the person sees only `key_unknown`. A subject
   seated elsewhere that loses the race at the seat write gets the same neutral answer and `claim_refused` event as the pre-marker
   check. `claim_refused` and `claim_subject_locked` events share one cap, keyed by subject hash plus account.
+- First claim path, order of writes (`finalize`, `first`): the marker (create-only), then the subject's seat row, then
+  (after both first-path checks) the first-claimant record, then sessions and keys. A claim that LOSES the record race
+  (`claim_subject_locked` at the record write) drops the seat row it created in that call and its marker, and writes
+  nothing else. The seat row is written BEFORE the record, so a cut between them leaves a marker and a seat row without a
+  record (the pending claim, which resume finishes or a lapse clears).
+- Indexes (follow-ups to C-W2-21a). Keys: `keys-by-user/<user_id>/<key hash>` rows, written by `issueKey` before the key
+  record, so a claim lists ONE account's keys, not every `keys/` record. Revoking a key keeps its row. No code path deletes
+  a key record; a row whose record is gone or is another account's is pruned when the claim reads it. LEGACY: an account
+  without `keys-by-user-complete/<user_id>` is read by the full `keys/` scan once (under the account lock), which writes the
+  missing rows and then the marker (lazy backfill; a missing index can cost a scan and never hides a key). Claims:
+  `claims-by-subject/<subject hash>` -> `{ user_id }`, written after the marker, removed with it (lapse, end, first-path
+  drop, operator reset); `pendingClaimOf` reads it, checks it against the marker, and on a missing, stale or mismatched
+  row falls back to the scan of `claims/` and rewrites the row. The session floor is `max(stored floor, now)`: a revoke
+  with an earlier `now` never lowers it.
 - Refusal reason codes: `no_password_session`, `key_unknown`, `key_revoked`, `key_other_account`, `already_claimed`,
   `subject_shape_invalid`, `estate_secrets`, `too_many_attempts`, `revocation_feed_failed`,
   `open_value_unset`; each is logged by code, nothing else. An account with per-estate secrets derived for it (any
