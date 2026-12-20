@@ -6,6 +6,7 @@ import type { Context, Config } from "@netlify/functions";
 import { createRemoteJWKSet } from "jose";
 import { oidcEnabled, startSignIn, completeCallback, oidcDepsOverride, JWKS_URL, PRELOGIN_TTL } from "../../src/lib/oidc";
 import { completeClaim, resumeClaim, seatFor } from "../../src/lib/claim";
+import { subjectHash } from "../../src/lib/claimstate";
 import { LockBusyError } from "../../src/lib/locks";
 import { takeAttempt } from "../../src/lib/authlimit";
 import { issueSession, sessionCookie, checkSession, revokeSession } from "../../src/lib/session";
@@ -72,7 +73,7 @@ async function afterSignIn(req: Request, r: { issuer: string; subject: string; p
   }
   // H26 first: a live session of this app for a different subject ends here and nothing new is created.
   const live = await checkSession(req);
-  if (live.ok && live.record.via === "oidc" && (live.record.subject !== r.subject || live.record.issuer !== r.issuer)) {
+  if (live.ok && live.record.via === "oidc" && (live.record.subject_hash !== subjectHash(r.issuer, r.subject) || live.record.issuer !== r.issuer)) {
     await revokeSession(live.sid);
     console.error("oidc callback refused", "subject_changed");
     return redirect(FAIL, [clearPre, clearHostCookie(SESSION_COOKIE)]);

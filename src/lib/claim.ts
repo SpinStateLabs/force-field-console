@@ -57,6 +57,7 @@ export async function hasEstateSecrets(userId: string): Promise<boolean> {
 export type RevocationEvent =
   | { type: "claim"; account: string; issuer: string; subject_hash: string; revoked_keys: string[]; at: string }
   | { type: "claim_ended"; account: string; issuer: string; subject_hash: string; reason: "estate_secrets"; started_at: string; at: string }
+  | { type: "claim_subject_recorded"; account: string; issuer: string; subject_hash: string; at: string }
   | { type: "claim_subject_locked"; account: string; issuer: string; subject_hash: string; at: string }
   | { type: "claim_expired"; account: string; issuer: string; subject_hash: string; started_at: string; expired_at: string; at: string };
 export interface RevocationFeed {
@@ -108,10 +109,37 @@ export async function checkProof(sessionReq: Request, hash: string | null, now: 
   return { ok: true, userId: s.userId, keyHash: hash, sessionHash: sha256hex(s.sid) };
 }
 
-/** True when the account's first claimant (durable, survives expiry) is a different subject. */
+/**
+ * True when the account's first claimant is a different subject: the durable `claim_subject` record (survives expiry),
+ * OR, when that record is missing (a store error cut the claim before it was written), the marker itself, which names
+ * the subject that opened the claim (round 5, F-R5-1: the marker binds N2 too).
+ */
 async function lockedAgainst(userId: string, issuer: string, subject: string): Promise<boolean> {
+  const h = subjectHash(issuer, subject);
   const rec = (await (await portalStore()).get(claimSubjectKey(userId), { type: "json" })) as { subject_hash?: string } | null;
-  return !!rec && rec.subject_hash !== subjectHash(issuer, subject);
+  if (rec && rec.subject_hash !== h) return true;
+  const m = await getClaim(userId);
+  return !!m && (m.subject_hash !== h || m.issuer !== issuer);
+}
+
+/**
+ * Make sure the first-claimant record exists for this subject hash, create-only, under the lock. The `claim_subject_recorded`
+ * event is written BEFORE the record; if it cannot be, nothing is written ("feed_failed"). A record naming another
+ * subject is "locked". Every path that consumes a marker calls this first (F-R5-1).
+ */
+async function ensureSubjectRecord(userId: string, issuer: string, hash: string, feed: RevocationFeed, now: Date): Promise<"ok" | "locked" | "feed_failed"> {
+  const store = await portalStore();
+  const read = async () => (await store.get(claimSubjectKey(userId), { type: "json" })) as { subject_hash?: string } | null;
+  const rec = await read();
+  if (rec) return rec.subject_hash === hash ? "ok" : "locked";
+  try {
+    await feed.emit({ type: "claim_subject_recorded", account: userId, issuer, subject_hash: hash, at: now.toISOString() });
+  } catch {
+    return "feed_failed";
+  }
+  console.error("AUDIT claim_subject_recorded", JSON.stringify({ account: userId, subject_hash: hash, at: now.toISOString() }));
+  if (await store.setJSONIfNew(claimSubjectKey(userId), { issuer, subject_hash: hash, at: now.toISOString() })) return "ok";
+  return (await read())?.subject_hash === hash ? "ok" : "locked";
 }
 
 export type ClaimResult = { ok: true; userId: string; revoked_keys: number } | { ok: false; code: ClaimRefusal };
@@ -125,6 +153,13 @@ async function expireIfDue(userId: string, feed: RevocationFeed, now: Date): Pro
   const store = await portalStore();
   const m = await getClaim(userId);
   if (!m || !pendingExpired(m, now)) return true;
+  // The first-claimant record must exist before the marker goes (F-R5-1); a different one, or a failed write, leaves it.
+  const ens = await ensureSubjectRecord(userId, m.issuer, m.subject_hash, feed, now);
+  if (ens === "locked") {
+    await auditLocked(feed, m.issuer, m.subject_hash, now, userId);
+    return false;
+  }
+  if (ens === "feed_failed") return false;
   const evt = { type: "claim_expired" as const, account: userId, issuer: m.issuer, subject_hash: m.subject_hash, started_at: m.at, expired_at: m.expires_at ?? "none", at: now.toISOString() };
   try {
     await feed.emit(evt);
@@ -132,6 +167,12 @@ async function expireIfDue(userId: string, feed: RevocationFeed, now: Date): Pro
     return false;
   }
   console.error("AUDIT claim_expired", JSON.stringify({ account: userId, subject_hash: evt.subject_hash, started_at: evt.started_at, expired_at: evt.expired_at, at: evt.at }));
+  // F-R5-2: a legacy session minted before the cut claim must not come back when the marker goes: raise the floor first.
+  try {
+    await revokeAllSessions(userId, now);
+  } catch {
+    return false;
+  }
   const idKey = "identity/" + m.subject_hash;
   const held = (await store.get(idKey, { type: "json" })) as { user_id?: string } | null;
   if (held?.user_id === userId) await store.delete(idKey);
@@ -155,6 +196,13 @@ export async function processLapsedClaim(userId: string, feed: RevocationFeed = 
  */
 async function finalize(userId: string, issuer: string, subject: string, proofKey: string, feed: RevocationFeed, now: Date, first: boolean, startedAt?: string): Promise<ClaimResult> {
   const store = await portalStore();
+  // F-R5-1: a resumed claim whose first-claimant record was never written (a store error cut it) gets it now, before
+  // anything else; nothing proceeds if that fails. On the first path the record is written after both first-path checks.
+  if (!first) {
+    const ens = await ensureSubjectRecord(userId, issuer, subjectHash(issuer, subject), feed, now);
+    if (ens === "locked") return await refuseLocked(no("claim_subject_locked"), feed, issuer, subject, now, userId);
+    if (ens === "feed_failed") return no("revocation_feed_failed");
+  }
   // Estate secrets may have been derived since the proof (a grant while the claim was pending queues an estate): the
   // check is repeated here on BOTH paths, before anything is revoked.
   if (await hasEstateSecrets(userId)) {
@@ -172,6 +220,12 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
       return no("revocation_feed_failed");
     }
     console.error("AUDIT claim_ended", JSON.stringify({ account: userId, subject_hash: subjectHash(issuer, subject), reason: "estate_secrets", at: now.toISOString() }));
+    // F-R5-2: the floor goes up before the marker goes, so no session minted before the cut claim comes back.
+    try {
+      await revokeAllSessions(userId, now);
+    } catch {
+      return no("revocation_feed_failed");
+    }
     const seat = (await store.get(identityKey(issuer, subject), { type: "json" })) as { user_id?: string } | null;
     if (seat?.user_id === userId) await store.delete(identityKey(issuer, subject));
     await store.delete(claimKey(userId));
@@ -190,16 +244,16 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
     }
   }
   // N2: the first subject whose claim STAYS (both first-path checks passed) keeps priority for good. Written only now,
-  // under the lock, create-only; a lost race is re-read and compared. The seat row and marker made here are dropped on a
-  // loss. Audited when written.
+  // under the lock, create-only, after its `claim_subject_recorded` event. A lost race drops the seat row and marker
+  // made here. If the event or the write fails the claim stays pending (the marker itself binds N2; resume writes it).
   if (first) {
-    const lock = { issuer, subject_hash: subjectHash(issuer, subject), at: now.toISOString() };
-    if (!(await store.setJSONIfNew(claimSubjectKey(userId), lock)) && (await lockedAgainst(userId, issuer, subject))) {
+    const ens = await ensureSubjectRecord(userId, issuer, subjectHash(issuer, subject), feed, now);
+    if (ens === "locked") {
       if (createdSeat) await store.delete(idKey);
       await store.delete(claimKey(userId));
       return await refuseLocked(no("claim_subject_locked"), feed, issuer, subject, now, userId);
     }
-    console.error("AUDIT claim_subject_recorded", JSON.stringify({ account: userId, subject_hash: lock.subject_hash, at: lock.at }));
+    if (ens === "feed_failed") return no("revocation_feed_failed");
   }
   // I3: every session first (the floor makes any survivor dead), then the keys.
   await revokeAllSessions(userId, now);
@@ -242,14 +296,18 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
 /** A `claim_subject_locked` refusal is audited (event + log) with its true code; every other refusal passes through. */
 async function refuseLocked(r: { ok: false; code: ClaimRefusal }, feed: RevocationFeed, issuer: string, subject: string, now: Date, userId?: string): Promise<ClaimResult> {
   if (r.code !== "claim_subject_locked") return r;
-  const evt = { type: "claim_subject_locked" as const, account: userId ?? "unknown", issuer, subject_hash: subjectHash(issuer, subject), at: now.toISOString() };
+  await auditLocked(feed, issuer, subjectHash(issuer, subject), now, userId);
+  return r;
+}
+
+async function auditLocked(feed: RevocationFeed, issuer: string, hash: string, now: Date, userId?: string): Promise<void> {
+  const evt = { type: "claim_subject_locked" as const, account: userId ?? "unknown", issuer, subject_hash: hash, at: now.toISOString() };
   console.error("AUDIT claim_subject_locked", JSON.stringify({ subject_hash: evt.subject_hash, at: evt.at }));
   try {
     await feed.emit(evt);
   } catch {
     // the refusal stands; the log line above is the audit of last resort
   }
-  return r;
 }
 
 /**

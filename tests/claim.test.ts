@@ -4,7 +4,7 @@ import { freshStore, csrfHeaders } from "./helpers";
 import { createUser, getUserById, type User } from "../src/lib/users";
 import { issueKey, revokeKey, lookupKey } from "../src/lib/keys";
 import { issueSession, sessionCookie, checkSession, csrfFor, revokeAllSessions, sessionKey } from "../src/lib/session";
-import { OutboxRevocationFeed, completeClaim, resumeClaim, checkProof, proofKeyHash, getClaim, seatFor, claimKey, identityKey, type RevocationFeed } from "../src/lib/claim";
+import { OutboxRevocationFeed, processLapsedClaim, completeClaim, resumeClaim, checkProof, proofKeyHash, getClaim, seatFor, claimKey, identityKey, type RevocationFeed } from "../src/lib/claim";
 import { claimPendingTtlS, subjectHash } from "../src/lib/claimstate";
 import { queueEstate } from "../src/lib/estates";
 import { withUserLock } from "../src/lib/locks";
@@ -63,10 +63,10 @@ describe("claim (I3 (b))", () => {
     expect(listed.find((k) => k.hash === proofKeyHash(key))!.revoked).toBe(false);
     expect((await checkSession(reqWith(cookie))).ok).toBe(false);
     expect((await checkSession(reqWith(other))).ok).toBe(false);
-    expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ type: "claim", account: user.id, subject_hash: subjectHash(PINNED_ISSUER, SUB_A) });
-    expect(JSON.stringify(events[0])).not.toContain(SUB_A); // the raw subject is never in an event
-    expect(events[0].revoked_keys).toEqual([second.ref.hash]);
+    expect(events.map((x) => x.type)).toEqual(["claim_subject_recorded", "claim"]); // the record event comes first (SHOULD-A)
+    expect(events[1]).toMatchObject({ type: "claim", account: user.id, subject_hash: subjectHash(PINNED_ISSUER, SUB_A) });
+    expect(JSON.stringify(events[1])).not.toContain(SUB_A); // the raw subject is never in an event
+    expect(events[1].revoked_keys).toEqual([second.ref.hash]);
     expect(await seatFor(PINNED_ISSUER, SUB_A)).toBe(user.id);
     expect((await getClaim(user.id))!.status).toBe("done");
   });
@@ -192,10 +192,10 @@ describe("claim (I3 (b))", () => {
     const events: any[] = [];
     const r = await resumeClaim(PINNED_ISSUER, SUB_A, { emit: async (e) => void events.push(e) });
     expect(r).toMatchObject({ ok: true, userId: user.id });
-    expect(events).toHaveLength(1);
+    expect(events.map((x) => x.type)).toEqual(["claim_subject_recorded", "claim"]); // the record event comes first (SHOULD-A)
     // the resume event names every key of the account but the proving one, though the first attempt had revoked them
-    expect(events[0]).toMatchObject({ type: "claim", account: user.id, subject_hash: subjectHash(PINNED_ISSUER, SUB_A), revoked_keys: [second.ref.hash] });
-    expect(JSON.stringify(events[0])).not.toContain(SUB_A);
+    expect(events[1]).toMatchObject({ type: "claim", account: user.id, subject_hash: subjectHash(PINNED_ISSUER, SUB_A), revoked_keys: [second.ref.hash] });
+    expect(JSON.stringify(events[1])).not.toContain(SUB_A);
     expect((await lookupKey(second.plaintext))!.ref.revoked).toBe(true);
     expect((await lookupKey(key))!.ref.revoked).toBe(false);
     expect((await getClaim(user.id))!.status).toBe("done");
@@ -343,6 +343,140 @@ describe("claim (I3 (b))", () => {
     expect(((await store.get("claim_subject/" + user.id, { type: "json" })) as any).subject_hash).toBe("f".repeat(64));
   });
 
+  // ---- round 5 ----
+  // A store error on the seat write cuts S1's claim after the marker and before the first-claimant record.
+  const cutAtSeat = async (store: any) => {
+    const real = store.setJSONIfNew.bind(store);
+    let on = true;
+    store.setJSONIfNew = async (k: string, v: any) => {
+      if (on && k.startsWith("identity/")) throw new Error("store error");
+      return real(k, v);
+    };
+    return () => void (on = false);
+  };
+  const cutClaim = async (u: User, key: string) => {
+    const off = await cutAtSeat(await portalStore());
+    await expect(claim(u, key, SUB_A)).rejects.toThrow("store error");
+    off();
+  };
+  const noRecord = async (id: string) => expect(await (await portalStore()).get("claim_subject/" + id, { type: "json" })).toBeNull();
+
+  it("F-R5-1: a claim cut before its record binds S2 by the marker (neutral answer + audit); S1 resumes and the record is written", async () => {
+    const { user, key } = await account();
+    const c2 = await cookieOf(user);
+    const bind2 = await bindOf(user, key, c2);
+    await cutClaim(user, key);
+    await noRecord(user.id);
+    expect((await getClaim(user.id))!.status).toBe("pending");
+    const events: any[] = [];
+    const logged: any[][] = [];
+    const orig = console.error;
+    console.error = (...a: any[]) => void logged.push(a);
+    try {
+      expect(await completeClaim(reqWith(c2), bind2, PINNED_ISSUER, SUB_B, { emit: async (e) => void events.push(e) })).toEqual({ ok: false, code: "claim_subject_locked" });
+    } finally {
+      console.error = orig;
+    }
+    expect(events.map((x) => x.type)).toEqual(["claim_subject_locked"]);
+    expect(logged.some((a) => a[0] === "AUDIT claim_subject_locked")).toBe(true);
+    expect(await resumeClaim(PINNED_ISSUER, SUB_A)).toMatchObject({ ok: true, userId: user.id });
+    const rec = (await (await portalStore()).get("claim_subject/" + user.id, { type: "json" })) as any;
+    expect(rec.subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_A));
+  });
+
+  it("F-R5-1: a claim cut before its record, then lapsed: the lapse writes the record, so S2 is still refused", async () => {
+    const { user, key } = await account();
+    await cutClaim(user, key);
+    await lapse(user.id);
+    expect((await loginReq(user)).status).toBe(200);
+    expect(await getClaim(user.id)).toBeNull();
+    const rec = (await (await portalStore()).get("claim_subject/" + user.id, { type: "json" })) as any;
+    expect(rec.subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_A));
+    const c2 = await cookieOf(user);
+    const events: any[] = [];
+    expect(await completeClaim(reqWith(c2), await bindOf(user, key, c2), PINNED_ISSUER, SUB_B, { emit: async (e) => void events.push(e) })).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(events.map((x) => x.type)).toEqual(["claim_subject_locked"]);
+  });
+
+  it("F-R5-1: a claim cut before its record, then a resume refused for estate secrets (ruling (b)): the end writes the record, so S2 is still refused", async () => {
+    const { user, key } = await account();
+    await cutClaim(user, key);
+    await queueEstate((await getUserById(user.id))!);
+    expect(await resumeClaim(PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "estate_secrets" });
+    expect(await getClaim(user.id)).toBeNull();
+    const rec = (await (await portalStore()).get("claim_subject/" + user.id, { type: "json" })) as any;
+    expect(rec.subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_A));
+    expect((await loginReq(user)).status).toBe(200);
+    const c2 = await cookieOf(user);
+    const events: any[] = [];
+    // the proof would be refused for the estate first; the first-claimant check comes before it
+    expect(await completeClaim(reqWith(c2), { user_id: user.id, key_hash: proofKeyHash(key)!, session_hash: "x" }, PINNED_ISSUER, SUB_B, { emit: async (e) => void events.push(e) })).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(events.map((x) => x.type)).toEqual(["claim_subject_locked"]);
+  });
+
+  it("F-R5-1: a lapse whose record names ANOTHER subject refuses to clear the marker (fail closed, audited)", async () => {
+    const { user, key } = await account();
+    await cutClaim(user, key);
+    await (await portalStore()).setJSON("claim_subject/" + user.id, { issuer: PINNED_ISSUER, subject_hash: "f".repeat(64), at: "t" });
+    await lapse(user.id);
+    const events: any[] = [];
+    expect(await processLapsedClaim(user.id, { emit: async (e) => void events.push(e) })).toBe(false);
+    expect((await getClaim(user.id))!.status).toBe("pending");
+    expect(events.map((x) => x.type)).toEqual(["claim_subject_locked"]);
+  });
+
+  it("F-R5-1: if the record cannot be written (event down) the lapse leaves the marker and the account closed", async () => {
+    const { user, key } = await account();
+    await cutClaim(user, key);
+    await lapse(user.id);
+    expect(await processLapsedClaim(user.id, { emit: async () => { throw new Error("down"); } })).toBe(false);
+    expect(await getClaim(user.id)).not.toBeNull();
+    await noRecord(user.id);
+  });
+
+  it("SHOULD-A: the record event is written BEFORE the record; if it fails the record is not written and the claim stays pending", async () => {
+    const { user, key } = await account();
+    const store = await portalStore();
+    const seen: boolean[] = [];
+    const ok = { emit: async (e: any) => { if (e.type === "claim_subject_recorded") seen.push((await store.get("claim_subject/" + user.id, { type: "json" })) === null); } };
+    expect((await claim(user, key, SUB_A, undefined, ok)).ok).toBe(true);
+    expect(seen).toEqual([true]); // the record did not exist yet when the event was written
+    const b = await account();
+    const r = await claim(b.user, b.key, SUB_B, undefined, { emit: async (e) => { if (e.type === "claim_subject_recorded") throw new Error("down"); } });
+    expect(r).toEqual({ ok: false, code: "revocation_feed_failed" });
+    await noRecord(b.user.id);
+    expect((await getClaim(b.user.id))!.status).toBe("pending");
+  });
+
+  it("F-R5-2: a legacy session minted before a cut claim does not come back when the claim lapses", async () => {
+    const { user, key } = await account();
+    const old = await cookieOf(user);
+    await cutClaim(user, key);
+    await lapse(user.id);
+    expect((await loginReq(user)).status).toBe(200);
+    expect((await checkSession(reqWith(old))).ok).toBe(false);
+  });
+
+  it("F-R5-2: a legacy session minted before a cut claim does not come back after the ruling-(b) end", async () => {
+    const { user, key } = await account();
+    const old = await cookieOf(user);
+    await cutClaim(user, key);
+    await queueEstate((await getUserById(user.id))!);
+    expect(await resumeClaim(PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "estate_secrets" });
+    expect(await getClaim(user.id)).toBeNull();
+    expect((await checkSession(reqWith(old))).ok).toBe(false);
+  });
+
+  it("SHOULD-B: no session record holds the raw subject; it holds the hash", async () => {
+    const { user } = await account();
+    await cookieOf(user, "oidc");
+    const store = await portalStore();
+    const recs = await Promise.all((await store.list({ prefix: "sessions/" })).blobs.map((b) => store.get(b.key, { type: "json" })));
+    expect(recs).toHaveLength(1);
+    expect(JSON.stringify(recs)).not.toContain(SUB_A);
+    expect((recs[0] as any).subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_A));
+  });
+
   it("N5: resume finds the seatless pending claim of ITS subject among several accounts' pending claims", async () => {
     const a = await account();
     const b = await account();
@@ -411,7 +545,7 @@ describe("claim (I3 (b))", () => {
     const orig = console.error;
     console.error = (...a: any[]) => void logged.push(a);
     try {
-      await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
+      await claim(user, key, SUB_A, undefined, { emit: async (e) => { if (e.type === "claim") throw new Error("down"); } });
     } finally {
       console.error = orig;
     }
@@ -438,8 +572,8 @@ describe("claim (I3 (b))", () => {
     expect(all).not.toContain(SUB_A);
     expect(all).not.toContain(SUB_B);
     const types = (await outboxTypes()).map((e) => e.type).sort();
-    expect(types).toEqual(["claim", "claim_expired"]);
-    for (const e of await outboxTypes()) expect(e.subject_hash).toBe(subjectHash(PINNED_ISSUER, e.type === "claim" ? SUB_A : SUB_B));
+    expect(types).toEqual(["claim", "claim_expired", "claim_subject_recorded", "claim_subject_recorded"]);
+    for (const e of await outboxTypes()) expect(e.subject_hash).toBe(subjectHash(PINNED_ISSUER, e.account === a.user.id ? SUB_A : SUB_B));
     expect((await getClaim(a.user.id))!.subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_A));
   });
 

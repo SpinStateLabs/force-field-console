@@ -402,7 +402,8 @@ describe("callback route end to end (claim, sign-in, subject change)", () => {
     const newSession = setCookies.find((c) => c.startsWith("__Host-ff_session=") && !c.includes("Max-Age=0"))!;
     const c = await checkSession(new Request("http://portal.test/api/me", { headers: { cookie: newSession.split(";")[0] } }));
     expect(c).toMatchObject({ ok: true, userId: user.id });
-    expect((c as any).record).toMatchObject({ via: "oidc", subject: SUB, issuer: PINNED_ISSUER });
+    expect((c as any).record).toMatchObject({ via: "oidc", subject_hash: subjectHash(PINNED_ISSUER, SUB), issuer: PINNED_ISSUER });
+    expect(JSON.stringify((c as any).record)).not.toContain(SUB); // SHOULD-B: no raw subject in a session record
     expect((await checkSession(new Request("http://portal.test/api/me", { headers: { cookie } }))).ok).toBe(false);
     expect((await getClaim(user.id))!.status).toBe("done");
     expect(await seatFor(PINNED_ISSUER, SUB)).toBe(user.id);

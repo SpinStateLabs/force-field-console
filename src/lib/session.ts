@@ -10,7 +10,7 @@
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { portalStore } from "./store";
-import { activeClaim } from "./claimstate";
+import { activeClaim, subjectHash } from "./claimstate";
 import { SESSION_COOKIE, cookieValues, hostCookie, clearHostCookie } from "./cookies";
 
 export const SESSION_TTL_S = 604800; // 7 days, as the JWT it replaces
@@ -23,9 +23,10 @@ export type SessionRecord = {
   created_at: string;
   expires_at: string;
   csrf: string;
-  /** Present for via "oidc": the (issuer, subject) the session was created for. */
+  /** Present for via "oidc": the issuer and subject hash the session was created for. */
   issuer?: string;
-  subject?: string;
+  /** subjectHash(issuer, subject): the raw subject is never stored (round 5). */
+  subject_hash?: string;
 };
 
 export const sessionKey = (sid: string) => "sessions/" + createHash("sha256").update(sid).digest("hex");
@@ -50,7 +51,7 @@ export async function issueSession(
     created_at: now.toISOString(),
     expires_at: new Date(now.getTime() + SESSION_TTL_S * 1000).toISOString(),
     csrf: randomBytes(32).toString("base64url"),
-    ...(opts.issuer ? { issuer: opts.issuer, subject: opts.subject } : {}),
+    ...(opts.issuer ? { issuer: opts.issuer, ...(opts.subject !== undefined ? { subject_hash: subjectHash(opts.issuer, opts.subject) } : {}) } : {}),
   };
   const store = await portalStore();
   await store.setJSON(sessionKey(sid), rec);
