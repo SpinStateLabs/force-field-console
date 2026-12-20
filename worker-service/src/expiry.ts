@@ -15,8 +15,8 @@ export const HOLD_DAYS = 90;
 /** Epoch seconds above this are refused as milliseconds misread as seconds (C4 section 0: times are seconds). */
 export const MAX_EPOCH_S = 99_999_999_999;
 
-export const TEMPLATE_EXPORT_WINDOW = "estate_export_window_open"; // [owed: FFE mail_templates, C-W2-30]
-export const TEMPLATE_SANDBOX_EXPIRED = "estate_sandbox_expired"; // [owed: FFE mail_templates, C-W2-30]
+export const TEMPLATE_EXPORT_WINDOW = "estate_export_window_open"; // FFE mail_templates, added in FFE PR 233 (draft); wording [placeholder]
+export const TEMPLATE_SANDBOX_EXPIRED = "estate_sandbox_expired"; // FFE mail_templates, added in FFE PR 233 (draft); wording [placeholder]
 
 export type EstateState =
   | "provisioning" | "provision-failed" | "running" | "stopped" | "export-only" | "resuming"
