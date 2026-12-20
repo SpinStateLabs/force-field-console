@@ -60,7 +60,7 @@ netlify dev
 | `CONSOLE_OIDC` | No (default off) | Only the exact value `on` mounts the OIDC client (`/auth/start`, `/auth/callback`) and the claim start (`/api/auth/claim`); anything else answers 404 and the legacy login works as before. |
 | `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | With `CONSOLE_OIDC=on` | The `ff-console` client of the account plane's tenant (`infra/auth0/clients.yaml`), `client_secret_post`. Set by name in Netlify; never committed. |
 | `OIDC_REDIRECT_URI` | No | Must equal `https://ops-console.force-field.ai/auth/callback`; any other value refuses to start. |
-| `CLAIM_PENDING_TTL_S` | With `CONSOLE_OIDC=on` | Lifetime of a pending claim, whole seconds. REQUIRED: unset or invalid refuses claims (`open_value_unset`). `[placeholder]` for Don; proposed 259200. |
+| `CLAIM_PENDING_TTL_S` | With `CONSOLE_OIDC=on` | Lifetime of a pending claim, whole seconds. REQUIRED: canonical digits, 3600 to 7776000; unset or outside refuses claims (`open_value_unset`). The value to set is `[placeholder]` for Don. |
 | `OIDC_TOKEN_TIMEOUT_MS` | No | Timeout of the token exchange; `[placeholder]` default 10000. |
 | `OIDC_IAT_SKEW_S` | No (default 0) | How far an ID token's `iat` may be ahead of the clock (open value `IAT_SKEW_S` of `specs/handoff-protocol.md`). |
 | `STRIPE_SECRET_KEY` | For billing | Stripe secret key. Billing is configured only when all four `STRIPE_*` variables are set. |
@@ -94,8 +94,12 @@ netlify dev
 - A claim cut short (for example the feed cannot be written) stays `pending`; the SAME subject finishes it by signing in
   again (`/auth/start`). It lapses after `CLAIM_PENDING_TTL_S` with a `claim_expired` audit event, frees the subject's
   seat row, and the account can then be claimed again with the same proof as a first claim. The value is required: unset
-  or invalid refuses every claim step with `open_value_unset` (coordinator ruling 2026-12-20 proposes 259200 s, 72 h;
-  `[placeholder]` for Don).
+  or invalid refuses every claim step with `open_value_unset`. The value is canonical ASCII digits within 3600 to 7776000
+  (1 hour to 90 days; coordinator ruling 2026-12-20, same bounds as the cost-optimizer claim TTL); the value to set is
+  `[placeholder]` for Don. A lapsed claim keeps the account closed until it is processed (login does it, audit first).
+  The FIRST subject to open a claim on an account keeps priority for good: after a lapse only that subject may claim
+  it; any other gets the neutral `key_unknown`, with `claim_subject_locked` in the audit and log. An operator reset of
+  that priority is OWED (not built).
 - Refusal reason codes: `no_password_session`, `key_unknown`, `key_revoked`, `key_other_account`, `already_claimed`,
   `subject_has_seat`, `subject_shape_invalid`, `estate_secrets`, `too_many_attempts`, `revocation_feed_failed`,
   `open_value_unset`; each is logged by code, nothing else. An account with per-estate secrets derived for it (any

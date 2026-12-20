@@ -126,16 +126,21 @@ const eq = (a: string, b: string) => {
  */
 export function hasRepeatedKey(text: string): boolean {
   let i = 0;
+  // Unterminated input throws at once: no loop may run past the end of the text.
+  const need = () => { if (i >= text.length) throw new Error("unterminated JSON"); };
   const ws = () => { while (i < text.length && " \t\n\r".includes(text[i])) i++; };
   const str = (): string => {
+    need();
     const start = i;
     i++; // opening quote
     while (i < text.length && text[i] !== '"') i += text[i] === "\\" ? 2 : 1;
+    need();
     i++;
     return JSON.parse(text.slice(start, i));
   };
   const value = (): boolean => {
     ws();
+    need();
     const c = text[i];
     if (c === "{") {
       i++;
@@ -143,13 +148,13 @@ export function hasRepeatedKey(text: string): boolean {
       ws();
       if (text[i] === "}") { i++; return false; }
       for (;;) {
-        ws();
+        ws(); need();
         const k = str();
         if (seen.has(k)) return true;
         seen.add(k);
-        ws(); i++; // colon
+        ws(); need(); i++; // colon
         if (value()) return true;
-        ws();
+        ws(); need();
         if (text[i++] === "}") return false;
       }
     }
@@ -159,7 +164,7 @@ export function hasRepeatedKey(text: string): boolean {
       if (text[i] === "]") { i++; return false; }
       for (;;) {
         if (value()) return true;
-        ws();
+        ws(); need();
         if (text[i++] === "]") return false;
       }
     }
@@ -180,9 +185,10 @@ export async function validateIdToken(idToken: string, p: PreLogin, deps: OidcDe
   try {
     const h = Buffer.from(segs[0], "base64url").toString("utf8");
     const pl = Buffer.from(segs[1], "base64url").toString("utf8");
-    if (hasRepeatedKey(h) || hasRepeatedKey(pl)) return bad("id_token_malformed");
+    // Parse first: only well-formed JSON reaches the repeated-key scan, which also refuses unterminated text itself.
     header = JSON.parse(h);
     payload = JSON.parse(pl);
+    if (hasRepeatedKey(h) || hasRepeatedKey(pl)) return bad("id_token_malformed");
   } catch {
     return bad("id_token_malformed");
   }
@@ -282,19 +288,25 @@ export function oidcDepsOverride(): OidcDeps | null {
   return testDeps;
 }
 
-/** Delete pre-login records past their expiry (abandoned sign-ins). Bounded per call; best effort, never blocks a start. */
+/**
+ * Delete pre-login records past their expiry (abandoned sign-ins). Every record is read and the EXPIRED ones are picked
+ * first, then up to `limit` of them are deleted, so live records listed first cannot starve the sweep. Best effort,
+ * never blocks a start. A global cap on pending pre-login records is owed (open value, see c21a_open_values.md).
+ */
 export async function sweepPrelogin(now: Date, limit = 50): Promise<number> {
   let n = 0;
   try {
     const store = await portalStore();
     const t = Math.floor(now.getTime() / 1000);
     const { blobs } = await store.list({ prefix: "prelogin/" });
-    for (const b of blobs.slice(0, limit)) {
+    const expired: string[] = [];
+    for (const b of blobs) {
       const rec = (await store.get(b.key, { type: "json" })) as PreLogin | null;
-      if (!rec || !(t < rec.expires_at)) {
-        await store.delete(b.key);
-        n++;
-      }
+      if (!rec || !(t < rec.expires_at)) expired.push(b.key);
+    }
+    for (const key of expired.slice(0, limit)) {
+      await store.delete(key);
+      n++;
     }
   } catch {
     // cleanup only

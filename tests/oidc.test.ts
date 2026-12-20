@@ -9,6 +9,12 @@ import { issueSession, sessionCookie, checkSession } from "../src/lib/session";
 import { startSignIn, completeCallback, pkceChallenge, preloginKey, setOidcDepsForTesting, PINNED_ISSUER, AUTHORIZE_URL, TOKEN_URL, JWKS_URL, REDIRECT_URI, REGISTERED_CALLBACKS, type OidcDeps } from "../src/lib/oidc";
 import { getClaim, seatFor } from "../src/lib/claim";
 import { portalStore } from "../src/lib/store";
+import { withUserLock } from "../src/lib/locks";
+import { queueEstate } from "../src/lib/estates";
+import keysHandler from "../netlify/functions/keys.mts";
+import { hasRepeatedKey } from "../src/lib/oidc";
+import { resumeClaim } from "../src/lib/claim";
+import { lookupKey } from "../src/lib/keys";
 import authHandler from "../netlify/functions/auth.mts";
 import { lookupKeyByHash } from "../src/lib/keys";
 import oidcHandler from "../netlify/functions/oidc.mts";
@@ -267,6 +273,20 @@ describe("strict parsing, order, timeout, sweep (fix round)", () => {
     expect((await run(await rawSign(b64('{"alg":"RS256","kid":"k1"}'), b64(goodPayload(b4.nonce))), b4.nonce, b4.state)).ok).toBe(true);
   });
 
+  it("unterminated JSON is refused at once, by the scanner and in a token (no loop past the end)", async () => {
+    for (const bad of ["[1", "{", '{"a"', '{"a":1', '{"a":[1,', '"abc', "[", '{"a":{"b":1}']) {
+      expect(() => hasRepeatedKey(bad), bad).toThrow();
+    }
+    expect(hasRepeatedKey('{"a":1,"b":[1,{"c":2}]}')).toBe(false);
+    expect(hasRepeatedKey('{"a":1,"a":2}')).toBe(true);
+    for (const text of ["[1", '{"a":1']) {
+      const b = await begin();
+      const sigPart = (await sign({}, {}, b.nonce)).split(".")[2];
+      const t = `${b64('{"alg":"RS256","kid":"k1"}')}.${b64(text)}.${sigPart}`;
+      expect(await run(t, b.nonce, b.state), text).toEqual({ ok: false, code: "id_token_malformed" });
+    }
+  });
+
   it("H13: non-canonical base64url (padding, spare low bits in the last character) is refused in every segment", async () => {
     const b = await begin();
     const t = await sign({}, {}, b.nonce);
@@ -320,6 +340,19 @@ describe("strict parsing, order, timeout, sweep (fix round)", () => {
     expect(await completeCallback(cb({ code: "c", state: b.state }), b.state, slow)).toEqual({ ok: false, code: "provider_unavailable" });
     expect(sawSignal).toBe(true);
     expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
+  it("the sweep reaches expired records even when live ones are listed first, and deletes at most its limit", async () => {
+    const store = await portalStore();
+    const t = Math.floor(Date.now() / 1000);
+    // keys sort lexically: live ones "prelogin/a..." come first
+    for (let i = 0; i < 60; i++) await store.setJSON("prelogin/a" + String(i).padStart(3, "0"), { expires_at: t + 600 });
+    for (let i = 0; i < 55; i++) await store.setJSON("prelogin/z" + String(i).padStart(3, "0"), { expires_at: t - 5 });
+    const { sweepPrelogin } = await import("../src/lib/oidc");
+    expect(await sweepPrelogin(new Date(), 50)).toBe(50);
+    const left = (await store.list({ prefix: "prelogin/" })).blobs.map((b) => b.key);
+    expect(left.filter((k) => k.startsWith("prelogin/a"))).toHaveLength(60); // live ones untouched
+    expect(left.filter((k) => k.startsWith("prelogin/z"))).toHaveLength(5);
   });
 
   it("abandoned pre-login records are swept at the next start; live ones stay", async () => {
@@ -517,6 +550,195 @@ describe("callback route end to end (claim, sign-in, subject change)", () => {
     expect((await out(await csrfHeaders(cookie))).status).toBe(204);
     expect((await checkSession(new Request("http://portal.test/api/me", { headers: { cookie } }))).ok).toBe(false);
     expect((await out({})).status).toBe(204);
+  });
+
+  it("BLOCK: a claim that is pending when an estate is queued (a grant) is NOT finished by the resume: estate_secrets, still pending, nothing more revoked", async () => {
+    setOidcDepsForTesting(deps());
+    const { user, key, cookie } = await legacy();
+    const second = await issueKey((await getUserById(user.id))!, "second");
+    const store = (await portalStore()) as any;
+    const realSet = store.setJSON.bind(store);
+    let feedDown = true;
+    store.setJSON = async (k: string, v: any) => {
+      if (feedDown && k.startsWith("revocation_outbox/")) throw new Error("feed down");
+      return realSet(k, v);
+    };
+    const start = await claimHandler(new Request("http://portal.test/api/auth/claim", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ api_key: key }) }), { ip: "1.2.3.4" } as any);
+    const state = new URL((await start.json()).authorize_url).searchParams.get("state")!;
+    const rec = (await store.get(preloginKey(state), { type: "json" }))!;
+    tokenBody = { id_token: await sign({}, {}, rec.nonce) };
+    const cut = await callback(state, `${cookie}; __Host-ff_prelogin=${state}`);
+    expect(cut.headers.get("location")).toBe("/app.html?claim_error=revocation_feed_failed");
+    // a Stripe grant while the claim is pending queues an estate (billing.ts calls queueEstate): secrets are now derivable
+    await queueEstate((await getUserById(user.id))!);
+    feedDown = false;
+    const s2 = await begin();
+    tokenBody = { id_token: await sign({}, {}, s2.nonce) };
+    const logged: any[][] = [];
+    const orig = console.error;
+    console.error = (...a: any[]) => void logged.push(a);
+    let fin: Response;
+    try {
+      fin = await callback(s2.state, `__Host-ff_prelogin=${s2.state}`);
+    } finally {
+      console.error = orig;
+    }
+    expect(fin.headers.get("location")).toBe("/app.html?claim_error=estate_secrets");
+    expect(fin.headers.getSetCookie().some((c) => c.startsWith("__Host-ff_session=") && !c.includes("Max-Age=0"))).toBe(false);
+    expect(logged.some((a) => a[0] === "claim refused" && a[1] === "estate_secrets")).toBe(true);
+    expect((await getClaim(user.id))!.status).toBe("pending");
+    expect(await seatFor(PINNED_ISSUER, SUB)).toBeNull();
+    void second;
+  });
+
+  it("N5: a claim cut after the marker and before the seat row is finished by the same subject signing in; sessions and keys end on that path too", async () => {
+    setOidcDepsForTesting(deps());
+    const { user, key, cookie } = await legacy();
+    const second = await issueKey((await getUserById(user.id))!, "second");
+    const other = sessionCookie(await issueSession(user.id)).split(";")[0];
+    const store = (await portalStore()) as any;
+    const realNew = store.setJSONIfNew.bind(store);
+    let armed = true;
+    store.setJSONIfNew = async (k: string, v: any) => {
+      if (armed && k.startsWith("identity/")) {
+        armed = false; // one-off throw at the seat row
+        throw new Error("store hiccup");
+      }
+      return realNew(k, v);
+    };
+    const start = await claimHandler(new Request("http://portal.test/api/auth/claim", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ api_key: key }) }), { ip: "1.2.3.4" } as any);
+    const state = new URL((await start.json()).authorize_url).searchParams.get("state")!;
+    const rec = (await store.get(preloginKey(state), { type: "json" }))!;
+    tokenBody = { id_token: await sign({}, {}, rec.nonce) };
+    await expect(callback(state, `${cookie}; __Host-ff_prelogin=${state}`)).rejects.toThrow("store hiccup");
+    expect((await getClaim(user.id))!.status).toBe("pending");
+    expect(await store.get("identity/" + (await import("../src/lib/oidc")).sha256hex(PINNED_ISSUER + "\n" + SUB), { type: "json" })).toBeNull();
+    expect((await lookupKey(second.plaintext))!.ref.revoked).toBe(false); // nothing revoked yet
+    // the same subject signs in again: resumed from the marker's subject, seat row created, sessions and keys ended
+    const s2 = await begin();
+    tokenBody = { id_token: await sign({}, {}, s2.nonce) };
+    const fin = await callback(s2.state, `__Host-ff_prelogin=${s2.state}`);
+    expect(fin.headers.get("location")).toBe("/app.html");
+    expect((await getClaim(user.id))!.status).toBe("done");
+    expect(await seatFor(PINNED_ISSUER, SUB)).toBe(user.id);
+    expect((await lookupKey(second.plaintext))!.ref.revoked).toBe(true);
+    expect((await lookupKey(key))!.ref.revoked).toBe(false);
+    expect((await checkSession(new Request("http://portal.test/api/me", { headers: { cookie: other } }))).ok).toBe(false);
+    expect((await checkSession(new Request("http://portal.test/api/me", { headers: { cookie } }))).ok).toBe(false);
+    // the records themselves are gone (not only refused by the marker): they cannot revive when a claim lapses later
+    const { sessionKey } = await import("../src/lib/session");
+    expect(await store.get(sessionKey(other.split("=")[1]), { type: "json" })).toBeNull();
+    expect(await store.get(sessionKey(cookie.split("=")[1]), { type: "json" })).toBeNull();
+  });
+
+  it("N2 at the route: a second subject's callback gets the neutral answer (key_unknown), the log and the audit carry claim_subject_locked", async () => {
+    setOidcDepsForTesting(deps());
+    const { user, key, cookie } = await legacy();
+    const store = (await portalStore()) as any;
+    // S1 (SUB) opens a claim that fails on the feed and lapses
+    const realSet = store.setJSON.bind(store);
+    store.setJSON = async (k: string, v: any) => {
+      if (k.startsWith("revocation_outbox/") && v?.type === "claim") throw new Error("feed down");
+      return realSet(k, v);
+    };
+    const start = await claimHandler(new Request("http://portal.test/api/auth/claim", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ api_key: key }) }), { ip: "1.2.3.4" } as any);
+    const st = new URL((await start.json()).authorize_url).searchParams.get("state")!;
+    const r1 = (await store.get(preloginKey(st), { type: "json" }))!;
+    tokenBody = { id_token: await sign({}, {}, r1.nonce) };
+    await callback(st, `${cookie}; __Host-ff_prelogin=${st}`);
+    store.setJSON = realSet;
+    const m = (await getClaim(user.id))!;
+    await store.setJSON("claims/" + user.id, { ...m, expires_at: new Date(Date.now() - 1000).toISOString() });
+    // the owner signs in with the password again (this processes the lapse), then S2 holds a password session and the key
+    const login = await authHandler(new Request("http://portal.test/api/auth/login", { method: "POST", body: JSON.stringify({ email: user.email, password: "correct horse battery" }) }), { ip: "5.5.5.5" } as any);
+    const cookie2 = login.headers.get("set-cookie")!.split(";")[0];
+    const start2 = await claimHandler(new Request("http://portal.test/api/auth/claim", { method: "POST", headers: await csrfHeaders(cookie2), body: JSON.stringify({ api_key: key }) }), { ip: "1.2.3.4" } as any);
+    expect(start2.status).toBe(200);
+    const st2 = new URL((await start2.json()).authorize_url).searchParams.get("state")!;
+    const r2 = (await store.get(preloginKey(st2), { type: "json" }))!;
+    tokenBody = { id_token: await sign({ sub: "auth0|cccccccccccccccccccccccc" }, {}, r2.nonce) };
+    const logged: any[][] = [];
+    const orig = console.error;
+    console.error = (...a: any[]) => void logged.push(a);
+    let res: Response;
+    try {
+      res = await callback(st2, `${cookie2}; __Host-ff_prelogin=${st2}`);
+    } finally {
+      console.error = orig;
+    }
+    expect(res.headers.get("location")).toBe("/app.html?claim_error=key_unknown");
+    expect(res.headers.get("location")).not.toContain("locked");
+    expect(logged.some((a) => a[0] === "claim refused" && a[1] === "claim_subject_locked")).toBe(true);
+    const { blobs } = await store.list({ prefix: "revocation_outbox/" });
+    const types = await Promise.all(blobs.map(async (b: any) => (await store.get(b.key, { type: "json" })).type));
+    expect(types).toContain("claim_subject_locked");
+    expect(await getClaim(user.id)).toBeNull();
+  });
+
+  it("a lock that stays taken answers 503 retryable (login, key create, claim callback), with no session and no change", async () => {
+    setOidcDepsForTesting(deps());
+    const { user, key, cookie } = await legacy();
+    const start = await claimHandler(new Request("http://portal.test/api/auth/claim", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ api_key: key }) }), { ip: "1.2.3.4" } as any);
+    const state = new URL((await start.json()).authorize_url).searchParams.get("state")!;
+    const rec = (await (await portalStore()).get(preloginKey(state), { type: "json" }))!;
+    tokenBody = { id_token: await sign({}, {}, rec.nonce) };
+    let release!: () => void;
+    const held = withUserLock(user.id, () => new Promise<void>((r) => (release = r)));
+    await new Promise((r) => setTimeout(r, 20));
+    const [login, keyPost, cb2] = await Promise.all([
+      authHandler(new Request("http://portal.test/api/auth/login", { method: "POST", body: JSON.stringify({ email: user.email, password: "correct horse battery" }) }), { ip: "7.7.7.7" } as any),
+      (async () => keysHandler(new Request("http://portal.test/api/keys", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ label: "x" }) }), {} as any))(),
+      callback(state, `${cookie}; __Host-ff_prelogin=${state}`),
+    ]);
+    release();
+    await held;
+    for (const r of [login, keyPost, cb2]) {
+      expect(r.status).toBe(503);
+      expect(r.headers.get("retry-after")).toBeTruthy();
+    }
+    expect(login.headers.get("set-cookie")).toBeNull();
+    expect(cb2.headers.getSetCookie().some((c) => c.startsWith("__Host-ff_session=") && !c.includes("Max-Age=0"))).toBe(false);
+    expect(await getClaim(user.id)).toBeNull();
+    expect((await getUserById(user.id))!.keys).toHaveLength(1);
+  }, 20000);
+
+  it("a lock that stays taken also answers 503 for a lapsed claim being processed at login, and for a key revoke", async () => {
+    const { user, key } = await legacy();
+    const plain = await legacy(); // no claim: a valid session reaches the key lock
+    const second = await issueKey((await getUserById(plain.user.id))!, "second");
+    const store = await portalStore();
+    await store.setJSON("claims/" + user.id, { issuer: PINNED_ISSUER, subject: SUB, status: "pending", proof_key: "x", at: "t", expires_at: new Date(Date.now() - 1000).toISOString() });
+    let release!: () => void;
+    let release2!: () => void;
+    const held = withUserLock(user.id, () => new Promise<void>((r) => (release = r)));
+    const held2 = withUserLock(plain.user.id, () => new Promise<void>((r) => (release2 = r)));
+    await new Promise((r) => setTimeout(r, 20));
+    const [login, del] = await Promise.all([
+      authHandler(new Request("http://portal.test/api/auth/login", { method: "POST", body: JSON.stringify({ email: user.email, password: "correct horse battery" }) }), { ip: "8.8.8.8" } as any),
+      (async () => keysHandler(new Request("http://portal.test/api/keys/" + second.ref.hash, { method: "DELETE", headers: await csrfHeaders(plain.cookie) }), {} as any))(),
+    ]);
+    release();
+    release2();
+    await held;
+    await held2;
+    expect(login.status).toBe(503);
+    expect(login.headers.get("set-cookie")).toBeNull();
+    expect(del.status).toBe(503);
+    expect((await lookupKey(second.plaintext))!.ref.revoked).toBe(false);
+    void key;
+  }, 20000);
+
+  it("logout with no live session answers 204 with NO Set-Cookie (a cross-site POST cannot clear a cookie)", async () => {
+    const out = (headers: Record<string, string>) => authHandler(new Request("http://portal.test/api/auth/logout", { method: "POST", headers, body: "{}" }), {} as any);
+    for (const h of [{} as Record<string, string>, { cookie: "__Host-ff_session=unknown" }]) {
+      const r = await out(h);
+      expect(r.status).toBe(204);
+      expect(r.headers.get("set-cookie")).toBeNull();
+    }
+    const { cookie } = await legacy();
+    const ok = await out(await csrfHeaders(cookie));
+    expect(ok.status).toBe(204);
+    expect(ok.headers.get("set-cookie")).toContain("Max-Age=0");
   });
 
   it("every path answers 404 while the flag is off", async () => {

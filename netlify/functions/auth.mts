@@ -6,8 +6,9 @@
 import type { Context, Config } from "@netlify/functions";
 import { createUser, verifyUser, getUserByEmail, BadEmail, WeakPassword, EmailTaken } from "../../src/lib/users";
 import { issueSession, sessionCookie, clearSessionCookie, revokeSession, csrfFor, checkSession } from "../../src/lib/session";
-import { activeClaim } from "../../src/lib/claimstate";
-import { withUserLock } from "../../src/lib/locks";
+import { getClaim, pendingExpired } from "../../src/lib/claimstate";
+import { processLapsedClaim } from "../../src/lib/claim";
+import { withUserLock, LockBusyError } from "../../src/lib/locks";
 import { effectiveTier } from "../../src/lib/stripe";
 import { takeAttempt } from "../../src/lib/authlimit";
 import { env } from "../../src/lib/store";
@@ -19,6 +20,9 @@ function json(status: number, body: unknown, headers?: Record<string, string>): 
     headers: { "content-type": "application/json", ...(headers ?? {}) },
   });
 }
+
+/** A lock that stayed taken: retryable, nothing was issued. */
+const busy = () => json(503, { error: { code: "busy", message: "Busy; try again shortly." } }, { "retry-after": "2" });
 
 function err(status: number, code: string, message: string): Response {
   return json(status, { error: { code, message } });
@@ -36,7 +40,9 @@ export default async (req: Request, context: Context): Promise<Response> => {
     // token (a cross-site page must not log a person out); no session at all just clears the cookie.
     const c = await checkSession(req);
     if (!c.ok && c.reason === "csrf") return err(403, "csrf", "Missing or wrong CSRF token.");
-    if (c.ok) await revokeSession(c.sid);
+    // No live session: 204 and NO Set-Cookie, so a cross-site POST cannot clear a person's cookie.
+    if (!c.ok) return new Response(null, { status: 204 });
+    await revokeSession(c.sid);
     return new Response(null, {
       status: 204,
       headers: { "set-cookie": clearSessionCookie() },
@@ -89,23 +95,50 @@ export default async (req: Request, context: Context): Promise<Response> => {
   }
 
   if (pathname === "/api/auth/login") {
-    // ADR-0159 I3, F8: an account with an active claim (pending or done) has no password sign-in left. The marker is
-    // checked BEFORE the password, and the answer is the one a wrong password gets, so it tells nothing.
+    // ADR-0159 I3, F8: an account with a claim (pending, lapsed-unprocessed or done) has no password sign-in left. The
+    // marker is checked BEFORE the password, and the answer is the one a wrong password gets, so it tells nothing; the log
+    // keeps the true reason. A LAPSED pending claim reopens login only after it has been processed under the lock (audit
+    // event written, seat freed, marker deleted); if the audit cannot be written, access stays closed.
     const stored = await getUserByEmail(email);
-    if (stored && (await activeClaim(stored.id))) {
-      await verifyUser(email, password); // same work as a real attempt
-      return err(401, "invalid_credentials", "Email or password is incorrect.");
+    if (stored) {
+      const m = await getClaim(stored.id);
+      if (m) {
+        let reopened = false;
+        const lapsed = pendingExpired(m, new Date());
+        if (lapsed) {
+          try {
+            reopened = (await processLapsedClaim(stored.id)) && !(await getClaim(stored.id));
+          } catch (e) {
+            if (e instanceof LockBusyError) return busy();
+            throw e;
+          }
+        }
+        if (!reopened) {
+          console.error("login refused", "account_claimed", lapsed ? "lapse_unprocessed" : "claimed");
+          await verifyUser(email, password); // same work as a real attempt
+          return err(401, "invalid_credentials", "Email or password is incorrect.");
+        }
+      }
     }
     const user = await verifyUser(email, password);
     if (!user) {
       return err(401, "invalid_credentials", "Email or password is incorrect.");
     }
-    const token = await withUserLock(user.id, async () => {
-      // Re-checked inside the account lock: a claim that started meanwhile ends legacy sign-in (fix round F1).
-      if (await activeClaim(user.id)) return null;
-      return issueSession(user.id);
-    });
-    if (!token) return err(401, "invalid_credentials", "Email or password is incorrect.");
+    let token: string | null;
+    try {
+      token = await withUserLock(user.id, async () => {
+        // Re-checked inside the account lock: a claim that started meanwhile ends legacy sign-in (fix round F1).
+        if (await getClaim(user.id)) return null;
+        return issueSession(user.id);
+      });
+    } catch (e) {
+      if (e instanceof LockBusyError) return busy();
+      throw e;
+    }
+    if (!token) {
+      console.error("login refused", "account_claimed", "claimed");
+      return err(401, "invalid_credentials", "Email or password is incorrect.");
+    }
     return json(200, { email: user.email, tier: effectiveTier(user), csrf_token: await csrfFor(token) }, { "set-cookie": sessionCookie(token) });
   }
 

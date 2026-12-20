@@ -20,7 +20,7 @@ import { withUserLock } from "./locks";
 import { portalStore } from "./store";
 import { checkSession, revokeAllSessions } from "./session";
 import { sha256hex, subjectShapeOk } from "./oidc";
-import { claimKey, claimPendingTtlS, getClaim, activeClaim, pendingExpired, type ClaimMarker } from "./claimstate";
+import { claimKey, claimSubjectKey, claimPendingTtlS, getClaim, activeClaim, pendingExpired, type ClaimMarker } from "./claimstate";
 
 export { claimKey, getClaim, type ClaimMarker };
 
@@ -35,7 +35,9 @@ export type ClaimRefusal =
   | "estate_secrets"
   | "too_many_attempts"
   | "revocation_feed_failed"
-  | "open_value_unset";
+  | "open_value_unset"
+  /** Internal only: a second subject tried an account whose first claimant is another. Answered as `key_unknown`. */
+  | "claim_subject_locked";
 
 export const identityKey = (iss: string, sub: string) => "identity/" + sha256hex(iss + "\n" + sub);
 
@@ -53,6 +55,7 @@ export async function hasEstateSecrets(userId: string): Promise<boolean> {
 /** The revocation feed (ADR-0159 I10) is the account plane's; the Console writes through this interface. */
 export type RevocationEvent =
   | { type: "claim"; account: string; issuer: string; subject: string; revoked_keys: string[]; at: string }
+  | { type: "claim_subject_locked"; account: string; issuer: string; subject_hash: string; at: string }
   | { type: "claim_expired"; account: string; issuer: string; subject_hash: string; started_at: string; expired_at: string; at: string };
 export interface RevocationFeed {
   emit(event: RevocationEvent): Promise<void>;
@@ -81,7 +84,7 @@ export function proofKeyHash(apiKey: unknown): string | null {
  * An account with an active marker (done, or pending and unexpired) is "already claimed": no legacy session of it
  * exists any more (src/lib/session.ts), and a second claim never starts over a pending one.
  */
-export async function checkProof(sessionReq: Request, hash: string | null, now: Date = new Date()): Promise<Checked> {
+export async function checkProof(sessionReq: Request, hash: string | null, now: Date = new Date(), subject?: { issuer: string; subject: string }): Promise<Checked> {
   if (claimPendingTtlS() === null) return no("open_value_unset");
   const s = await checkSession(sessionReq, now);
   // I3 (b): the LEGACY password session. An OIDC session is not that proof.
@@ -94,8 +97,18 @@ export async function checkProof(sessionReq: Request, hash: string | null, now: 
   if (found.user.id !== s.userId) return no("key_other_account");
   if (found.user.keys.find((k) => k.hash === hash)?.revoked) return no("key_revoked");
   if (await activeClaim(s.userId, now)) return no("already_claimed");
+  // N2: only the first subject to open a claim on this account may claim it, pending or lapsed.
+  if (subject && (await lockedAgainst(s.userId, subject.issuer, subject.subject))) return no("claim_subject_locked");
   if (await hasEstateSecrets(s.userId)) return no("estate_secrets");
   return { ok: true, userId: s.userId, keyHash: hash, sessionHash: sha256hex(s.sid) };
+}
+
+const subjectHash = (issuer: string, subject: string) => sha256hex(issuer + "\n" + subject);
+
+/** True when the account's first claimant (durable, survives expiry) is a different subject. */
+async function lockedAgainst(userId: string, issuer: string, subject: string): Promise<boolean> {
+  const rec = (await (await portalStore()).get(claimSubjectKey(userId), { type: "json" })) as { subject_hash?: string } | null;
+  return !!rec && rec.subject_hash !== subjectHash(issuer, subject);
 }
 
 export type ClaimResult = { ok: true; userId: string; revoked_keys: number } | { ok: false; code: ClaimRefusal };
@@ -124,13 +137,29 @@ async function expireIfDue(userId: string, feed: RevocationFeed, now: Date): Pro
 }
 
 /**
+ * Process a lapsed pending claim of this account under its lock: audit event, seat freed, marker deleted. True when
+ * nothing lapsed is left (processed, or none); false when the audit write failed: access stays closed. Legacy access
+ * (login, legacy sessions) reopens only after this has run.
+ */
+export async function processLapsedClaim(userId: string, feed: RevocationFeed = new OutboxRevocationFeed(), now: Date = new Date()): Promise<boolean> {
+  return withUserLock(userId, () => expireIfDue(userId, feed, now));
+}
+
+/**
  * The steps after the marker exists, inside the account lock: the subject's seat row, then every session, then every
  * key but the proving one (from a fresh read, by the owner field of every `keys/*` record), then the event, then
  * `done`. A failure leaves the marker pending; the same subject finishes it by signing in again (resumeClaim).
  */
 async function finalize(userId: string, issuer: string, subject: string, proofKey: string, feed: RevocationFeed, now: Date, first: boolean): Promise<ClaimResult> {
   const store = await portalStore();
-  // I2b: the subject holds ONE seat; create-only.
+  // Estate secrets may have been derived since the proof (a grant while the claim was pending queues an estate): the
+  // check is repeated here on BOTH paths, before anything is revoked. First path: nothing was done, release the marker.
+  // Resume path: the claim stays pending and lapses.
+  if (await hasEstateSecrets(userId)) {
+    if (first) await store.delete(claimKey(userId));
+    return no("estate_secrets");
+  }
+  // I2b: the subject holds ONE seat; create-only (an absent row is created here, also when resuming).
   const idKey = identityKey(issuer, subject);
   if (!(await store.setJSONIfNew(idKey, { user_id: userId }))) {
     const held = (await store.get(idKey, { type: "json" })) as { user_id?: string } | null;
@@ -148,10 +177,10 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
     if (!rec || rec.user_id !== userId) continue;
     const hash = b.key.slice("keys/".length);
     if (hash === proofKey) continue;
+    revoked.push(hash); // the event names EVERY key of the account but the proving one, also on a resume
     if (!rec.revoked) {
       rec.revoked = true;
       await store.setJSON(b.key, rec);
-      revoked.push(hash);
     }
   }
   // The user record mirrors it (read fresh; saveUser never rolls a revoked flag back). A key owned but missing from the
@@ -177,6 +206,19 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
   return { ok: true, userId, revoked_keys: revoked.length };
 }
 
+/** A `claim_subject_locked` refusal is audited (event + log) with its true code; every other refusal passes through. */
+async function refuseLocked(r: { ok: false; code: ClaimRefusal }, feed: RevocationFeed, issuer: string, subject: string, now: Date, userId?: string): Promise<ClaimResult> {
+  if (r.code !== "claim_subject_locked") return r;
+  const evt = { type: "claim_subject_locked" as const, account: userId ?? "unknown", issuer, subject_hash: subjectHash(issuer, subject), at: now.toISOString() };
+  console.error("AUDIT claim_subject_locked", JSON.stringify({ subject_hash: evt.subject_hash, at: evt.at }));
+  try {
+    await feed.emit(evt);
+  } catch {
+    // the refusal stands; the log line above is the audit of last resort
+  }
+  return r;
+}
+
 /**
  * Complete a claim: the proof (re-checked), then, under the account's lock, the marker and `finalize`. `bind` is what
  * the start of the flow recorded: the callback must see the same account, key and session.
@@ -192,8 +234,8 @@ export async function completeClaim(
   const ttl = claimPendingTtlS();
   if (ttl === null) return no("open_value_unset");
   if (!subjectShapeOk(subject)) return no("subject_shape_invalid");
-  const proof = await checkProof(sessionReq, bind.key_hash, now);
-  if (!proof.ok) return proof;
+  const proof = await checkProof(sessionReq, bind.key_hash, now, { issuer, subject });
+  if (!proof.ok) return await refuseLocked(proof, feed, issuer, subject, now, bind.user_id);
   if (proof.userId !== bind.user_id || proof.sessionHash !== bind.session_hash) return no("no_password_session");
   const userId = proof.userId;
   return withUserLock(userId, async () => {
@@ -201,30 +243,60 @@ export async function completeClaim(
     const user = await getUserById(userId);
     if (!user) return no("key_unknown");
     // Re-check under the lock: the session, the key and the estate state may have changed since the proof was read.
-    const again = await checkProof(sessionReq, bind.key_hash, now);
-    if (!again.ok) return again;
-    const marker: ClaimMarker = { issuer, subject, status: "pending", proof_key: proof.keyHash, at: now.toISOString(), expires_at: new Date(now.getTime() + ttl * 1000).toISOString() };
-    if (!(await (await portalStore()).setJSONIfNew(claimKey(userId), marker))) return no("already_claimed");
+    const again = await checkProof(sessionReq, bind.key_hash, now, { issuer, subject });
+    if (!again.ok) return await refuseLocked(again, feed, issuer, subject, now, bind.user_id);
+    const store = await portalStore();
+    // N2: the first subject to open a claim keeps priority for good. Create-only; a lost race is re-read and compared.
+    const lock = { issuer, subject_hash: subjectHash(issuer, subject), at: now.toISOString() };
+    if (!(await store.setJSONIfNew(claimSubjectKey(userId), lock)) && (await lockedAgainst(userId, issuer, subject))) {
+      return await refuseLocked(no("claim_subject_locked"), feed, issuer, subject, now, userId);
+    }
+    const expires = new Date(now.getTime() + ttl * 1000);
+    if (Number.isNaN(expires.getTime())) return no("open_value_unset");
+    const marker: ClaimMarker = { issuer, subject, status: "pending", proof_key: proof.keyHash, at: now.toISOString(), expires_at: expires.toISOString() };
+    if (!(await store.setJSONIfNew(claimKey(userId), marker))) return no("already_claimed");
     return finalize(userId, issuer, subject, proof.keyHash, feed, now, true);
   });
 }
 
 /**
+ * The account whose PENDING claim names this subject, found from the markers when the subject's seat row is missing (a
+ * claim cut between the marker and the seat row). Scans `claims/` (a scale item: no per-subject index; see the open-values
+ * file); runs only for a sign-in that has no seat row.
+ */
+async function pendingClaimOf(issuer: string, subject: string): Promise<string | null> {
+  const store = await portalStore();
+  const { blobs } = await store.list({ prefix: "claims/" });
+  for (const b of blobs) {
+    const m = (await store.get(b.key, { type: "json" })) as ClaimMarker | null;
+    if (m && m.status === "pending" && m.issuer === issuer && m.subject === subject) return b.key.slice("claims/".length);
+  }
+  return null;
+}
+
+/**
  * Finish a PENDING claim: the same (issuer, subject) signed in again. The proof (password session and key) was read
  * before the marker was written; nothing legacy exists now to re-prove, and the subject itself has just been verified
- * by the identity provider. Returns null when this subject has no live pending claim (the caller then treats the
- * sign-in as an ordinary one).
+ * by the identity provider. Returns null when this subject has no pending claim (the caller then treats the sign-in as an
+ * ordinary one, and an ordinary sign-in never sees `open_value_unset`). Under the lock it repeats the estate check and
+ * the first-claimant check, creates an absent seat row, and ends every session and key as the first path does.
  */
 export async function resumeClaim(issuer: string, subject: string, feed: RevocationFeed = new OutboxRevocationFeed(), now: Date = new Date()): Promise<ClaimResult | null> {
-  if (claimPendingTtlS() === null) return no("open_value_unset");
   const store = await portalStore();
   const id = (await store.get(identityKey(issuer, subject), { type: "json" })) as { user_id?: string } | null;
-  if (!id?.user_id) return null;
-  const userId = id.user_id;
+  const userId = id?.user_id ?? (await pendingClaimOf(issuer, subject));
+  if (!userId) return null;
+  // The subject has a claim on an account: now the lifetime must be configured.
+  if (claimPendingTtlS() === null) {
+    const m = await getClaim(userId);
+    if (!m || m.status !== "pending" || m.issuer !== issuer || m.subject !== subject) return null;
+    return no("open_value_unset");
+  }
   return withUserLock(userId, async () => {
     if (!(await expireIfDue(userId, feed, now))) return no("revocation_feed_failed");
     const m = await getClaim(userId);
     if (!m || m.status !== "pending" || m.issuer !== issuer || m.subject !== subject) return null;
+    if (await lockedAgainst(userId, issuer, subject)) return await refuseLocked(no("claim_subject_locked"), feed, issuer, subject, now, userId);
     return finalize(userId, issuer, subject, m.proof_key, feed, now, false);
   });
 }

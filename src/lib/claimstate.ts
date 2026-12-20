@@ -20,16 +20,21 @@ export type ClaimMarker = {
 export const CLAIM_TTL_VAR = "CLAIM_PENDING_TTL_S";
 export const claimKey = (userId: string) => "claims/" + userId;
 
+/** TTL bounds, coordinator ruling 2026-12-20 (same bounds as the cost-optimizer claim TTL): 1 hour to 90 days. */
+export const CLAIM_TTL_MIN_S = 3600;
+export const CLAIM_TTL_MAX_S = 7776000;
+
 /**
- * How long a pending claim lives, in seconds. REQUIRED config (open value, [placeholder] for Don; coordinator ruling
- * 2026-12-20 proposes 259200 = 72 h): a missing, non-integer or non-positive value is null and every claim step refuses
- * with `open_value_unset`. There is no built-in default and the value is never treated as infinite.
+ * How long a pending claim lives, in seconds. REQUIRED config (open value, [placeholder] for Don): ASCII digits only,
+ * canonical (no sign, no space, no leading zero), CLAIM_TTL_MIN_S <= value <= CLAIM_TTL_MAX_S. Anything else is null and
+ * every claim step refuses with `open_value_unset`. There is no built-in default, no value is infinite, and the bounds
+ * keep every expires_at a valid Date (no RangeError path).
  */
 export function claimPendingTtlS(): number | null {
   const raw = env(CLAIM_TTL_VAR);
-  if (raw === undefined || !/^[0-9]+$/.test(raw.trim())) return null;
-  const n = Number(raw.trim());
-  return Number.isSafeInteger(n) && n > 0 ? n : null;
+  if (raw === undefined || !/^[1-9][0-9]{0,15}$/.test(raw)) return null;
+  const n = Number(raw);
+  return n >= CLAIM_TTL_MIN_S && n <= CLAIM_TTL_MAX_S ? n : null;
 }
 
 export async function getClaim(userId: string): Promise<ClaimMarker | null> {
@@ -42,9 +47,14 @@ export function pendingExpired(m: ClaimMarker, now: Date): boolean {
   return !(t > now.getTime()); // missing, invalid or past: expired (fail closed, never infinite)
 }
 
-/** The marker if it still binds the account (done, or pending and not expired); otherwise null. */
-export async function activeClaim(userId: string, now: Date = new Date()): Promise<ClaimMarker | null> {
-  const m = await getClaim(userId);
-  if (!m) return null;
-  return pendingExpired(m, now) ? null : m;
+/**
+ * The marker if the account is bound by a claim: done, or pending (lapsed or not). A LAPSED pending marker still
+ * binds until it has been processed under the lock (audit line written, seat freed, marker deleted): legacy access
+ * reopens only after that (src/lib/claim.ts processLapsedClaim). `now` is kept for callers' signatures.
+ */
+export async function activeClaim(userId: string, _now: Date = new Date()): Promise<ClaimMarker | null> {
+  return getClaim(userId);
 }
+
+/** First-claimant priority (coordinator ruling 2026-12-20, N2): who opened the first claim on the account. */
+export const claimSubjectKey = (userId: string) => "claim_subject/" + userId;

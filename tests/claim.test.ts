@@ -191,6 +191,8 @@ describe("claim (I3 (b))", () => {
     const r = await resumeClaim(PINNED_ISSUER, SUB_A, { emit: async (e) => void events.push(e) });
     expect(r).toMatchObject({ ok: true, userId: user.id });
     expect(events).toHaveLength(1);
+    // the resume event names every key of the account but the proving one, though the first attempt had revoked them
+    expect(events[0]).toMatchObject({ type: "claim", account: user.id, subject: SUB_A, revoked_keys: [second.ref.hash] });
     expect((await lookupKey(second.plaintext))!.ref.revoked).toBe(true);
     expect((await lookupKey(key))!.ref.revoked).toBe(false);
     expect((await getClaim(user.id))!.status).toBe("done");
@@ -205,66 +207,239 @@ describe("claim (I3 (b))", () => {
     expect((await getClaim(user.id))!.status).toBe("pending");
   });
 
-  it("the pending lifetime is required: unset or invalid refuses open_value_unset, nothing is treated as infinite", async () => {
+  it("the pending lifetime is required and bounded: unset, non-canonical or outside 3600..7776000 refuses open_value_unset", async () => {
     const { user, key } = await account();
     const c = await cookieOf(user);
     const bind = await bindOf(user, key, c);
-    for (const v of [undefined, "", "abc", "0", "-5", "1.5", "99999999999999999999"]) {
+    // a pending claim of SUB_A exists, so resume has something to refuse
+    await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
+    const c2 = await cookieOf(await createUser("other-ttl@example.test", "correct horse battery"));
+    void c2;
+    for (const v of [undefined, "", "abc", "0", "-5", "1.5", "05", "03600", " 3600", "3600 ", "3600\n", "+3600", "3599", "7776001", "99999999999999999999", "٣٦٠٠"]) {
       if (v === undefined) delete process.env.CLAIM_PENDING_TTL_S; else process.env.CLAIM_PENDING_TTL_S = v;
       expect(claimPendingTtlS(), String(v)).toBeNull();
-      expect(await completeClaim(reqWith(c), bind, PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "open_value_unset" });
-      expect(await resumeClaim(PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "open_value_unset" });
-      expect(await checkProof(reqWith(c), bind.key_hash)).toEqual({ ok: false, code: "open_value_unset" });
+      expect(await resumeClaim(PINNED_ISSUER, SUB_A), String(v)).toEqual({ ok: false, code: "open_value_unset" });
+      expect(await checkProof(reqWith(c), bind.key_hash), String(v)).toEqual({ ok: false, code: "open_value_unset" });
     }
-    expect(await getClaim(user.id)).toBeNull();
+    for (const [v, n] of [["3600", 3600], ["7776000", 7776000], ["259200", 259200]] as const) {
+      process.env.CLAIM_PENDING_TTL_S = v;
+      expect(claimPendingTtlS(), v).toBe(n);
+    }
+    // an ordinary sign-in (a subject with no claim) never sees open_value_unset, whatever the setting
+    delete process.env.CLAIM_PENDING_TTL_S;
+    expect(await resumeClaim(PINNED_ISSUER, SUB_B)).toBeNull();
     process.env.CLAIM_PENDING_TTL_S = "259200";
-    expect(claimPendingTtlS()).toBe(259200);
   });
 
-  it("a pending claim lapses after its lifetime: login opens, an audit event is written, the seat row is freed, and the account is claimable again with the same proof", async () => {
+  it("completeClaim refuses open_value_unset without a valid lifetime and writes nothing", async () => {
     const { user, key } = await account();
-    const t0 = new Date("2026-12-20T00:00:00Z");
-    await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } }, );
+    const c = await cookieOf(user);
+    const bind = await bindOf(user, key, c);
+    process.env.CLAIM_PENDING_TTL_S = "99";
+    expect(await completeClaim(reqWith(c), bind, PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "open_value_unset" });
+    expect(await getClaim(user.id)).toBeNull();
+  });
+
+  const lapse = async (userId: string) => {
     const store = await portalStore();
-    const m = (await getClaim(user.id))!;
+    const m = (await getClaim(userId))!;
+    await store.setJSON(claimKey(userId), { ...m, expires_at: new Date(Date.now() - 1000).toISOString() });
+    return m;
+  };
+  const outboxTypes = async () => {
+    const store = await portalStore();
+    const { blobs } = await store.list({ prefix: "revocation_outbox/" });
+    return Promise.all(blobs.map(async (b) => (await store.get(b.key, { type: "json" })) as any));
+  };
+  const loginReq = (user: User, password = "correct horse battery") =>
+    authHandler(new Request("http://portal.test/api/auth/login", { method: "POST", body: JSON.stringify({ email: user.email, password }) }), ctx);
+
+  it("a pending claim lapses after its lifetime: the first login processes it (audit event, seat row freed, marker deleted) and reopens; the account stays claimable by the first subject only", async () => {
+    const { user, key } = await account();
+    await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
+    const store = await portalStore();
+    const m = await lapse(user.id);
     expect(new Date(m.expires_at!).getTime() - new Date(m.at).getTime()).toBe(259200 * 1000);
-    // Before the end it still binds. Move the marker's end into the past (the test's clock).
-    await store.setJSON(claimKey(user.id), { ...m, expires_at: new Date(Date.now() - 1000).toISOString() });
-    void t0;
-    const login = await authHandler(new Request("http://portal.test/api/auth/login", { method: "POST", body: JSON.stringify({ email: user.email, password: "correct horse battery" }) }), ctx);
+    // a lapsed marker that has not been processed still binds: a minted session is refused
+    expect(await checkSession(reqWith(await cookieOf(user)))).toEqual({ ok: false, reason: "claimed" });
+    const login = await loginReq(user);
     expect(login.status).toBe(200);
     const cookie = login.headers.get("set-cookie")!.split(";")[0];
-    const events: any[] = [];
-    const r = await claim(user, key, SUB_B, cookie, { emit: async (e) => void events.push(e) });
-    expect(r).toMatchObject({ ok: true });
-    expect(events.map((e) => e.type)).toEqual(["claim_expired", "claim"]);
-    expect(events[0]).toMatchObject({ account: user.id, subject_hash: expect.stringMatching(/^[0-9a-f]{64}$/), started_at: m.at });
-    expect(JSON.stringify(events[0])).not.toContain(SUB_A);
+    const audit = (await outboxTypes()).filter((e) => e.type === "claim_expired");
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ account: user.id, subject_hash: expect.stringMatching(/^[0-9a-f]{64}$/), started_at: m.at });
+    expect(JSON.stringify(audit[0])).not.toContain(SUB_A);
     expect(await store.get(identityKey(PINNED_ISSUER, SUB_A), { type: "json" })).toBeNull();
-    expect(await seatFor(PINNED_ISSUER, SUB_B)).toBe(user.id);
+    expect(await getClaim(user.id)).toBeNull();
+    // S1 (SUB_A) claims again with the same proof
+    const events: any[] = [];
+    expect(await claim(user, key, SUB_A, cookie, { emit: async (e) => void events.push(e) })).toMatchObject({ ok: true });
+    expect(events.map((e) => e.type)).toEqual(["claim"]);
+    expect(await seatFor(PINNED_ISSUER, SUB_A)).toBe(user.id);
   });
 
-  it("a pending marker without a valid end counts as expired (never infinite)", async () => {
+  it("N2: after S1's claim lapses, S2 with the password session and the key is refused (claim_subject_locked), audited, nothing changes; S1 can still claim", async () => {
+    const { user, key } = await account();
+    const extra = await issueKey((await getUserById(user.id))!, "extra");
+    await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
+    await lapse(user.id);
+    const login = await loginReq(user); // processes the lapse and reopens password sign-in
+    const cookie = login.headers.get("set-cookie")!.split(";")[0];
+    // the lapse revoked nothing more: extra was revoked by S1's first attempt; issue a fresh key for S2's turn
+    const fresh = await issueKey((await getUserById(user.id))!, "fresh");
+    const events: any[] = [];
+    const logged: any[][] = [];
+    const orig = console.error;
+    console.error = (...a: any[]) => void logged.push(a);
+    let r: any;
+    try {
+      const bind = await (async () => { const p = await checkProof(reqWith(cookie), proofKeyHash(key)); if (!p.ok) throw new Error(p.code); return { user_id: p.userId, key_hash: p.keyHash, session_hash: p.sessionHash }; })();
+      r = await completeClaim(reqWith(cookie), bind, PINNED_ISSUER, SUB_B, { emit: async (e) => void events.push(e) });
+    } finally {
+      console.error = orig;
+    }
+    expect(r).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ type: "claim_subject_locked", account: user.id });
+    expect(JSON.stringify(events[0])).not.toContain(SUB_B);
+    expect(logged.some((a) => a[0] === "AUDIT claim_subject_locked")).toBe(true);
+    expect(await getClaim(user.id)).toBeNull();
+    expect(await seatFor(PINNED_ISSUER, SUB_B)).toBeNull();
+    expect((await lookupKey(fresh.plaintext))!.ref.revoked).toBe(false);
+    expect((await checkSession(reqWith(cookie))).ok).toBe(true);
+    void extra;
+    // S1 is not locked out
+    expect(await claim(user, key, SUB_A, cookie)).toMatchObject({ ok: true });
+  });
+
+  it("N2: the first-claimant record is create-only: a second subject cannot overwrite it", async () => {
+    const { user, key } = await account();
+    await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
+    await lapse(user.id);
+    await loginReq(user);
+    const store = await portalStore();
+    const rec = (await store.get("claim_subject/" + user.id, { type: "json" }))!;
+    const cookie = await cookieOf(user);
+    expect((await claim(user, key, SUB_B, cookie)).ok).toBe(false);
+    expect(await store.get("claim_subject/" + user.id, { type: "json" })).toEqual(rec);
+  });
+
+  it("N2: the first-claimant record is written create-only: a record that appears just before the write wins and the later subject is refused", async () => {
+    const { user, key } = await account();
+    const cookie = await cookieOf(user);
+    const bind = await bindOf(user, key, cookie);
+    const store = (await portalStore()) as any;
+    const realNew = store.setJSONIfNew.bind(store);
+    store.setJSONIfNew = async (k: string, v: any) => {
+      if (k === "claim_subject/" + user.id) await store.setJSON(k, { issuer: PINNED_ISSUER, subject_hash: "f".repeat(64), at: "t" }); // another claimant got there first
+      return realNew(k, v);
+    };
+    expect(await completeClaim(reqWith(cookie), bind, PINNED_ISSUER, SUB_B)).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(await getClaim(user.id)).toBeNull();
+    expect(((await store.get("claim_subject/" + user.id, { type: "json" })) as any).subject_hash).toBe("f".repeat(64));
+  });
+
+  it("N5: resume finds the seatless pending claim of ITS subject among several accounts' pending claims", async () => {
+    const a = await account();
+    const b = await account();
+    const [decoy, target] = [a, b].sort((x, y) => (x.user.id < y.user.id ? -1 : 1)); // the decoy's marker lists first
+    const down = { emit: async () => { throw new Error("down"); } };
+    await claim(decoy.user, decoy.key, SUB_A, undefined, down);
+    const wasDecoy = (await getClaim(decoy.user.id))!.subject;
+    await claim(target.user, target.key, SUB_B, undefined, down);
+    const store = await portalStore();
+    await store.delete(identityKey(PINNED_ISSUER, SUB_B)); // the target's claim was cut before its seat row
+    expect(wasDecoy).toBe(SUB_A);
+    expect(await resumeClaim(PINNED_ISSUER, SUB_B, { emit: async () => {} })).toMatchObject({ ok: true, userId: target.user.id });
+    expect((await getClaim(target.user.id))!.status).toBe("done");
+    expect((await getClaim(decoy.user.id))!.status).toBe("pending");
+  });
+
+  it("an estate queued between the proof re-check and the first finalize still refuses the claim, releases the marker and revokes nothing", async () => {
+    const { user, key } = await account();
+    const extra = await issueKey((await getUserById(user.id))!, "extra");
+    const cookie = await cookieOf(user);
+    const bind = await bindOf(user, key, cookie);
+    const store = (await portalStore()) as any;
+    const realNew = store.setJSONIfNew.bind(store);
+    store.setJSONIfNew = async (k: string, v: any) => {
+      if (k === "claims/" + user.id) await queueEstate((await getUserById(user.id))!); // lands right after the re-check
+      return realNew(k, v);
+    };
+    expect(await completeClaim(reqWith(cookie), bind, PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "estate_secrets" });
+    expect(await getClaim(user.id)).toBeNull();
+    expect((await lookupKey(extra.plaintext))!.ref.revoked).toBe(false);
+    expect((await checkSession(reqWith(cookie))).ok).toBe(true);
+  });
+
+  it("N2: resume re-checks the first-claimant record under the lock", async () => {
+    const { user, key } = await account();
+    await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
+    const store = await portalStore();
+    await store.setJSON("claim_subject/" + user.id, { issuer: PINNED_ISSUER, subject_hash: "x".repeat(64), at: "t" });
+    expect(await resumeClaim(PINNED_ISSUER, SUB_A, { emit: async () => {} })).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect((await getClaim(user.id))!.status).toBe("pending");
+  });
+
+  it("a pending marker without a valid end counts as expired and still binds until processed (never infinite)", async () => {
     const { user, key } = await account();
     await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
     const store = await portalStore();
     const m = (await getClaim(user.id))!;
     for (const bad of [undefined, "garbage"]) {
       await store.setJSON(claimKey(user.id), { ...m, expires_at: bad });
-      expect((await checkSession(reqWith(await cookieOf(user)))).ok).toBe(true);
+      expect((await checkSession(reqWith(await cookieOf(user)))).ok).toBe(false); // unprocessed: closed
+      const login = await loginReq(user); // processed: reopens
+      expect(login.status).toBe(200);
+      await claim(user, key, SUB_A, login.headers.get("set-cookie")!.split(";")[0], { emit: async () => { throw new Error("down"); } });
     }
   });
 
-  it("a failed audit write keeps the lapsed claim in place (fail closed)", async () => {
+  it("N1: a lapse whose audit cannot be written keeps access closed (login 401, no session), logs account_claimed, and the body does not say so", async () => {
     const { user, key } = await account();
     await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
-    const store = await portalStore();
-    const m = (await getClaim(user.id))!;
-    await store.setJSON(claimKey(user.id), { ...m, expires_at: new Date(Date.now() - 1000).toISOString() });
-    const c = await cookieOf(user);
-    const bind = await bindOf(user, key, c);
-    expect(await completeClaim(reqWith(c), bind, PINNED_ISSUER, SUB_B, { emit: async () => { throw new Error("down"); } })).toEqual({ ok: false, code: "revocation_feed_failed" });
-    expect((await getClaim(user.id))!.subject).toBe(SUB_A);
+    await lapse(user.id);
+    const store = (await portalStore()) as any;
+    const realSet = store.setJSON.bind(store);
+    store.setJSON = async (k: string, v: any) => {
+      if (k.startsWith("revocation_outbox/")) throw new Error("feed down");
+      return realSet(k, v);
+    };
+    const logged: any[][] = [];
+    const orig = console.error;
+    console.error = (...a: any[]) => void logged.push(a);
+    let res: Response;
+    try {
+      res = await loginReq(user);
+    } finally {
+      console.error = orig;
+    }
+    expect(res.status).toBe(401);
+    expect(res.headers.get("set-cookie")).toBeNull();
+    const body = await res.text();
+    expect(body).not.toContain("account_claimed");
+    expect(body).toContain("invalid_credentials");
+    expect(logged.some((a) => a[0] === "login refused" && a[1] === "account_claimed")).toBe(true);
+    expect((await getClaim(user.id))!.status).toBe("pending"); // nothing was cleared
+    store.setJSON = realSet;
+    expect((await loginReq(user)).status).toBe(200); // feed back: processed, reopened
+  });
+
+  it("the log carries account_claimed for a claimed account while the response is the generic one", async () => {
+    const { user, key } = await account();
+    expect((await claim(user, key, SUB_A)).ok).toBe(true);
+    const logged: any[][] = [];
+    const orig = console.error;
+    console.error = (...a: any[]) => void logged.push(a);
+    let res: Response;
+    try {
+      res = await loginReq(user);
+    } finally {
+      console.error = orig;
+    }
+    expect(res.status).toBe(401);
+    expect(await res.text()).not.toContain("account_claimed");
+    expect(logged.some((a) => a[0] === "login refused" && a[1] === "account_claimed")).toBe(true);
   });
 
   it("F1: a session made in the pending window dies with the claim; the floor is exclusive (same millisecond)", async () => {
@@ -362,7 +537,7 @@ describe("claim (I3 (b))", () => {
     await held2;
   });
 
-  it("two concurrent claims a claim holds the account lock is refused once the claim is in place", async () => {
+  it("F2: a key created through the route while a claim holds the account lock is refused once the claim is in place", async () => {
     const { user, key } = await account();
     const cookie = await cookieOf(user);
     const bind = await bindOf(user, key, cookie);
@@ -419,7 +594,7 @@ describe("claim (I3 (b))", () => {
     ]);
     expect([x.ok, y.ok].filter(Boolean)).toHaveLength(1);
     const m = (await (await portalStore()).get(claimKey(user.id), { type: "json" }))!;
-    expect(["done", "pending"]).toContain(m.status);
+    expect(m.status).toBe("done");
   });
 });
 

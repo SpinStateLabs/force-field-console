@@ -6,6 +6,7 @@ import { checkSession } from "../../src/lib/session";
 import { getUserById } from "../../src/lib/users";
 import type { User } from "../../src/lib/users";
 import { issueKey, revokeKey, KeyGuardRefused } from "../../src/lib/keys";
+import { LockBusyError } from "../../src/lib/locks";
 
 const MAX_ACTIVE_KEYS = 5;
 
@@ -14,6 +15,11 @@ function json(status: number, body: unknown): Response {
     status,
     headers: { "content-type": "application/json" },
   });
+}
+
+/** The account lock stayed taken: retryable, nothing was changed. */
+function busy(): Response {
+  return new Response(JSON.stringify({ error: { code: "busy", message: "Busy; try again shortly." } }), { status: 503, headers: { "content-type": "application/json", "retry-after": "2" } });
 }
 
 function err(status: number, code: string, message: string): Response {
@@ -75,6 +81,7 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       issued = await issueKey(user, label, { guard: stillSignedIn(req, user.id) });
     } catch (e) {
       if (e instanceof KeyGuardRefused) return err(401, "unauthenticated", "Sign in to manage API keys.");
+      if (e instanceof LockBusyError) return busy();
       throw e;
     }
     const { plaintext, ref } = issued;
@@ -87,7 +94,13 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     if (!hash) {
       return err(404, "not_found", "No such key.");
     }
-    const ok = await revokeKey(user, hash, { guard: stillSignedIn(req, user.id) });
+    let ok: boolean;
+    try {
+      ok = await revokeKey(user, hash, { guard: stillSignedIn(req, user.id) });
+    } catch (e) {
+      if (e instanceof LockBusyError) return busy();
+      throw e;
+    }
     if (!ok) {
       return err(404, "not_found", "No such key.");
     }

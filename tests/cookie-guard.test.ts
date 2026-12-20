@@ -71,7 +71,9 @@ describe("cookie guard (I8)", () => {
       const start = await oidcHandler(new Request("https://ops-console.force-field.ai/auth/start"), {} as any);
       const cbRefused = await oidcHandler(new Request("https://ops-console.force-field.ai/auth/callback?code=c&state=s"), {} as any);
       const all = [reg, login, out, claim, start, cbRefused].flatMap((r) => r.headers.getSetCookie());
-      expect(all.length).toBeGreaterThanOrEqual(6);
+      // logout with no live session emits none (N9), so five of the six answers carry a cookie
+      expect(out.headers.get("set-cookie")).toBeNull();
+      expect(all.length).toBeGreaterThanOrEqual(5);
       for (const c of all) expect(() => assertHostCookie(c), c).not.toThrow();
       expect(all.some((c) => /domain=/i.test(c))).toBe(false);
     });

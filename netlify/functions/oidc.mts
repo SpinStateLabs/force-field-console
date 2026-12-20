@@ -6,6 +6,7 @@ import type { Context, Config } from "@netlify/functions";
 import { createRemoteJWKSet } from "jose";
 import { oidcEnabled, startSignIn, completeCallback, oidcDepsOverride, JWKS_URL, PRELOGIN_TTL } from "../../src/lib/oidc";
 import { completeClaim, resumeClaim, seatFor } from "../../src/lib/claim";
+import { LockBusyError } from "../../src/lib/locks";
 import { takeAttempt } from "../../src/lib/authlimit";
 import { issueSession, sessionCookie, checkSession, revokeSession } from "../../src/lib/session";
 import { cookieValues, hostCookie, clearHostCookie, PRELOGIN_COOKIE, SESSION_COOKIE } from "../../src/lib/cookies";
@@ -40,6 +41,19 @@ export default async (req: Request, context: Context): Promise<Response> => {
     console.error("oidc callback refused", r.code);
     return redirect(FAIL, [clearPre]);
   }
+  try {
+    return await afterSignIn(req, r, clearPre);
+  } catch (e) {
+    // The account lock stayed taken: retryable, no session issued, no claim finished.
+    if (e instanceof LockBusyError) return new Response("Busy; try again shortly.", { status: 503, headers: { "retry-after": "2" } });
+    throw e;
+  }
+};
+
+/** What the person is told: the neutral code for a subject locked out by the first claimant (the true reason is logged). */
+const outward = (code: string) => (code === "claim_subject_locked" ? "key_unknown" : code);
+
+async function afterSignIn(req: Request, r: { issuer: string; subject: string; prelogin: { claim?: { user_id: string; key_hash: string; session_hash: string } } }, clearPre: string): Promise<Response> {
   const claim = r.prelogin.claim;
   if (claim) {
     // The legacy session and the key were proved at the start; the claim re-proves both here (same account, same key,
@@ -47,7 +61,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
     const done = await completeClaim(req, claim, r.issuer, r.subject);
     if (!done.ok) {
       console.error("claim refused", done.code);
-      return redirect("/app.html?claim_error=" + done.code, [clearPre]);
+      return redirect("/app.html?claim_error=" + outward(done.code), [clearPre]);
     }
     const sid = await issueSession(done.userId, { via: "oidc", issuer: r.issuer, subject: r.subject });
     return redirect("/app.html", [clearPre, sessionCookie(sid)]);
@@ -63,7 +77,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
   const resumed = await resumeClaim(r.issuer, r.subject);
   if (resumed && !resumed.ok) {
     console.error("claim refused", resumed.code);
-    return redirect("/app.html?claim_error=" + resumed.code, [clearPre]);
+    return redirect("/app.html?claim_error=" + outward(resumed.code), [clearPre]);
   }
   const userId = resumed ? resumed.userId : await seatFor(r.issuer, r.subject);
   if (!userId) {
@@ -73,6 +87,6 @@ export default async (req: Request, context: Context): Promise<Response> => {
   if (live.ok) await revokeSession(live.sid);
   const sid = await issueSession(userId, { via: "oidc", issuer: r.issuer, subject: r.subject });
   return redirect("/app.html", [clearPre, sessionCookie(sid)]);
-};
+}
 
 export const config: Config = { path: ["/auth/start", "/auth/callback"] };
