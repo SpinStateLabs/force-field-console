@@ -207,6 +207,17 @@ describe("export-only start (decision C, T5)", () => {
   });
 });
 
+describe("Sandbox resume (T6, TR2b)", () => {
+  it("a granting record never resumes a stopped Sandbox: no change, alert, no port call", async () => {
+    const e = fromFixture("r-sandbox-running", { state: "stopped", stop_reason: "expired", stopped_at: NOW - 10, destroy_after: NOW - 10 + 7_776_000, notice_stop_sent_at: NOW - 10 });
+    const d = decide(e, rec("active", { organisation_id: e.organisation_id }), NOW);
+    expect(d.next.state).toBe("stopped");
+    expect(d.next.stopped_at).toBe(e.stopped_at);
+    expect(d.effects).toEqual([]);
+    expect(d.alerts.join(" ")).toMatch(/sandbox resume refused/);
+  });
+});
+
 describe("vendored C4 fixture cases", () => {
   const SKIPPED: Record<string, string> = {
     "c1-row7-sandbox-expiry": "row 7 -> C-W4-27", "c2-row7-one-second-before": "row 7 -> C-W4-27",

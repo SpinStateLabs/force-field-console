@@ -79,6 +79,11 @@ const STOP_EFFECTS = (reason: StopReason): Effect[] => [
 export function decideEvent(e: EstateRecord, kind: EventKind, rec: RecordInForce | null, replay: boolean, now: number): Decision {
   const row = findRow(e.state, kind);
   if (!row || !guardPasses(row, e, replay, rec)) return noChange(e);
+  // T6 / ADR-0174 TR2b: a Sandbox resumes only on an Individual-or-higher subscription. The record carries no plan,
+  // so any grant cannot be told from one: refused with an alert until the record says (fail closed; C-W4-30 owns row 6).
+  if (row.action === "resume" && e.profile === "sandbox") {
+    return noChange(e, null, ["sandbox resume refused: the record does not say the grant is Individual or higher (T6, TR2b)"]);
+  }
   const reason = REASON_OF[kind] ?? null;
   switch (row.action) {
     case "stop": // rows 8, 9, 8b
