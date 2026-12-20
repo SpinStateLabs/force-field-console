@@ -6,6 +6,10 @@ import { queueEstate, saveEstate, type Estate } from "../src/lib/estates";
 import { estateOrigin } from "../src/lib/fly";
 import type { User } from "../src/lib/users";
 
+class RawText {
+  constructor(readonly text: string) {}
+}
+
 export class MemStore implements KV {
   private map = new Map<string, unknown>();
   private etags = new Map<string, number>();
@@ -14,8 +18,17 @@ export class MemStore implements KV {
     this.etags.set(key, ++this.clock);
   }
 
-  async get(key: string, _opts?: { type?: "json" | "text" }): Promise<any> {
+  /** Seed a blob whose bytes are not (valid) JSON: `get` with type "json" throws on it, type "text" returns it as is. */
+  setRaw(key: string, text: string): void {
+    this.map.set(key, new RawText(text));
+    this.touch(key);
+  }
+
+  async get(key: string, opts?: { type?: "json" | "text" }): Promise<any> {
     if (!this.map.has(key)) return null;
+    const v = this.map.get(key);
+    if (v instanceof RawText) return opts?.type === "text" ? v.text : JSON.parse(v.text);
+    if (opts?.type === "text") return JSON.stringify(v);
     // Deep-cloned JSON so callers can never mutate stored state by reference.
     return structuredClone(this.map.get(key));
   }

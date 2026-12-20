@@ -126,7 +126,7 @@ netlify dev
   untouched. Only a store or feed FAULT stops a lapse (the marker stays, access stays closed, retry).
   RUNBOOK: the stuck state "record and marker name different subjects" is no longer reachable from ordinary operation plus
   faults (a stale record is voided or refused BEFORE a marker is written, and a lapse ignores it). The operator reset (C-W2-40, below) is for
-  CORRUPTION only (a hand-edited or damaged `claim_subject/<uid>` or `claims/<uid>`) only; a release is never undone by it.
+  CORRUPTION only (a hand-edited or damaged `claim_subject/<uid>` or `claims/<uid>`); a release is never undone by it.
   READ-TIME N2 (coordinator, rounds 7 and 8): a first-claimant record, or a pending marker, whose subject is DONE on a DIFFERENT
   account does not bind. "Done" is read from the authoritative state: the seat row `identity/<hash>` names the other account and
   THAT account's marker `claims/<other>` is `done` for this subject (the seat row carries no status). A subject only PENDING
@@ -164,22 +164,41 @@ netlify dev
   corruption of `claim_subject/<uid>` or of a pending `claims/<uid>`. A RELEASE CANNOT BE UNDONE, not even by this reset: the
   release tombstones `claim_subject_released/<uid>/*` are never read, deleted or touched (accepted ADR-0159 I3.P1: "A released
   subject never regains priority on that account"). A real case for undoing a release goes to Don as an ADR-0159 Delta.
-  ALWAYS dry run first (no `--confirm`: reads, prints hashes and the plan, writes nothing):
-  `npx vite-node scripts/claim-reset.ts --account-id ID --operator-name NAME --reason TEXT --expect-subject-hash HASH|none`
-  then repeat the same line with `--confirm`.
+  ALWAYS dry run first (no `--confirm`: reads, prints hashes and the plan, writes nothing; it needs no git commit):
+  `CONTEXT=production npx vite-node scripts/claim-reset.ts --account-id ID --operator-name NAME --reason TEXT --expect-subject-hash HASH|none|unreadable`
+  then repeat the same line with `--confirm`. STORE: set `CONTEXT=production` to reach the production store. `storeScope()` (`src/lib/store.ts`)
+  reads `Netlify.context.deploy.context` inside Netlify and otherwise the `CONTEXT` environment variable; only the exact value `production`
+  selects the site-wide store, anything else (including unset) selects a deploy-scoped store, which is not the production data. The JSON
+  output carries `store_scope` (`site` or `deploy`): check it before `--confirm`. The commit (needed only with `--confirm`) is `git rev-parse HEAD`
+  of the current directory, so run from the clean checkout of the deployed code; if it cannot be read, `--confirm` is refused.
   Under the account lock, in order: the `claim_priority_reset` event (operator, reason, before-state, git commit; an AUDIT line
   too), delete `claim_subject/<uid>`, then a pending marker is cleared with the steps of a lapse (session floor raised, this
   account's seat row freed, marker deleted; NO `claim_expired` event and NO priority record is written). A DONE marker is never
   reset (refused). With a record, `--expect-subject-hash` is the record's `subject_hash`; with no record but a marker (a pending
   marker binds priority before the record exists), it is the marker's; when there is neither a record nor a marker there
   is nothing to reset and the run is a NO-OP whatever the hash (exit 0, no event, nothing written; chosen over a refusal so that
-  "re-run with the same arguments" is always safe); `none` is accepted as a placeholder for "no record" and never matches an existing record. A record AND a pending marker naming
-  different subjects are refused (`record_marker_differ`, exit 1, fail closed; repair by hand). The commit comes from `git rev-parse HEAD` of the checkout it runs from; if it cannot be read
-  the run is refused. Exit codes: 0 done, no-op or dry run; 1 refused, nothing written (empty reason or operator, missing
-  argument, expect-hash mismatch, record and marker naming different subjects, DONE marker, lock busy: retry); 2 store or feed fault: the audit event may exist without the
-  change; re-run with the same arguments (the output lists `completed`). A second identical run after success finds neither
-  record nor marker and is a no-op (exit 0, no event). The next sign-in of a different subject can then claim the account. Do not put a raw
-  subject in `--reason`.
+  a re-run after success is safe); `none` is accepted as a placeholder for "no record" and never matches an existing record. A record AND a pending marker naming
+  different subjects are refused (`record_marker_differ`, exit 1, fail closed; repair by hand).
+  UNREADABLE state: a record or marker whose `subject_hash` is not 64 lowercase hex (missing, null, wrong type, malformed), or whose
+  blob is not valid JSON, is read as unreadable and never faults the run. `--expect-subject-hash unreadable` matches ONLY such a
+  record (or, with no record, such a marker); a 64-hex value or `none` never matches it, and `unreadable` against a readable one is
+  `subject_mismatch`. Both blobs unreadable: `unreadable` covers both. One readable and one not: refused (`record_marker_differ`). The
+  audit event records `subject_hash` `unreadable` and `unreadable_sha256` (sha256 of the raw stored text of each unreadable blob), so
+  what was deleted stays identifiable. An unreadable marker is cleared by raising the floor and deleting it; its seat row is skipped
+  (it is keyed by the marker's hash, which is unreadable; a lapse cannot reach it either). Consistent with ADR-0159 I3.P1: the deleted
+  state names no subject, so nothing is released and nothing is regained (coordinator ruling 2026-12-20). Tombstones stay untouched.
+  `--operator-name` and `--reason` are refused (`bad_text`, exit 1, with a message naming the field) when empty after trimming, when they
+  contain a Unicode control, format or line/paragraph-separator character (Cc, Cf, Zl, Zp: line breaks, U+2028, bidi overrides, zero-width), or when they are longer than
+  100 code points (operator) or 500 (reason); the caps bound the audit line, they are not policy. An absent flag is `missing_argument`.
+  Exit codes: 0 done, no-op or dry run; 1 refused, nothing written (missing argument, bad text, expect-hash mismatch, record and marker naming
+  different subjects, DONE marker, lock busy: retry); 2 store or feed fault: the audit event may exist without the
+  change; re-run with the same arguments (the output lists `completed`). Two exceptions to "the same arguments continue it": if the subject
+  finishes its claim before the re-run, the marker is DONE and the re-run is refused (`marker_done`); if a pending marker lapses in between,
+  the lapse writes the priority record back for the marker's subject, so a re-run with the same arguments is needed to reset it. A second
+  identical run after success finds neither record nor marker and is a no-op (exit 0, no event). The next sign-in of a different subject can
+  then claim the account. Do not put a raw subject in `--reason`.
+  By design (F7): the confirm re-reads the state under the lock and may clear a pending marker of the SAME subject that appeared after the
+  dry run, so its plan can exceed the dry run's; the subject is unchanged, so nothing is stolen.
 - Owed (not built): the account plane's signed revocation feed (the outbox is a local stub); organisation and seat from the
   account plane.
 

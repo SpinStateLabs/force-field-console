@@ -1,4 +1,5 @@
 // C-W2-40: audited operator reset of the first-claimant priority (src/lib/claim-reset.ts; scripts/claim-reset.ts is a thin shell).
+import { createHash } from "node:crypto";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { freshStore, type MemStore } from "./helpers";
 import { createUser, type User } from "../src/lib/users";
@@ -72,9 +73,9 @@ describe("claim reset (C-W2-40)", () => {
   describe("refusals: exit 1, nothing written", () => {
     const cases: [string, Partial<ResetInput>, string][] = [
       ["empty reason", { reason: "" }, "missing_argument"],
-      ["whitespace-only reason", { reason: "  \t " }, "missing_argument"],
+      ["whitespace-only reason", { reason: "  \t " }, "bad_text"],
       ["empty operator name", { operatorName: "" }, "missing_argument"],
-      ["whitespace-only operator name", { operatorName: "   " }, "missing_argument"],
+      ["whitespace-only operator name", { operatorName: "   " }, "bad_text"],
       ["missing account id", { accountId: "" }, "missing_argument"],
       ["missing expect hash", { expectSubjectHash: "" }, "missing_argument"],
       ["malformed expect hash", { expectSubjectHash: "ABC" }, "bad_expect_hash"],
@@ -280,7 +281,7 @@ describe("claim reset (C-W2-40)", () => {
     });
 
     it("release tombstones are NEVER touched: every one is still present after a confirmed reset (a release cannot be undone)", async () => {
-      const { user } = await account();
+      const { user, key } = await account();
       await seed(user.id, { record: HA, marker: "pending", tombstone: HA });
       await seed(user.id, { tombstone: HB });
       const tombs = (await keysOf(store)).filter((k) => k.startsWith("claim_subject_released/"));
@@ -292,6 +293,11 @@ describe("claim reset (C-W2-40)", () => {
       // and the released subject still has no priority: the lock against it stands
       expect((await resetClaimPriority(base(user.id, { expectSubjectHash: "none" }))).status).toBe("noop");
       expect((await keysOf(store)).filter((k) => k.startsWith("claim_subject_released/"))).toEqual(tombs);
+      // and a released subject stays locked out: a claim with it is refused after the reset (it cannot regain priority)
+      const bind = { user_id: user.id, key_hash: proofKeyHash(key)!, session_hash: "x" };
+      expect(await completeClaim(reqWith(await cookieOf(user)), bind, PINNED_ISSUER, SUB_B)).toEqual({ ok: false, code: "claim_subject_locked" });
+      expect(await completeClaim(reqWith(await cookieOf(user)), bind, PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "claim_subject_locked" });
+      expect(await getClaim(user.id)).toBeNull();
     });
   });
 
@@ -416,7 +422,7 @@ describe("claim reset (C-W2-40)", () => {
       expect(await getClaim(user.id)).not.toBeNull();
     });
 
-    it("expect none with neither a record nor a pending marker is a NO-OP: exit 0, no event, nothing written; none with a pending marker is refused", async () => {
+    it("expect none with neither a record nor a pending marker is a NO-OP: exit 0, no event, nothing written", async () => {
       const { user } = await account();
       const before = await snapshot(store);
       const { feed, events } = collect();
@@ -424,6 +430,17 @@ describe("claim reset (C-W2-40)", () => {
       expect([r.exit, r.status, r.planned]).toEqual([0, "noop", []]);
       expect(events).toEqual([]);
       expect(logged).toEqual([]);
+      expect(await snapshot(store)).toBe(before);
+    });
+
+    it("expect none with a pending marker (and no record) is refused, nothing written", async () => {
+      const { user } = await account();
+      await seed(user.id, { marker: "pending", markerHash: HA });
+      const before = await snapshot(store);
+      const { feed, events } = collect();
+      const r = await resetClaimPriority(base(user.id, { expectSubjectHash: "none" }), feed);
+      expect([r.exit, code(r)]).toEqual([1, "subject_mismatch"]);
+      expect(events).toEqual([]);
       expect(await snapshot(store)).toBe(before);
     });
 
@@ -464,6 +481,170 @@ describe("claim reset (C-W2-40)", () => {
       await resetClaimPriority(base(user.id));
       expect(await store.get("user_locks/" + user.id)).toBeNull();
     });
+  });
+
+  describe("unreadable state (R1)", () => {
+    const sha = (t: string) => createHash("sha256").update(t, "utf8").digest("hex");
+    const pendingExp = () => new Date(Date.now() + 3600_000).toISOString();
+    type Kind = { name: string; put: (key: string, extra: object) => void; raw: (extra: object) => string };
+    const kinds: Kind[] = [
+      { name: "missing subject_hash", put: (k, x) => void store.setJSON(k, { issuer: PINNED_ISSUER, at: "t", ...x }), raw: (x) => JSON.stringify({ issuer: PINNED_ISSUER, at: "t", ...x }) },
+      { name: "malformed subject_hash", put: (k, x) => void store.setJSON(k, { issuer: PINNED_ISSUER, subject_hash: "NOT-A-HASH", at: "t", ...x }), raw: (x) => JSON.stringify({ issuer: PINNED_ISSUER, subject_hash: "NOT-A-HASH", at: "t", ...x }) },
+      { name: "null subject_hash", put: (k, x) => void store.setJSON(k, { issuer: PINNED_ISSUER, subject_hash: null, at: "t", ...x }), raw: (x) => JSON.stringify({ issuer: PINNED_ISSUER, subject_hash: null, at: "t", ...x }) },
+      { name: "non-JSON blob", put: (k) => store.setRaw(k, "not json{"), raw: () => "not json{" },
+    ];
+    const OUTBOX = async () => Promise.all((await keysOf(store)).filter((k) => k.startsWith("revocation_outbox/")).map((k) => store.get(k)));
+
+    for (const where of ["record", "marker"] as const) {
+      const key = (id: string) => (where === "record" ? claimSubjectKey(id) : claimKey(id));
+      const extra = where === "marker" ? { status: "pending", proof_key: "x", expires_at: pendingExp() } : {};
+      for (const kind of kinds) {
+        it(`${where}, ${kind.name}: dry run plans it; hex and none are refused; unreadable clears it (event: unreadable + raw-bytes hash)`, async () => {
+          const { user } = await account();
+          kind.put(key(user.id), extra);
+          const rawText = kind.raw(extra);
+          // the other expect values refuse it, never fault
+          for (const e of [HA, "none"]) {
+            const before = [await store.get(key(user.id), { type: "text" }), (await keysOf(store)).length];
+            const r = await resetClaimPriority(base(user.id, { expectSubjectHash: e }), collect().feed);
+            expect([r.exit, code(r)]).toEqual([1, "subject_mismatch"]);
+            expect([await store.get(key(user.id), { type: "text" }), (await keysOf(store)).length]).toEqual(before);
+          }
+          const dry = await resetClaimPriority(base(user.id, { confirm: false, expectSubjectHash: "unreadable" }));
+          expect([dry.exit, dry.status]).toEqual([0, "dry_run"]);
+          expect(dry.state![where]).toMatchObject({ exists: true, subject_hash: null, unreadable: true, raw_sha256: sha(rawText) });
+          expect(await OUTBOX()).toEqual([]);
+          const { feed, events } = collect();
+          const r = await resetClaimPriority(base(user.id, { expectSubjectHash: "unreadable" }), feed);
+          expect([r.exit, r.status]).toEqual([0, "done"]);
+          expect(events).toHaveLength(1);
+          expect(events[0]).toMatchObject({ type: "claim_priority_reset", subject_hash: "unreadable", unreadable_sha256: where === "record" ? { record: sha(rawText), marker: null } : { record: null, marker: sha(rawText) } });
+          expect(await store.get(key(user.id))).toBeNull();
+          expect(await store.get(claimSubjectKey(user.id))).toBeNull();
+          expect(await store.get(claimKey(user.id))).toBeNull();
+          if (where === "marker") expect(await store.get("session_floor/" + user.id)).not.toBeNull(); // floor raised
+          expect(JSON.stringify([events, logged])).not.toContain("NOT-A-HASH");
+        });
+      }
+    }
+
+    it("a 64-hex value never matches unreadable state; unreadable never matches a readable record or marker", async () => {
+      const { user } = await account();
+      await seed(user.id, { record: HA });
+      const before = await snapshot(store);
+      expect(code(await resetClaimPriority(base(user.id, { expectSubjectHash: "unreadable" })))).toBe("subject_mismatch");
+      expect(await snapshot(store)).toBe(before);
+      await store.delete(claimSubjectKey(user.id));
+      await seed(user.id, { marker: "pending", markerHash: HA });
+      expect(code(await resetClaimPriority(base(user.id, { expectSubjectHash: "unreadable" })))).toBe("subject_mismatch");
+      expect(code(await resetClaimPriority(base(user.id, { confirm: false, expectSubjectHash: "unreadable" })))).toBe("subject_mismatch");
+      expect(await getClaim(user.id)).not.toBeNull();
+    });
+
+    it("an unreadable DONE marker is still never reset", async () => {
+      const { user } = await account();
+      await store.setJSON(claimKey(user.id), { issuer: PINNED_ISSUER, status: "done", at: "t" });
+      const r = await resetClaimPriority(base(user.id, { expectSubjectHash: "unreadable" }));
+      expect([r.exit, code(r)]).toEqual([1, "marker_done"]);
+      expect(await getClaim(user.id)).not.toBeNull();
+    });
+
+    it("both unreadable: unreadable covers both, one event names both raw hashes, the seat row of nobody is touched", async () => {
+      const { user } = await account();
+      await store.setJSON(claimSubjectKey(user.id), { issuer: PINNED_ISSUER, at: "t" });
+      store.setRaw(claimKey(user.id), "garbage");
+      await store.setJSON("identity/" + HA, { user_id: user.id }); // an orphan seat row: unreachable by hash, left as a lapse leaves it
+      const { feed, events } = collect();
+      const r = await resetClaimPriority(base(user.id, { expectSubjectHash: "unreadable" }), feed);
+      expect([r.exit, r.status]).toEqual([0, "done"]);
+      expect(r.planned).toEqual(["emit claim_priority_reset", "delete claim_subject", "raise session floor", "delete marker"]);
+      expect(events[0]).toMatchObject({ subject_hash: "unreadable", unreadable_sha256: { record: sha(JSON.stringify({ issuer: PINNED_ISSUER, at: "t" })), marker: sha("garbage") } });
+      expect(await store.get(claimSubjectKey(user.id))).toBeNull();
+      expect(await store.get(claimKey(user.id))).toBeNull();
+      expect(await store.get("identity/" + HA)).toEqual({ user_id: user.id });
+    });
+
+    it("a mixed readable/unreadable pair is refused, nothing written, whatever the expect", async () => {
+      for (const [recUnreadable, expectOf] of [[true, ["unreadable", HA, "none"]], [false, ["unreadable", HA, "none"]]] as const) {
+        const { user } = await account();
+        if (recUnreadable) {
+          await store.setJSON(claimSubjectKey(user.id), { issuer: PINNED_ISSUER, at: "t" });
+          await seed(user.id, { marker: "pending", markerHash: HA });
+        } else {
+          await seed(user.id, { record: HA });
+          store.setRaw(claimKey(user.id), "garbage");
+        }
+        const before = [await keysOf(store), await store.get(claimSubjectKey(user.id), { type: "text" }), await store.get(claimKey(user.id), { type: "text" })];
+        const { feed, events } = collect();
+        for (const e of [...expectOf, "unreadable"]) {
+          for (const confirm of [false, true]) {
+            const r = await resetClaimPriority(base(user.id, { expectSubjectHash: e, confirm }), feed);
+            expect(r.exit).toBe(1);
+          }
+        }
+        // the record-unreadable pair names the differ rule when the expect fits the record
+        if (recUnreadable) expect(code(await resetClaimPriority(base(user.id, { expectSubjectHash: "unreadable" })))).toBe("record_marker_differ");
+        expect(events).toEqual([]);
+        expect([await keysOf(store), await store.get(claimSubjectKey(user.id), { type: "text" }), await store.get(claimKey(user.id), { type: "text" })]).toEqual(before);
+      }
+    });
+
+    for (const kind of kinds) {
+      it(`after an unreadable record (${kind.name}) is reset, a fresh claim on the account succeeds (the lock-out is gone)`, async () => {
+        const { user, key } = await account();
+        kind.put(claimSubjectKey(user.id), {});
+        const bind = { user_id: user.id, key_hash: proofKeyHash(key)!, session_hash: "x" };
+        // the unreadable record locks everyone out (a non-JSON blob makes the claim path throw: nothing is granted)
+        const lockedOut = await completeClaim(reqWith(await cookieOf(user)), bind, PINNED_ISSUER, SUB_A).then((r) => !r.ok, () => true);
+        expect(lockedOut).toBe(true);
+        expect((await resetClaimPriority(base(user.id, { expectSubjectHash: "unreadable" }))).exit).toBe(0);
+        await new Promise((r) => setTimeout(r, 5));
+        expect((await claim(user, key, SUB_A)).ok).toBe(true);
+        expect((await store.get(claimSubjectKey(user.id))).subject_hash).toBe(HA);
+      });
+    }
+  });
+
+  describe("operator and reason text (R2)", () => {
+    const fields = ["operatorName", "reason"] as const;
+    const cap = { operatorName: 100, reason: 500 } as const;
+    const label = { operatorName: "operator", reason: "reason" } as const;
+    for (const f of fields) {
+      for (const [name, ch] of [["U+2028", "\u2028"], ["U+202E", "\u202e"], ["U+200B", "\u200b"], ["newline", "\n"], ["NUL", "\u0000"]] as const) {
+        it(`${f}: ${name} is refused as bad_text (exit 1, message names the field), nothing written`, async () => {
+          const { user } = await account();
+          await seed(user.id, { record: HA });
+          const before = await snapshot(store);
+          const r = await resetClaimPriority(base(user.id, { [f]: `ab${ch}cd` }));
+          expect([r.exit, code(r)]).toEqual([1, "bad_text"]);
+          expect((r as any).message).toContain(label[f]);
+          expect(await snapshot(store)).toBe(before);
+          expect(code(await resetClaimPriority(base(user.id, { [f]: `ab${ch}cd`, confirm: false })))).toBe("bad_text");
+        });
+      }
+      it(`${f}: whitespace-only is bad_text; an absent (empty) one is missing_argument`, async () => {
+        const { user } = await account();
+        await seed(user.id, { record: HA });
+        for (const v of ["   ", " \u00a0 ", "\t"]) expect(code(await resetClaimPriority(base(user.id, { [f]: v })))).toBe("bad_text");
+        expect(code(await resetClaimPriority(base(user.id, { [f]: "" })))).toBe("missing_argument");
+      });
+      it(`${f}: the cap is exact (${cap[f]} accepted, ${cap[f] + 1} refused); the refusal names field and cap`, async () => {
+        const { user } = await account();
+        await seed(user.id, { record: HA });
+        const ok = await resetClaimPriority(base(user.id, { [f]: "x".repeat(cap[f]), confirm: false }));
+        expect(ok.status).toBe("dry_run");
+        const bad = await resetClaimPriority(base(user.id, { [f]: "x".repeat(cap[f] + 1), confirm: false }));
+        expect([bad.exit, code(bad)]).toEqual([1, "bad_text"]);
+        expect((bad as any).message).toBe(`${label[f]} exceeds ${cap[f]} code points`);
+      });
+      it(`${f}: an astral character counts as one code point`, async () => {
+        const { user } = await account();
+        await seed(user.id, { record: HA });
+        const astral = "\u{1F600}"; // two UTF-16 units, one code point
+        expect((await resetClaimPriority(base(user.id, { [f]: astral.repeat(cap[f]), confirm: false }))).status).toBe("dry_run");
+        expect(code(await resetClaimPriority(base(user.id, { [f]: astral.repeat(cap[f] + 1), confirm: false })))).toBe("bad_text");
+      });
+    }
   });
 
   it("no raw subject appears in any event, output or log line", async () => {

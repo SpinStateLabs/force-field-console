@@ -74,6 +74,8 @@ export type RevocationEvent =
       operator: string;
       reason: string;
       before: { record_hash: string | null; marker: { status: string; subject_hash: string | null } | null };
+      /** Only for an "unreadable" reset: sha256 of the raw stored text of each unreadable blob (null for a readable or absent one). */
+      unreadable_sha256?: { record: string | null; marker: string | null };
       commit: string;
       at: string;
     };
