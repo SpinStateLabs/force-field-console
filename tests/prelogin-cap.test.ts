@@ -214,6 +214,33 @@ describe("global counter contention (F2) and ALERT limits (F6)", () => {
     expect((await takeAttempt("login", "203.0.113.51", "a@example.com", at)).allowed).toBe(false);
   });
 
+  it("R1 (re-review O1, red-team F1): a request from an earlier window does not reset the newer window's budget", async () => {
+    process.env.PRELOGIN_GLOBAL_CAP = "3";
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await failGlobalCas();
+    const next = new Date(at.getTime() + 900_000);
+    for (let i = 0; i < 3; i++) expect((await takeAttempt("login", "203.0.114." + i, "a@example.com", next)).allowed).toBe(true);
+    // a late request whose clock reading is still in the earlier window
+    expect((await takeAttempt("login", "203.0.113.1", "a@example.com", at)).allowed).toBe(false);
+    expect(contendedAdmitted()).toBe(3); // the newer window's budget was not reset
+    expect((await takeAttempt("login", "203.0.114.9", "a@example.com", next)).allowed).toBe(false);
+  });
+
+  it("R1 (red-team F2): concurrent writes of one instance carry the pending admissions once only", async () => {
+    process.env.PRELOGIN_GLOBAL_CAP = "1000";
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const restore = await failGlobalCas();
+    for (let i = 0; i < 10; i++) expect((await takeAttempt("oidc_start", "203.0.113." + i, "", at)).allowed).toBe(true);
+    restore();
+    const rs = await Promise.all(Array.from({ length: 8 }, (_, i) => takeAttempt("oidc_start", "198.51.100." + i, "", at)));
+    expect(rs.every((r) => r.allowed)).toBe(true);
+    // Some of the 8 may themselves meet contention in the in-memory store and wait as pending; one more uncontended attempt
+    // carries whatever is left. Every admission is then counted exactly once: 10 + 8 + 1.
+    expect(await sharedCount(at)).toBeLessThanOrEqual(18);
+    expect((await takeAttempt("oidc_start", "198.51.100.99", "", at)).allowed).toBe(true);
+    expect(await sharedCount(at)).toBe(19);
+  });
+
   it("N-B: a forced per-source CAS failure is refused, not admitted, and spends nothing of the global budget", async () => {
     process.env.PRELOGIN_GLOBAL_CAP = "20";
     vi.spyOn(console, "error").mockImplementation(() => {});
@@ -250,6 +277,10 @@ describe("global counter contention (F2) and ALERT limits (F6)", () => {
       expect(text).toContain("sign_in_unavailable");
       expect(text).not.toMatch(/CLAIM_PENDING|TTL|setting|open_value_unset/i);
     }
+    // Answered at the same point as the unset cap (red-team F3): a malformed body is still 400, whatever the TTL setting.
+    process.env.CLAIM_PENDING_TTL_S = "abc";
+    const bad = await claimHandler(new Request("http://portal.test/api/auth/claim", { method: "POST", body: "not json" }), { ip: "203.0.113.2" } as any);
+    expect(bad.status).toBe(400);
     delete process.env.CLAIM_PENDING_TTL_S;
     // 3 requests so far in one 60 s window: exactly one ALERT line, the claim_pending_ttl_unset one
     const lines = errLines(log, "claim_pending_ttl_unset");

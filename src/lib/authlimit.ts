@@ -168,17 +168,21 @@ export async function takeAttempt(
   if (prelogin && cap !== null) {
     const window = Math.floor(seconds / PRELOGIN_CAP_WINDOW_S);
     const retry = Math.max(1, (window + 1) * PRELOGIN_CAP_WINDOW_S - seconds);
-    if (contention.window !== window) { contention.window = window; contention.admitted = 0; contention.pending = 0; } // a past window's pending is dropped
-    const flush = contention.pending;
+    // The state only moves FORWARD: a request whose `now` is in an earlier window (it finished its per-source reads after a
+    // later window began) must not reset the newer window's budget (PR 74 re-review O1 / red-team F1). A past window's
+    // pending is dropped when the window advances.
+    if (window > contention.window) { contention.window = window; contention.admitted = 0; contention.pending = 0; }
+    // The pending admissions are TAKEN before the write (no await in between), so concurrent writes of one instance never
+    // carry the same pending twice (red-team F2); a write that does not land gives them back to its window.
+    const flush = contention.window === window ? contention.pending : 0;
+    contention.pending -= flush;
     const g = await count(store, `authlimit/prelogin_global/${window}`, cap, 1 + flush);
+    if (g !== "ok" && contention.window === window) contention.pending += flush;
     if (g === "full") return { allowed: false, retry_after_s: retry };
-    if (g === "ok") {
-      // the write carried the pending admissions of THIS window into the shared counter (best effort)
-      if (contention.window === window) contention.pending = Math.max(0, contention.pending - flush);
-    } else {
+    if (g === "contended") {
       // Contention (F2; R1 red-team): the shared counter could not be written after its tries. Each instance admits at most
       // `cap` such attempts per window (the per-source rules above already passed and stay hard); past that, refuse as over-cap.
-      if (contention.window !== window) { contention.window = window; contention.admitted = 0; contention.pending = 0; }
+      // A late request from an earlier window draws on the current window's budget, so the bound per window still holds.
       if (contention.admitted >= cap) {
         limitedAlert("prelogin_global_cap_contention", "global counter not writable; attempt refused (instance budget spent) contended_admitted=" + contention.admitted, now);
         return { allowed: false, retry_after_s: retry };
