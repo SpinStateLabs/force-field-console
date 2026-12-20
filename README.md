@@ -108,14 +108,15 @@ netlify dev
   `claim_error=busy` (the pre-login record is spent), not a retryable 503; login still answers 503 and checks the password first.
   The pending marker itself also binds the first claimant (a store error can cut a claim before the record is written): a
   different subject is refused with the neutral answer and the audit, and every path that consumes a marker (resume, the
-  first path, a lapse, the end on estate secrets) writes the record first, after a `claim_subject_recorded` outbox event;
-  if either write fails nothing proceeds and the marker stays. A lapse or an end on estate secrets also raises the session
+  first path, the end on estate secrets) writes the record first, after a `claim_subject_recorded` outbox event; if either
+  write fails nothing proceeds and the marker stays. A lapse writes it only under the round-8 rule below. A lapse or an end on estate secrets also raises the session
   floor before the marker goes, so a session minted before a cut claim does not return. OIDC session records store
   `subject_hash`, never the raw subject. The marker format before round 4 (raw `subject`) never shipped (C-W2-21a was never
   pushed or deployed, and `CONSOLE_OIDC` is off), so no migration is needed.
   A subject that already holds a seat in another account is refused in the callback BEFORE the marker is written (neutral
-  `key_unknown` outside; a `claim_refused` event and log, hashed subject; no marker, no record), and a lapse never writes a
-  first-claimant record for such a subject (`claim_subject_not_recorded`). A lost record race writes a compensating
+  `key_unknown` outside; a `claim_refused` event and log, hashed subject; no marker, no record). A lapse writes no
+  first-claimant record for a subject whose claim is DONE on another account (`claim_subject_not_recorded`, reason
+  `subject_done_elsewhere`); a subject only PENDING elsewhere is recorded. A lost record race writes a compensating
   `claim_subject_record_lost` event. `claim_subject_locked` and `claim_refused` events are capped per subject hash AND account
   (the login per-account numbers, reused); over the cap the refusal and the log line stand and no event is written.
   A lapse is NEVER blocked by the first-claimant record (round 8): audit event, floor, seat freed, marker deleted, whatever the
@@ -138,10 +139,15 @@ netlify dev
   claim voids; a subject with a tombstone never gains priority on that account again (refused neutrally and audited), even
   after it frees its other seat. If the seat lookup throws the record binds; if the lookup throws where a record would be written
   (the defence check) no record is written and the failure is retryable.
-  Remaining race, accepted (coordinator ruling 2026-12-20): the seat row is written under the OTHER account's lock, so the read
-  of "done elsewhere" is time-of-check/time-of-use. If S2's other claim is undone just after the read, S2 is still voided. That
-  only costs S2 its priority; it never shuts the account, and the tombstone makes it permanent. A subject only pending elsewhere
-  is not exposed to this (it keeps binding).
+  Race between the two reads (residual accepted by coordinator ruling 2026-12-20; narrowed in round 9): the seat row and the other account's marker are read
+  separately, outside that account's lock. A DONE marker is terminal (only `finalize` writes `done`; every delete of `claims/`
+  is of a pending marker), so a done read cannot be undone afterwards; until the operator reset exists no path undoes it. The
+  remaining window is a pending claim that lapses, or is replaced, between the two reads: "done elsewhere" therefore requires the
+  marker to be present, `done`, AND name this subject; otherwise the record binds (tests "S-1 guard"). A stale read can only
+  err toward binding.
+  Outbox consumers: a void retried after a tombstone failure emits `claim_subject_released` again (released, release_failed,
+  released), so consumers de-duplicate on (account, subject_hash, type). Outbox keys embed the type name, so within one
+  millisecond they do not sort in event order: order by the event's `at` and arrival, never by key.
   Every refusal logs its TRUE code (`claim_subject_locked`, `claim_refused`, ...); the person sees only `key_unknown`. A subject
   seated elsewhere that loses the race at the seat write gets the same neutral answer and `claim_refused` event as the pre-marker
   check. `claim_refused` and `claim_subject_locked` events share one cap, keyed by subject hash plus account.

@@ -58,9 +58,9 @@ export type RevocationEvent =
   | { type: "claim"; account: string; issuer: string; subject_hash: string; revoked_keys: string[]; at: string }
   | { type: "claim_ended"; account: string; issuer: string; subject_hash: string; reason: "estate_secrets"; started_at: string; at: string }
   | { type: "claim_subject_recorded"; account: string; issuer: string; subject_hash: string; at: string }
-  | { type: "claim_subject_released"; account: string; issuer: string; subject_hash: string; reason: "subject_has_seat"; at: string }
+  | { type: "claim_subject_released"; account: string; issuer: string; subject_hash: string; reason: "subject_done_elsewhere"; at: string }
   | { type: "claim_subject_release_failed"; account: string; issuer: string; subject_hash: string; at: string }
-  | { type: "claim_subject_not_recorded"; account: string; issuer: string; subject_hash: string; reason: "subject_has_seat" | "released" | "record_exists"; at: string }
+  | { type: "claim_subject_not_recorded"; account: string; issuer: string; subject_hash: string; reason: "subject_done_elsewhere" | "released" | "record_exists"; at: string }
   | { type: "claim_refused"; account: string; issuer: string; subject_hash: string; reason: "subject_has_seat"; at: string }
   | { type: "claim_subject_record_lost"; account: string; issuer: string; subject_hash: string; at: string }
   | { type: "claim_subject_locked"; account: string; issuer: string; subject_hash: string; at: string }
@@ -175,11 +175,11 @@ async function settleStaleRecord(userId: string, hash: string, feed: RevocationF
   if (!(await released(userId, h))) {
     if (!(await seatedElsewhere(userId, h))) return "binds";
     try {
-      await feed.emit({ type: "claim_subject_released", account: userId, issuer: rec.issuer ?? "", subject_hash: h, reason: "subject_has_seat", at: now.toISOString() });
+      await feed.emit({ type: "claim_subject_released", account: userId, issuer: rec.issuer ?? "", subject_hash: h, reason: "subject_done_elsewhere", at: now.toISOString() });
     } catch {
       return "failed";
     }
-    console.error("AUDIT claim_subject_released", JSON.stringify({ account: userId, subject_hash: h, reason: "subject_has_seat", at: now.toISOString() }));
+    console.error("AUDIT claim_subject_released", JSON.stringify({ account: userId, subject_hash: h, reason: "subject_done_elsewhere", at: now.toISOString() }));
     try {
       await store.setJSONIfNew(releasedKey(userId, h), { at: now.toISOString() });
     } catch {
@@ -252,11 +252,11 @@ async function expireIfDue(userId: string, feed: RevocationFeed, now: Date): Pro
   const store = await portalStore();
   const m = await getClaim(userId);
   if (!m || !pendingExpired(m, now)) return "ok";
-  let skipped: "subject_has_seat" | "released" | "record_exists" | null = null;
+  let skipped: "subject_done_elsewhere" | "released" | "record_exists" | null = null;
   if (!(await store.get(claimSubjectKey(userId), { type: "json" }))) {
     const ens = await ensureSubjectRecord(userId, m.issuer, m.subject_hash, feed, now);
     if (ens === "feed_failed") return "feed_failed";
-    if (ens === "has_seat") skipped = "subject_has_seat";
+    if (ens === "has_seat") skipped = "subject_done_elsewhere";
     else if (ens === "locked") skipped = (await released(userId, m.subject_hash)) ? "released" : "record_exists";
   }
   if (skipped) {
@@ -309,6 +309,7 @@ async function finalize(userId: string, issuer: string, subject: string, proofKe
   if (!first) {
     // Before anything is written: a stale record of another subject is voided now, or binds (refuse).
     const settled = await settleStaleRecord(userId, subjectHash(issuer, subject), feed, now);
+    // Defence only (review N-5): lockedAgainst (checkProof, resumeClaim) already refused a binding record under this lock with the same reads.
     if (settled === "binds") return await refuseLocked(no("claim_subject_locked"), feed, issuer, subject, now, userId);
     if (settled === "failed") return no("revocation_feed_failed");
     const ens = await ensureSubjectRecord(userId, issuer, subjectHash(issuer, subject), feed, now);
@@ -484,6 +485,7 @@ export async function completeClaim(
     // Round 8 (B-1): a stale first-claimant record is voided, or refuses the caller, BEFORE the marker is written: no path
     // writes a marker while a record of another subject still exists. If the void cannot complete, nothing is written.
     const settled = await settleStaleRecord(userId, subjectHash(issuer, subject), feed, now);
+    // Defence only (review N-5): lockedAgainst (checkProof, resumeClaim) already refused a binding record under this lock with the same reads.
     if (settled === "binds") return await refuseLocked(no("claim_subject_locked"), feed, issuer, subject, now, userId);
     if (settled === "failed") return no("revocation_feed_failed");
     const marker: ClaimMarker = { issuer, subject_hash: subjectHash(issuer, subject), status: "pending", proof_key: proof.keyHash, at: now.toISOString(), expires_at: expires.toISOString() };

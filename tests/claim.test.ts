@@ -546,7 +546,7 @@ describe("claim (I3 (b))", () => {
     expect(await getClaim(user.id)).toBeNull();
     expect(await recordOf(user.id)).toBeNull();
     expect(events.map((x) => x.type)).toEqual(["claim_subject_not_recorded", "claim_expired"]);
-    expect(events[0]).toMatchObject({ reason: "subject_has_seat", subject_hash: subjectHash(PINNED_ISSUER, SUB_B) });
+    expect(events[0]).toMatchObject({ reason: "subject_done_elsewhere", subject_hash: subjectHash(PINNED_ISSUER, SUB_B) });
     expect(logged.some((x) => x[0] === "AUDIT claim_subject_not_recorded")).toBe(true);
     expect((await checkSession(reqWith(old))).ok).toBe(false);
     expect((await claim(user, key, SUB_A)).ok).toBe(true);
@@ -659,7 +659,7 @@ describe("claim (I3 (b))", () => {
     const { out, logged } = await captureLog(() => claim(b.user, b.key, SUB_A, undefined, { emit: async (e) => void events.push(e) }));
     expect(out).toMatchObject({ ok: true });
     const rel = events.filter((e) => e.type === "claim_subject_released");
-    expect(rel).toEqual([expect.objectContaining({ account: b.user.id, reason: "subject_has_seat", subject_hash: subjectHash(PINNED_ISSUER, SUB_B) })]);
+    expect(rel).toEqual([expect.objectContaining({ account: b.user.id, reason: "subject_done_elsewhere", subject_hash: subjectHash(PINNED_ISSUER, SUB_B) })]);
     expect(JSON.stringify(events)).not.toContain(SUB_B);
     expect(logged.some((x) => x[0] === "AUDIT claim_subject_released")).toBe(true);
     expect(await (await portalStore()).get(relKey(b.user.id, SUB_B), { type: "json" })).not.toBeNull();
@@ -1093,6 +1093,22 @@ describe("claim (I3 (b))", () => {
     expect((await (await portalStore()).list({ prefix: "claim_subject_released/" })).blobs).toHaveLength(0);
     expect(events.map((e) => e.type)).toEqual(["claim_subject_locked"]);
   });
+
+  // Round 9 (review S-1): the seat row and the other account's marker are read separately, outside that account's lock. "Done
+  // elsewhere" needs BOTH a marker present AND that marker naming this subject; either guard missing would void a free subject.
+  for (const variant of ["no marker on the seat row's account", "a done marker there that names a different subject"] as const) {
+    it(`S-1 guard: the seat row names B but ${variant}: S1 is NOT done elsewhere, its record binds (no tombstone, no release event)`, async () => {
+      const { a, b } = await s1RecordOnAPendingOnB();
+      const store = (await portalStore()) as any;
+      if (variant === "no marker on the seat row's account") await store.delete(claimKey(b.user.id));
+      else await store.setJSON(claimKey(b.user.id), { issuer: PINNED_ISSUER, subject_hash: subjectHash(PINNED_ISSUER, "sub-third"), status: "done", proof_key: "x", at: "t" });
+      const events: any[] = [];
+      expect(await claim(a.user, a.key, SUB_B, undefined, { emit: async (e) => void events.push(e) })).toEqual({ ok: false, code: "claim_subject_locked" });
+      expect((await recordOf(a.user.id)).subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_A));
+      expect((await store.list({ prefix: "claim_subject_released/" })).blobs).toHaveLength(0);
+      expect(events.map((e) => e.type)).toEqual(["claim_subject_locked"]);
+    });
+  }
 
   it("F8-2: the tombstone write fails after the release event: a compensating claim_subject_release_failed event and log line, the caller is refused, nothing written for it", async () => {
     const { b } = await s2RecordedThenSeatedElsewhere();
