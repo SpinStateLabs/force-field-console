@@ -6,7 +6,7 @@
 //   get(key, {type}), setJSON(key, value), delete(key), list({prefix}).
 
 export type KV = {
-  get(key: string, opts?: { type?: "json" | "text" }): Promise<any>;
+  get(key: string, opts?: { type?: "json" | "text" | "arrayBuffer" }): Promise<any>;
   setJSON(key: string, value: any): Promise<void>;
   /**
    * Create-only write (the store's own compare-and-set, `onlyIfNew` in

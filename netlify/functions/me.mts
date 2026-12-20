@@ -2,7 +2,7 @@
 // Returns the authenticated user's profile, Declared tier limits, the billing
 // mirror (status only — never card data) and the estate summary.
 import type { Context, Config } from "@netlify/functions";
-import { readSession } from "../../src/lib/session";
+import { checkSession } from "../../src/lib/session";
 import { getUserById } from "../../src/lib/users";
 import { TIERS } from "../../src/lib/tiers";
 import { effectiveTier } from "../../src/lib/stripe";
@@ -20,8 +20,8 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     return err(405, "method_not_allowed", "Use GET for this endpoint.");
   }
 
-  const userId = await readSession(req);
-  const user = userId ? await getUserById(userId) : null;
+  const sess = await checkSession(req);
+  const user = sess.ok ? await getUserById(sess.userId) : null;
   if (!user) {
     return err(401, "unauthenticated", "Sign in to access this endpoint.");
   }
@@ -32,6 +32,7 @@ export default async (req: Request, _context: Context): Promise<Response> => {
   return new Response(
     JSON.stringify({
       email: user.email,
+      csrf_token: sess.ok ? sess.record.csrf : null,
       tier: usable,
       tier_label: tier.label,
       created_at: user.created_at,
