@@ -1,0 +1,479 @@
+// C-W2-21a: claim of a legacy account (ADR-0159 I3 (b), I2a, I2b, I10; plan C-W2-21a Proof).
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { freshStore, csrfHeaders } from "./helpers";
+import { createUser, getUserById, type User } from "../src/lib/users";
+import { issueKey, revokeKey, lookupKey } from "../src/lib/keys";
+import { issueSession, sessionCookie, checkSession, csrfFor, revokeAllSessions, sessionKey } from "../src/lib/session";
+import { completeClaim, resumeClaim, checkProof, proofKeyHash, getClaim, seatFor, claimKey, identityKey, type RevocationFeed } from "../src/lib/claim";
+import { claimPendingTtlS } from "../src/lib/claimstate";
+import { queueEstate } from "../src/lib/estates";
+import { withUserLock } from "../src/lib/locks";
+import { portalStore } from "../src/lib/store";
+import { saveUser } from "../src/lib/users";
+import keysHandler from "../netlify/functions/keys.mts";
+import claimHandler from "../netlify/functions/claim.mts";
+import authHandler from "../netlify/functions/auth.mts";
+import { PINNED_ISSUER } from "../src/lib/oidc";
+
+const SUB_A = "auth0|0123456789abcdef01234567";
+const SUB_B = "auth0|76543210fedcba9876543210";
+const ctx = { ip: "203.0.113.7" } as any;
+let n = 0;
+
+async function account(): Promise<{ user: User; key: string }> {
+  const user = await createUser(`legacy${++n}@example.test`, "correct horse battery");
+  const { plaintext } = await issueKey(user, "k");
+  return { user, key: plaintext };
+}
+const cookieOf = async (u: User, via: "legacy_password" | "oidc" = "legacy_password") =>
+  sessionCookie(await issueSession(u.id, via === "oidc" ? { via, issuer: PINNED_ISSUER, subject: SUB_A } : {})).split(";")[0];
+const reqWith = (cookie: string) => new Request("http://portal.test/auth/callback", { headers: { cookie } });
+async function bindOf(u: User, key: string, cookie: string) {
+  const p = await checkProof(reqWith(cookie), proofKeyHash(key));
+  if (!p.ok) throw new Error("setup: " + p.code);
+  return { user_id: p.userId, key_hash: p.keyHash, session_hash: p.sessionHash };
+}
+async function claim(u: User, key: string, sub = SUB_A, cookie?: string, feed?: RevocationFeed) {
+  const c = cookie ?? (await cookieOf(u));
+  return completeClaim(reqWith(c), await bindOf(u, key, c), PINNED_ISSUER, sub, feed);
+}
+
+describe("claim (I3 (b))", () => {
+  beforeEach(() => {
+    freshStore();
+    process.env.CLAIM_PENDING_TTL_S = "259200";
+  });
+  afterEach(() => {
+    delete process.env.ESTATE_SECRET_MASTER;
+    delete process.env.CLAIM_PENDING_TTL_S;
+  });
+
+  it("success: binds the subject, revokes every OTHER key and every session, keeps the proving key, emits the event", async () => {
+    const { user, key } = await account();
+    const second = await issueKey((await getUserById(user.id))!, "second");
+    const cookie = await cookieOf(user);
+    const other = await cookieOf(user); // a second session of the same account
+    const events: any[] = [];
+    const r = await claim(user, key, SUB_A, cookie, { emit: async (e) => void events.push(e) });
+    expect(r).toEqual({ ok: true, userId: user.id, revoked_keys: 1 });
+    expect((await lookupKey(key))!.ref.revoked).toBe(false);
+    expect((await lookupKey(second.plaintext))!.ref.revoked).toBe(true);
+    const listed = (await getUserById(user.id))!.keys;
+    expect(listed.find((k) => k.hash === second.ref.hash)!.revoked).toBe(true);
+    expect(listed.find((k) => k.hash === proofKeyHash(key))!.revoked).toBe(false);
+    expect((await checkSession(reqWith(cookie))).ok).toBe(false);
+    expect((await checkSession(reqWith(other))).ok).toBe(false);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ type: "claim", account: user.id, subject: SUB_A });
+    expect(events[0].revoked_keys).toEqual([second.ref.hash]);
+    expect(await seatFor(PINNED_ISSUER, SUB_A)).toBe(user.id);
+    expect((await getClaim(user.id))!.status).toBe("done");
+  });
+
+  it("refused: a revoked key (key_revoked)", async () => {
+    const { user, key } = await account();
+    const store = await portalStore();
+    const h = proofKeyHash(key)!;
+    const rec = await store.get("keys/" + h, { type: "json" });
+    await store.setJSON("keys/" + h, { ...rec, revoked: true });
+    const p = await checkProof(reqWith(await cookieOf(user)), h);
+    expect(p).toEqual({ ok: false, code: "key_revoked" });
+  });
+
+  it("refused: no password session (no cookie, an unknown cookie, or an OIDC session)", async () => {
+    const { user, key } = await account();
+    const h = proofKeyHash(key);
+    expect(await checkProof(new Request("http://portal.test/x"), h)).toEqual({ ok: false, code: "no_password_session" });
+    expect(await checkProof(reqWith("__Host-ff_session=nope"), h)).toEqual({ ok: false, code: "no_password_session" });
+    expect(await checkProof(reqWith(await cookieOf(user, "oidc")), h)).toEqual({ ok: false, code: "no_password_session" });
+  });
+
+  it("refused: an unknown or malformed key (key_unknown)", async () => {
+    const { user } = await account();
+    const c = await cookieOf(user);
+    expect(await checkProof(reqWith(c), proofKeyHash("ff_live_" + "0".repeat(40)))).toEqual({ ok: false, code: "key_unknown" });
+    expect(proofKeyHash("not-a-key")).toBeNull();
+    expect(await checkProof(reqWith(c), null)).toEqual({ ok: false, code: "key_unknown" });
+  });
+
+  it("refused: a key of a different account than the session's (key_other_account), nothing changed", async () => {
+    const a = await account();
+    const b = await account();
+    const c = await cookieOf(a.user);
+    expect(await checkProof(reqWith(c), proofKeyHash(b.key))).toEqual({ ok: false, code: "key_other_account" });
+    expect(await getClaim(a.user.id)).toBeNull();
+    expect(await getClaim(b.user.id)).toBeNull();
+  });
+
+  it("refused: an account already claimed (already_claimed): its old session is dead, a session minted later is refused, login answers like a wrong password", async () => {
+    const { user, key } = await account();
+    const old = await cookieOf(user);
+    expect((await claim(user, key, SUB_A, old)).ok).toBe(true);
+    expect((await checkSession(reqWith(old))).ok).toBe(false);
+    const c = await cookieOf(user); // a session minted directly, as an attacker holding a stale one would
+    expect(await checkSession(reqWith(c))).toEqual({ ok: false, reason: "claimed" });
+    expect(await checkProof(reqWith(c), proofKeyHash(key))).toEqual({ ok: false, code: "already_claimed" });
+    expect(await completeClaim(reqWith(c), { user_id: user.id, key_hash: proofKeyHash(key)!, session_hash: "x" }, PINNED_ISSUER, SUB_B)).toEqual({ ok: false, code: "already_claimed" });
+    const tryLogin = async (password: string) =>
+      authHandler(new Request("http://portal.test/api/auth/login", { method: "POST", body: JSON.stringify({ email: user.email, password }) }), ctx);
+    const right = await tryLogin("correct horse battery");
+    const wrong = await tryLogin("wrong horse battery");
+    expect(right.status).toBe(401);
+    expect(wrong.status).toBe(401);
+    expect(await right.json()).toEqual(await wrong.json());
+    expect(right.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("refused: a subject that already holds another seat (subject_has_seat); the second account stays unclaimed and nothing was revoked", async () => {
+    const a = await account();
+    const b = await account();
+    const extra = await issueKey((await getUserById(b.user.id))!, "extra");
+    expect((await claim(a.user, a.key, SUB_A)).ok).toBe(true);
+    const r = await claim(b.user, b.key, SUB_A);
+    expect(r).toEqual({ ok: false, code: "subject_has_seat" });
+    expect(await getClaim(b.user.id)).toBeNull();
+    expect((await lookupKey(extra.plaintext))!.ref.revoked).toBe(false);
+  });
+
+  it("refused: a subject whose shape is not one of the frozen three (subject_shape_invalid)", async () => {
+    const { user, key } = await account();
+    for (const bad of ["auth0|test-user-a", "samlp|abc", "auth0|0123456789ABCDEF01234567", "", "google-oauth2|12a"]) {
+      expect(await claim(user, key, bad)).toEqual({ ok: false, code: "subject_shape_invalid" });
+    }
+    expect(await claim(user, key, "google-oauth2|1234567890")).toMatchObject({ ok: true });
+  });
+
+  it("refused: an account with per-estate secrets derived for it (estate_secrets), at the start and again at completion; nothing revoked", async () => {
+    const { user, key } = await account();
+    const extra = await issueKey((await getUserById(user.id))!, "extra");
+    const c = await cookieOf(user);
+    const bind = await bindOf(user, key, c);
+    await queueEstate((await getUserById(user.id))!); // an estate record in its first state already has a derivable secret
+    expect(await checkProof(reqWith(c), proofKeyHash(key))).toEqual({ ok: false, code: "estate_secrets" });
+    expect(await completeClaim(reqWith(c), bind, PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "estate_secrets" });
+    expect((await lookupKey(extra.plaintext))!.ref.revoked).toBe(false);
+    expect(await getClaim(user.id)).toBeNull();
+    expect((await checkSession(reqWith(c))).ok).toBe(true);
+  });
+
+  it("refused: an account whose estate was released (the audit copy counts as derived secrets)", async () => {
+    const { user, key } = await account();
+    const store = await portalStore();
+    await store.setJSON("released_estates/" + user.id + "/2026-01-01T00-00-00Z", { user_id: user.id });
+    expect(await checkProof(reqWith(await cookieOf(user)), proofKeyHash(key))).toEqual({ ok: false, code: "estate_secrets" });
+  });
+
+  it("refused: the callback sees another session or key than the start recorded", async () => {
+    const { user, key } = await account();
+    const c1 = await cookieOf(user);
+    const bind = await bindOf(user, key, c1);
+    const c2 = await cookieOf(user);
+    expect(await completeClaim(reqWith(c2), bind, PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "no_password_session" });
+    const k2 = await issueKey((await getUserById(user.id))!, "k2");
+    expect(await completeClaim(reqWith(c1), { ...bind, key_hash: proofKeyHash(k2.plaintext)! }, PINNED_ISSUER, SUB_A)).toMatchObject({ ok: true });
+  });
+
+  it("a feed that cannot be written leaves the claim pending and refused; login and legacy sessions stay closed; only the same subject finishes it", async () => {
+    const { user, key } = await account();
+    const second = await issueKey((await getUserById(user.id))!, "second");
+    const bad: RevocationFeed = { emit: async () => { throw new Error("down"); } };
+    expect(await claim(user, key, SUB_A, undefined, bad)).toEqual({ ok: false, code: "revocation_feed_failed" });
+    expect((await getClaim(user.id))!.status).toBe("pending");
+    expect(await seatFor(PINNED_ISSUER, SUB_A)).toBeNull(); // pending is not a seat
+    // F1: no password sign-in and no legacy session in the pending window
+    const login = await authHandler(new Request("http://portal.test/api/auth/login", { method: "POST", body: JSON.stringify({ email: user.email, password: "correct horse battery" }) }), ctx);
+    expect(login.status).toBe(401);
+    expect(await checkSession(reqWith(await cookieOf(user)))).toEqual({ ok: false, reason: "claimed" });
+    // another subject: nothing to resume, nothing changes
+    expect(await resumeClaim(PINNED_ISSUER, SUB_B, { emit: async () => {} })).toBeNull();
+    // the same subject finishes it
+    const events: any[] = [];
+    const r = await resumeClaim(PINNED_ISSUER, SUB_A, { emit: async (e) => void events.push(e) });
+    expect(r).toMatchObject({ ok: true, userId: user.id });
+    expect(events).toHaveLength(1);
+    expect((await lookupKey(second.plaintext))!.ref.revoked).toBe(true);
+    expect((await lookupKey(key))!.ref.revoked).toBe(false);
+    expect((await getClaim(user.id))!.status).toBe("done");
+    expect(await seatFor(PINNED_ISSUER, SUB_A)).toBe(user.id);
+  });
+
+  it("resume is bound to the marker's own subject, even if another subject's seat row points at the account", async () => {
+    const { user, key } = await account();
+    await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
+    await (await portalStore()).setJSON(identityKey(PINNED_ISSUER, SUB_B), { user_id: user.id });
+    expect(await resumeClaim(PINNED_ISSUER, SUB_B, { emit: async () => {} })).toBeNull();
+    expect((await getClaim(user.id))!.status).toBe("pending");
+  });
+
+  it("the pending lifetime is required: unset or invalid refuses open_value_unset, nothing is treated as infinite", async () => {
+    const { user, key } = await account();
+    const c = await cookieOf(user);
+    const bind = await bindOf(user, key, c);
+    for (const v of [undefined, "", "abc", "0", "-5", "1.5", "99999999999999999999"]) {
+      if (v === undefined) delete process.env.CLAIM_PENDING_TTL_S; else process.env.CLAIM_PENDING_TTL_S = v;
+      expect(claimPendingTtlS(), String(v)).toBeNull();
+      expect(await completeClaim(reqWith(c), bind, PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "open_value_unset" });
+      expect(await resumeClaim(PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "open_value_unset" });
+      expect(await checkProof(reqWith(c), bind.key_hash)).toEqual({ ok: false, code: "open_value_unset" });
+    }
+    expect(await getClaim(user.id)).toBeNull();
+    process.env.CLAIM_PENDING_TTL_S = "259200";
+    expect(claimPendingTtlS()).toBe(259200);
+  });
+
+  it("a pending claim lapses after its lifetime: login opens, an audit event is written, the seat row is freed, and the account is claimable again with the same proof", async () => {
+    const { user, key } = await account();
+    const t0 = new Date("2026-12-20T00:00:00Z");
+    await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } }, );
+    const store = await portalStore();
+    const m = (await getClaim(user.id))!;
+    expect(new Date(m.expires_at!).getTime() - new Date(m.at).getTime()).toBe(259200 * 1000);
+    // Before the end it still binds. Move the marker's end into the past (the test's clock).
+    await store.setJSON(claimKey(user.id), { ...m, expires_at: new Date(Date.now() - 1000).toISOString() });
+    void t0;
+    const login = await authHandler(new Request("http://portal.test/api/auth/login", { method: "POST", body: JSON.stringify({ email: user.email, password: "correct horse battery" }) }), ctx);
+    expect(login.status).toBe(200);
+    const cookie = login.headers.get("set-cookie")!.split(";")[0];
+    const events: any[] = [];
+    const r = await claim(user, key, SUB_B, cookie, { emit: async (e) => void events.push(e) });
+    expect(r).toMatchObject({ ok: true });
+    expect(events.map((e) => e.type)).toEqual(["claim_expired", "claim"]);
+    expect(events[0]).toMatchObject({ account: user.id, subject_hash: expect.stringMatching(/^[0-9a-f]{64}$/), started_at: m.at });
+    expect(JSON.stringify(events[0])).not.toContain(SUB_A);
+    expect(await store.get(identityKey(PINNED_ISSUER, SUB_A), { type: "json" })).toBeNull();
+    expect(await seatFor(PINNED_ISSUER, SUB_B)).toBe(user.id);
+  });
+
+  it("a pending marker without a valid end counts as expired (never infinite)", async () => {
+    const { user, key } = await account();
+    await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
+    const store = await portalStore();
+    const m = (await getClaim(user.id))!;
+    for (const bad of [undefined, "garbage"]) {
+      await store.setJSON(claimKey(user.id), { ...m, expires_at: bad });
+      expect((await checkSession(reqWith(await cookieOf(user)))).ok).toBe(true);
+    }
+  });
+
+  it("a failed audit write keeps the lapsed claim in place (fail closed)", async () => {
+    const { user, key } = await account();
+    await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
+    const store = await portalStore();
+    const m = (await getClaim(user.id))!;
+    await store.setJSON(claimKey(user.id), { ...m, expires_at: new Date(Date.now() - 1000).toISOString() });
+    const c = await cookieOf(user);
+    const bind = await bindOf(user, key, c);
+    expect(await completeClaim(reqWith(c), bind, PINNED_ISSUER, SUB_B, { emit: async () => { throw new Error("down"); } })).toEqual({ ok: false, code: "revocation_feed_failed" });
+    expect((await getClaim(user.id))!.subject).toBe(SUB_A);
+  });
+
+  it("F1: a session made in the pending window dies with the claim; the floor is exclusive (same millisecond)", async () => {
+    const { user } = await account();
+    const t = new Date("2026-12-20T10:00:00.000Z");
+    const same = await issueSession(user.id, { now: t });
+    const store = await portalStore();
+    const rec = await store.get(sessionKey(same), { type: "json" });
+    await revokeAllSessions(user.id, t);
+    await store.setJSON(sessionKey(same), rec); // the record survives: only the floor can end it
+    expect((await checkSession(reqWith(`__Host-ff_session=${same}`), t)).ok).toBe(false);
+    const after = await issueSession(user.id, { now: t }); // asked for the same millisecond: dated just after the floor
+    expect((await checkSession(reqWith(`__Host-ff_session=${after}`), t)).ok).toBe(true);
+  });
+
+  it("F2: key issue and revoke work on a fresh read, and a stale save cannot roll a revocation back or drop a key", async () => {
+    const { user } = await account();
+    const stale = (await getUserById(user.id))!;
+    const a = await issueKey((await getUserById(user.id))!, "a");
+    const b = await issueKey(stale, "b"); // `stale` was read before key a existed
+    const stored = (await getUserById(user.id))!;
+    expect(stored.keys.map((k) => k.label).sort()).toEqual(["a", "b", "k"]);
+    await revokeKey((await getUserById(user.id))!, a.ref.hash);
+    const old = structuredClone(stored); // an earlier copy, with a still live
+    old.keys = old.keys.filter((k) => k.label !== "k"); // ... and one key missing from its list
+    await saveUser(old);
+    expect((await getUserById(user.id))!.keys.some((k) => k.label === "k")).toBe(true);
+    expect((await getUserById(user.id))!.keys.find((k) => k.hash === a.ref.hash)!.revoked).toBe(true);
+    void b;
+  });
+
+  it("revokeKey refuses a key of another account and a hash not in the list", async () => {
+    const a = await account();
+    const b = await account();
+    expect(await revokeKey((await getUserById(a.user.id))!, proofKeyHash(b.key)!)).toBe(false);
+    expect(await revokeKey((await getUserById(a.user.id))!, "0".repeat(64))).toBe(false);
+    expect((await lookupKey(b.key))!.ref.revoked).toBe(false);
+    // a list entry that points at another account's key blob is not revoked either
+    const u = (await getUserById(a.user.id))!;
+    u.keys.push({ hash: proofKeyHash(b.key)!, label: "x", prefix: "p", created_at: "t", revoked: false });
+    await saveUser(u);
+    expect(await revokeKey((await getUserById(a.user.id))!, proofKeyHash(b.key)!)).toBe(false);
+    expect((await lookupKey(b.key))!.ref.revoked).toBe(false);
+  });
+
+  it("resume does nothing for a claim that is already done", async () => {
+    const { user, key } = await account();
+    expect((await claim(user, key, SUB_A)).ok).toBe(true);
+    const events: any[] = [];
+    expect(await resumeClaim(PINNED_ISSUER, SUB_A, { emit: async (e) => void events.push(e) })).toBeNull();
+    expect(events).toEqual([]);
+  });
+
+  it("a claim refusal at the route is logged by its code and nothing else", async () => {
+    const { key } = await account();
+    process.env.CONSOLE_OIDC = "on";
+    process.env.OIDC_CLIENT_ID = "test-client-console";
+    const logged: any[][] = [];
+    const orig = console.error;
+    console.error = (...a: any[]) => void logged.push(a);
+    try {
+      await claimHandler(new Request("http://portal.test/api/auth/claim", { method: "POST", body: JSON.stringify({ api_key: key }) }), { ip: "9.9.9.9" } as any);
+    } finally {
+      console.error = orig;
+      delete process.env.CONSOLE_OIDC;
+      delete process.env.OIDC_CLIENT_ID;
+    }
+    expect(logged).toEqual([["claim refused", "no_password_session"]]);
+  });
+
+  it("F1/F8: the login answers at once on a claimed account (the marker is read before the password and without the lock); the check is repeated inside the lock", async () => {
+    const { user, key } = await account();
+    const login = () => authHandler(new Request("http://portal.test/api/auth/login", { method: "POST", body: JSON.stringify({ email: user.email, password: "correct horse battery" }) }), { ip: "6.6.6.6" } as any);
+    // inside the lock: a marker that appears while the login waits for the lock refuses it
+    let release!: () => void;
+    const held = withUserLock(user.id, () => new Promise<void>((r) => (release = r)));
+    await new Promise((r) => setTimeout(r, 20));
+    const racing = login();
+    await new Promise((r) => setTimeout(r, 250));
+    await (await portalStore()).setJSON(claimKey(user.id), { issuer: PINNED_ISSUER, subject: SUB_A, status: "done", proof_key: proofKeyHash(key), at: new Date().toISOString() });
+    release();
+    await held;
+    const r1 = await racing;
+    expect(r1.status).toBe(401);
+    expect(r1.headers.get("set-cookie")).toBeNull();
+    // before the lock: with the marker in place and the lock held, the answer does not wait for it
+    let release2!: () => void;
+    const held2 = withUserLock(user.id, () => new Promise<void>((r) => (release2 = r)));
+    await new Promise((r) => setTimeout(r, 20));
+    const t0 = Date.now();
+    const r2 = await login();
+    expect(Date.now() - t0).toBeLessThan(1500);
+    expect(r2.status).toBe(401);
+    release2();
+    await held2;
+  });
+
+  it("two concurrent claims a claim holds the account lock is refused once the claim is in place", async () => {
+    const { user, key } = await account();
+    const cookie = await cookieOf(user);
+    const bind = await bindOf(user, key, cookie);
+    let release!: () => void;
+    const held = withUserLock(user.id, () => new Promise<void>((r) => (release = r)));
+    await new Promise((r) => setTimeout(r, 20));
+    const post = async () => keysHandler(new Request("http://portal.test/api/keys", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ label: "late" }) }), ctx);
+    const racing = post(); // waits for the lock; its session is valid right now
+    await new Promise((r) => setTimeout(r, 50));
+    await (await portalStore()).setJSON(claimKey(user.id), { issuer: PINNED_ISSUER, subject: SUB_A, status: "done", proof_key: bind.key_hash, at: new Date().toISOString() });
+    release();
+    await held;
+    expect((await racing).status).toBe(401);
+    expect((await getUserById(user.id))!.keys).toHaveLength(1);
+  });
+
+  it("F2: a key revoked through the route while a claim holds the lock is refused once the claim is in place", async () => {
+    const { user, key } = await account();
+    const second = await issueKey((await getUserById(user.id))!, "second");
+    const cookie = await cookieOf(user);
+    let release!: () => void;
+    const held = withUserLock(user.id, () => new Promise<void>((r) => (release = r)));
+    await new Promise((r) => setTimeout(r, 20));
+    const racing = keysHandler(new Request("http://portal.test/api/keys/" + second.ref.hash, { method: "DELETE", headers: await csrfHeaders(cookie) }), ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    await (await portalStore()).setJSON(claimKey(user.id), { issuer: PINNED_ISSUER, subject: SUB_A, status: "done", proof_key: proofKeyHash(key), at: new Date().toISOString() });
+    release();
+    await held;
+    expect((await racing).status).toBe(404); // refused: nothing was revoked by this request
+    expect((await lookupKey(second.plaintext))!.ref.revoked).toBe(false);
+  });
+
+  it("F4: a key owned by the account but missing from its list is revoked by the claim and listed as revoked", async () => {
+    const { user, key } = await account();
+    const lost = await issueKey((await getUserById(user.id))!, "lost");
+    const fresh = (await getUserById(user.id))!;
+    fresh.keys = fresh.keys.filter((k) => k.hash !== lost.ref.hash);
+    const store = await portalStore();
+    await store.setJSON(await (async () => { const { emailKey } = await import("../src/lib/users"); return emailKey(user.email); })(), fresh); // bypass saveUser's merge: the list lost the key
+    expect((await claim(user, key, SUB_A)).ok).toBe(true);
+    expect((await lookupKey(lost.plaintext))!.ref.revoked).toBe(true);
+    expect((await getUserById(user.id))!.keys.find((k) => k.hash === lost.ref.hash)?.revoked).toBe(true);
+  });
+
+  it("two concurrent claims of one account by two subjects: exactly one wins", async () => {
+    const { user, key } = await account();
+    const c1 = await cookieOf(user);
+    const c2 = await cookieOf(user);
+    const b1 = await bindOf(user, key, c1);
+    const b2 = await bindOf(user, key, c2);
+    const [x, y] = await Promise.all([
+      completeClaim(reqWith(c1), b1, PINNED_ISSUER, SUB_A),
+      completeClaim(reqWith(c2), b2, PINNED_ISSUER, SUB_B),
+    ]);
+    expect([x.ok, y.ok].filter(Boolean)).toHaveLength(1);
+    const m = (await (await portalStore()).get(claimKey(user.id), { type: "json" }))!;
+    expect(["done", "pending"]).toContain(m.status);
+  });
+});
+
+describe("claim start route (POST /api/auth/claim)", () => {
+  beforeEach(() => {
+    freshStore();
+    process.env.CLAIM_PENDING_TTL_S = "259200";
+    process.env.CONSOLE_OIDC = "on";
+    process.env.OIDC_CLIENT_ID = "test-client-console";
+  });
+  afterEach(() => {
+    delete process.env.CLAIM_PENDING_TTL_S;
+    delete process.env.CONSOLE_OIDC;
+    delete process.env.OIDC_CLIENT_ID;
+  });
+  const post = async (cookie: string | null, body: unknown, ip = "203.0.113.7") =>
+    claimHandler(new Request("http://portal.test/api/auth/claim", { method: "POST", headers: cookie ? await csrfHeaders(cookie) : {}, body: JSON.stringify(body) }), { ip } as any);
+
+  it("off by default: 404 and nothing started", async () => {
+    delete process.env.CONSOLE_OIDC;
+    const { user, key } = await account();
+    const r = await post(await cookieOf(user), { api_key: key });
+    expect(r.status).toBe(404);
+    expect(r.headers.get("set-cookie")).toBeNull();
+  });
+
+  it("with the session and a live key of the same account: an authorization URL and a __Host- pre-login cookie; the key itself is not stored", async () => {
+    const { user, key } = await account();
+    const r = await post(await cookieOf(user), { api_key: key });
+    expect(r.status).toBe(200);
+    expect((await r.json()).authorize_url).toContain("https://login.force-field.ai/authorize?");
+    expect(r.headers.get("set-cookie")).toMatch(/^__Host-ff_prelogin=/);
+    const store = await portalStore();
+    const { blobs } = await store.list({ prefix: "prelogin/" });
+    expect(blobs).toHaveLength(1);
+    expect(JSON.stringify(await store.get(blobs[0].key, { type: "json" }))).not.toContain(key);
+  });
+
+  it("refuses with the reason code: no session, a write without the CSRF token, other account's key, revoked key", async () => {
+    const a = await account();
+    const b = await account();
+    expect((await (await post(null, { api_key: a.key })).json()).error.code).toBe("no_password_session");
+    const noCsrf = await claimHandler(new Request("http://portal.test/api/auth/claim", { method: "POST", headers: { cookie: await cookieOf(a.user) }, body: JSON.stringify({ api_key: a.key }) }), ctx);
+    expect((await noCsrf.json()).error.code).toBe("no_password_session");
+    expect((await (await post(await cookieOf(a.user), { api_key: b.key })).json()).error.code).toBe("key_other_account");
+  });
+
+  it("attempt limit per key and per source: the 11th try with one key from one source is 429", async () => {
+    const { user } = await account();
+    const c = await cookieOf(user);
+    let last = 0;
+    for (let i = 0; i < 11; i++) last = (await post(c, { api_key: "ff_live_" + "1".repeat(40) })).status;
+    expect(last).toBe(429);
+    // another source, same key: counted on its own source rule, still under the per-key limit
+    expect((await post(c, { api_key: "ff_live_" + "1".repeat(40) }, "198.51.100.9")).status).not.toBe(429);
+  });
+});

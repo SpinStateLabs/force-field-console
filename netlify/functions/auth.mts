@@ -1,9 +1,13 @@
 // auth.mts — Force-Field Console v0.1.0
-// Registration, login, logout. Session is an HS256 JWT in the ff_session cookie.
+// Registration, login, logout. Session is a server-side record behind the __Host-ff_session cookie (src/lib/session.ts).
+// These two password routes are the ONLY ones that read a password (tests/password-route-guard.test.ts); login is, from
+// C-W2-21a, claim proof only for the legacy window (ADR-0159 I3 (b), I12).
 // Never log emails, passwords, or tokens.
 import type { Context, Config } from "@netlify/functions";
-import { createUser, verifyUser, BadEmail, WeakPassword, EmailTaken } from "../../src/lib/users";
-import { issueSession, sessionCookie, clearSessionCookie } from "../../src/lib/session";
+import { createUser, verifyUser, getUserByEmail, BadEmail, WeakPassword, EmailTaken } from "../../src/lib/users";
+import { issueSession, sessionCookie, clearSessionCookie, revokeSession, csrfFor, checkSession } from "../../src/lib/session";
+import { activeClaim } from "../../src/lib/claimstate";
+import { withUserLock } from "../../src/lib/locks";
 import { effectiveTier } from "../../src/lib/stripe";
 import { takeAttempt } from "../../src/lib/authlimit";
 import { env } from "../../src/lib/store";
@@ -28,6 +32,11 @@ export default async (req: Request, context: Context): Promise<Response> => {
   }
 
   if (pathname === "/api/auth/logout") {
+    // Server-side end of the session (the record is deleted), then the cookie is cleared. A live session needs its CSRF
+    // token (a cross-site page must not log a person out); no session at all just clears the cookie.
+    const c = await checkSession(req);
+    if (!c.ok && c.reason === "csrf") return err(403, "csrf", "Missing or wrong CSRF token.");
+    if (c.ok) await revokeSession(c.sid);
     return new Response(null, {
       status: 204,
       headers: { "set-cookie": clearSessionCookie() },
@@ -64,7 +73,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
     try {
       const user = await createUser(email, password);
       const token = await issueSession(user.id);
-      return json(201, { email: user.email, tier: user.tier }, { "set-cookie": sessionCookie(token) });
+      return json(201, { email: user.email, tier: user.tier, csrf_token: await csrfFor(token) }, { "set-cookie": sessionCookie(token) });
     } catch (e) {
       if (e instanceof BadEmail) {
         return err(400, "bad_email", "That does not look like a valid email address.");
@@ -80,12 +89,24 @@ export default async (req: Request, context: Context): Promise<Response> => {
   }
 
   if (pathname === "/api/auth/login") {
+    // ADR-0159 I3, F8: an account with an active claim (pending or done) has no password sign-in left. The marker is
+    // checked BEFORE the password, and the answer is the one a wrong password gets, so it tells nothing.
+    const stored = await getUserByEmail(email);
+    if (stored && (await activeClaim(stored.id))) {
+      await verifyUser(email, password); // same work as a real attempt
+      return err(401, "invalid_credentials", "Email or password is incorrect.");
+    }
     const user = await verifyUser(email, password);
     if (!user) {
       return err(401, "invalid_credentials", "Email or password is incorrect.");
     }
-    const token = await issueSession(user.id);
-    return json(200, { email: user.email, tier: effectiveTier(user) }, { "set-cookie": sessionCookie(token) });
+    const token = await withUserLock(user.id, async () => {
+      // Re-checked inside the account lock: a claim that started meanwhile ends legacy sign-in (fix round F1).
+      if (await activeClaim(user.id)) return null;
+      return issueSession(user.id);
+    });
+    if (!token) return err(401, "invalid_credentials", "Email or password is incorrect.");
+    return json(200, { email: user.email, tier: effectiveTier(user), csrf_token: await csrfFor(token) }, { "set-cookie": sessionCookie(token) });
   }
 
   return err(404, "not_found", "Unknown auth endpoint.");

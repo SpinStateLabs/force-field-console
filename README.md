@@ -56,7 +56,13 @@ netlify dev
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `SESSION_SECRET` | Yes | HMAC secret for HS256 session JWTs. Auth endpoints fail without it. |
+| `SESSION_SECRET` | Yes | HMAC key of the attempt counters (`src/lib/authlimit.ts`). Sessions are server-side records and no longer use it. Auth endpoints fail without it. |
+| `CONSOLE_OIDC` | No (default off) | Only the exact value `on` mounts the OIDC client (`/auth/start`, `/auth/callback`) and the claim start (`/api/auth/claim`); anything else answers 404 and the legacy login works as before. |
+| `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | With `CONSOLE_OIDC=on` | The `ff-console` client of the account plane's tenant (`infra/auth0/clients.yaml`), `client_secret_post`. Set by name in Netlify; never committed. |
+| `OIDC_REDIRECT_URI` | No | Must equal `https://ops-console.force-field.ai/auth/callback`; any other value refuses to start. |
+| `CLAIM_PENDING_TTL_S` | With `CONSOLE_OIDC=on` | Lifetime of a pending claim, whole seconds. REQUIRED: unset or invalid refuses claims (`open_value_unset`). `[placeholder]` for Don; proposed 259200. |
+| `OIDC_TOKEN_TIMEOUT_MS` | No | Timeout of the token exchange; `[placeholder]` default 10000. |
+| `OIDC_IAT_SKEW_S` | No (default 0) | How far an ID token's `iat` may be ahead of the clock (open value `IAT_SKEW_S` of `specs/handoff-protocol.md`). |
 | `STRIPE_SECRET_KEY` | For billing | Stripe secret key. Billing is configured only when all four `STRIPE_*` variables are set. |
 | `STRIPE_WEBHOOK_SECRET` | For billing | Signing secret of the `/api/billing/webhook` endpoint (`whsec_…`). |
 | `STRIPE_PRICE_OPERATOR` | For billing | Stripe Price id billed for Operator. |
@@ -70,6 +76,34 @@ netlify dev
 | `FLY_REGION` | No | Region for new estates (default `yyz`). |
 | `FLY_ESTATE_MEMORY_MB` | No | Machine memory (default 2048; the thirteen services need it). |
 | `URL` | Set by Netlify | Used for the Stripe success/cancel/return URLs; falls back to the request origin. |
+
+## Sign-in and claim (C-W2-21a; ADR-0159 I3, I8, I9, I10)
+
+- The Console is an OIDC client of `https://login.force-field.ai/` (authorization code, PKCE S256, state in a
+  `__Host-ff_prelogin` cookie, nonce, exact issuer, audience = our client id, RS256 only; `src/lib/oidc.ts`).
+  Behind `CONSOLE_OIDC`, default off. Only `(issuer, subject)` is taken; the subject must be one of the three frozen
+  shapes (`infra/auth0/ISSUER.md`). Organisation and seat from the account plane are not read yet (owed, below).
+- **Claim** of a legacy account (`POST /api/auth/claim`, then the callback): needs a live legacy password session AND
+  a live `ff_live_` key of the SAME account in one flow. Under the account's lock it writes the claim marker
+  (`pending`), binds the account to the subject, ends EVERY session of the account (a session floor plus the records),
+  revokes EVERY key record owned by the account (by the owner field of each `keys/*` record, from a fresh read, not
+  only the list on the user record) except the proving key, writes a revocation event to a local outbox, and only then
+  marks the claim `done`. From the moment the marker exists (pending or done) the account has no password sign-in
+  (login answers 401, the same as a wrong password) and no legacy session is honoured. Key issue and revoke take the
+  same lock.
+- A claim cut short (for example the feed cannot be written) stays `pending`; the SAME subject finishes it by signing in
+  again (`/auth/start`). It lapses after `CLAIM_PENDING_TTL_S` with a `claim_expired` audit event, frees the subject's
+  seat row, and the account can then be claimed again with the same proof as a first claim. The value is required: unset
+  or invalid refuses every claim step with `open_value_unset` (coordinator ruling 2026-12-20 proposes 259200 s, 72 h;
+  `[placeholder]` for Don).
+- Refusal reason codes: `no_password_session`, `key_unknown`, `key_revoked`, `key_other_account`, `already_claimed`,
+  `subject_has_seat`, `subject_shape_invalid`, `estate_secrets`, `too_many_attempts`, `revocation_feed_failed`,
+  `open_value_unset`; each is logged by code, nothing else. An account with per-estate secrets derived for it (any
+  estate record, or a released-estate copy) is refused and stays on the legacy login until C-W2-21b.
+- The password login stays, as claim proof only; it is not closed here (C-W6-37..39). Only `auth.mts` reads a
+  password (`tests/password-route-guard.test.ts`).
+- Counts before the change: `npx vite-node scripts/legacy-counts.ts` (read-only, counts only, no personal data); the
+  deployer runs it against the live store.
 
 ## Deploy (Netlify)
 
@@ -350,8 +384,13 @@ verified, not what a mature SaaS would do.
   if the tick is not running (previews, a paused site) they lapse and the gateway's own calls
   are refused until the next tick.
 - **No email verification.** Any address matching a basic format check can register.
-- **Sessions are not server-revocable.** Session JWTs are stateless; logout clears the
-  cookie but an already-issued token remains valid until its 7-day expiry.
+- **Sessions are server-side and revocable** (C-W2-21a). The `__Host-ff_session` cookie holds an opaque id; the
+  store holds its hash, a CSRF token and a 7-day expiry. Logout deletes the record; a claim ends every session of the
+  account. Every write needs the CSRF token in `x-csrf-token` (returned by login, register and `/api/me`). The
+  cookie is `__Host-` prefixed, `HttpOnly`, `Secure`, `Path=/`, no `Domain`, `SameSite=Lax` (Lax, not Strict: the
+  claim callback must see the legacy session on the redirect back from the identity provider; CSRF is the token's
+  job, not SameSite's). Releasing this signs everyone out once (docs/release.md section 6). The old `ff_session` JWT
+  cookie is no longer read.
 - **There is no shared estate.** The Sandbox tier has no engine behind it: the gateway refuses its
   keys until the account has a ready dedicated estate of its own.
 - **No streaming through the gateway.** Upstream responses are buffered; requests time

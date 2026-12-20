@@ -8,7 +8,7 @@
 import { createHmac } from "node:crypto";
 import { env, portalStore } from "./store";
 
-export type AttemptKind = "login" | "register";
+export type AttemptKind = "login" | "register" | "claim" | "oidc_start";
 type Rule = { name: string; max: number; windowS: number; value: (ip: string, email: string) => string };
 
 export const ATTEMPT_RULES: Record<AttemptKind, Rule[]> = {
@@ -20,6 +20,16 @@ export const ATTEMPT_RULES: Record<AttemptKind, Rule[]> = {
     { name: "email", max: 50, windowS: 900, value: (_ip, email) => email },
   ],
   register: [{ name: "ip", max: 5, windowS: 3600, value: (ip) => ip }],
+  // Claim start (ADR-0159 I3): per source, per source and key, per key. ADR-0159 requires limits only for I3 (c); (b) is
+  // proof-by-session-plus-key, so these are a defence in depth. The numbers are COPIED from the login rules, not ruled:
+  // open value "claim attempt limits" ([placeholder] in ADR-0159 Open values for (c)). The second argument is the key hash.
+  // /auth/start writes one pre-login record per call: per source only. Same number as the login source rule (open value).
+  oidc_start: [{ name: "ip", max: 30, windowS: 900, value: (ip) => ip }],
+  claim: [
+    { name: "ip", max: 30, windowS: 900, value: (ip) => ip },
+    { name: "ip_key", max: 10, windowS: 900, value: (ip, key) => ip + "\n" + key },
+    { name: "key", max: 50, windowS: 900, value: (_ip, key) => key },
+  ],
 };
 
 const WRITE_TRIES = 5;

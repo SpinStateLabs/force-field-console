@@ -5,7 +5,7 @@ import billingHandler from "../netlify/functions/billing.mts";
 import estateHandler from "../netlify/functions/estate.mts";
 import tickHandler from "../netlify/functions/estate-tick.mts";
 import { ModelFly, machinesApiHandler } from './model-fly';
-import { freshStore } from "./helpers";
+import { freshStore, csrfHeaders } from "./helpers";
 import { createUser, getUserById, type User } from "../src/lib/users";
 import { issueSession, sessionCookie } from "../src/lib/session";
 import { stripeConfig } from "../src/lib/stripe";
@@ -259,7 +259,7 @@ describe("defect 4: concurrent checkouts create one Stripe session", () => {
     billingHandler(
       new Request("http://portal.test/api/billing/checkout", {
         method: "POST",
-        headers: { cookie: sessionCookie(await issueSession(user.id)).split(";")[0] },
+        headers: await csrfHeaders(sessionCookie(await issueSession(user.id)).split(";")[0]),
         body: JSON.stringify({ tier: "operator" }),
       }),
       ctx,
@@ -326,15 +326,15 @@ describe("defect 6: /api/estate/advance answers 501 when unconfigured", () => {
   it("501 provisioning_not_configured, not a 200 'idle'; configured behaviour is unchanged", async () => {
     await queueEstate(user);
     const cookie = sessionCookie(await issueSession(user.id)).split(";")[0];
-    const req = () => new Request("http://portal.test/api/estate/advance", { method: "POST", headers: { cookie }, body: "{}" });
-    const off = await estateHandler(req(), ctx);
+    const req = async () => new Request("http://portal.test/api/estate/advance", { method: "POST", headers: await csrfHeaders(cookie), body: "{}" });
+    const off = await estateHandler(await req(), ctx);
     expect(off.status).toBe(501);
     expect((await off.json()).error.code).toBe("provisioning_not_configured");
     Object.assign(process.env, FLY_ENV);
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async () => new Response("{}", { status: 500 })) as any; // never reach a real Fly
     try {
-      const on = await estateHandler(req(), ctx);
+      const on = await estateHandler(await req(), ctx);
       expect(on.status).toBe(200);
     } finally {
       globalThis.fetch = realFetch;

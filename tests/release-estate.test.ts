@@ -6,7 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import estateHandler from "../netlify/functions/estate.mts";
 import gatewayHandler from "../netlify/functions/gateway.mts";
 import tickHandler from "../netlify/functions/estate-tick.mts";
-import { freshStore, type MemStore } from "./helpers";
+import { freshStore, type MemStore, csrfHeaders } from "./helpers";
 import { createUser, getUserById, saveUser, type Tier, type User } from "../src/lib/users";
 import { issueKey } from "../src/lib/keys";
 import { issueSession, sessionCookie } from "../src/lib/session";
@@ -465,8 +465,8 @@ describe("POST /api/estate/release and the gateway route afterwards", () => {
   let flyStatus: number;
   let seen: { url: string; headers: Headers }[];
 
-  const post = (c: string | null, body: unknown = { confirm: "release" }) =>
-    estateHandler(new Request("http://portal.test/api/estate/release", { method: "POST", headers: c ? { cookie: c } : {}, body: typeof body === "string" ? body : JSON.stringify(body) }), ctx);
+  const post = async (c: string | null, body: unknown = { confirm: "release" }) =>
+    estateHandler(new Request("http://portal.test/api/estate/release", { method: "POST", headers: c ? await csrfHeaders(c) : {}, body: typeof body === "string" ? body : JSON.stringify(body) }), ctx);
   const code = async (res: Response) => (await res.json()).error?.code;
 
   beforeEach(async () => {
