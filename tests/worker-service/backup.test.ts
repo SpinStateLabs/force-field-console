@@ -119,3 +119,10 @@ describe("backup and restore (ADR-0165 D5a, D5c, D5d) - local rehearsal; the liv
     db.close();
   });
 });
+
+describe("the backup target offers no delete (ADR-0165 D5c, PR 68 review NIT)", () => {
+  it("LocalTarget has no method that removes or overwrites an object", () => {
+    const methods = Object.getOwnPropertyNames(LocalTarget.prototype).filter((m) => m !== "constructor").sort();
+    expect(methods).toEqual(["exists", "get", "list", "put"]);
+  });
+});
