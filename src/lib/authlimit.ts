@@ -176,8 +176,13 @@ export async function takeAttempt(
     // carry the same pending twice (red-team F2); a write that does not land gives them back to its window.
     const flush = contention.window === window ? contention.pending : 0;
     contention.pending -= flush;
-    const g = await count(store, `authlimit/prelogin_global/${window}`, cap, 1 + flush);
-    if (g !== "ok" && contention.window === window) contention.pending += flush;
+    let g: "ok" | "full" | "contended" = "contended";
+    try {
+      g = await count(store, `authlimit/prelogin_global/${window}`, cap, 1 + flush);
+    } finally {
+      // a write that did not land (including one that threw, e.g. StorageWriteError) gives the pending back to its window
+      if (g !== "ok" && contention.window === window) contention.pending += flush;
+    }
     if (g === "full") return { allowed: false, retry_after_s: retry };
     if (g === "contended") {
       // Contention (F2; R1 red-team): the shared counter could not be written after its tries. Each instance admits at most

@@ -241,6 +241,21 @@ describe("global counter contention (F2) and ALERT limits (F6)", () => {
     expect(await sharedCount(at)).toBe(19);
   });
 
+  it("R1 (red-team N1): a global write that throws gives the pending admissions back; the next write carries them", async () => {
+    process.env.PRELOGIN_GLOBAL_CAP = "20";
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const restore = await failGlobalCas();
+    for (let i = 0; i < 3; i++) expect((await takeAttempt("login", "203.0.113." + i, "a@example.com", at)).allowed).toBe(true);
+    restore();
+    const store = (await portalStore()) as any;
+    const ifNew = store.setJSONIfNew.bind(store);
+    store.setJSONIfNew = async (k: string, v: any) => { if (k.startsWith("authlimit/prelogin_global/")) throw new Error("storage did not confirm a write"); return ifNew(k, v); };
+    await expect(takeAttempt("login", "203.0.113.40", "a@example.com", at)).rejects.toThrow();
+    store.setJSONIfNew = ifNew;
+    expect((await takeAttempt("login", "203.0.113.41", "a@example.com", at)).allowed).toBe(true);
+    expect(await sharedCount(at)).toBe(4); // 3 pending + this attempt; the throwing attempt was not admitted
+  });
+
   it("N-B: a forced per-source CAS failure is refused, not admitted, and spends nothing of the global budget", async () => {
     process.env.PRELOGIN_GLOBAL_CAP = "20";
     vi.spyOn(console, "error").mockImplementation(() => {});
@@ -281,6 +296,10 @@ describe("global counter contention (F2) and ALERT limits (F6)", () => {
     process.env.CLAIM_PENDING_TTL_S = "abc";
     const bad = await claimHandler(new Request("http://portal.test/api/auth/claim", { method: "POST", body: "not json" }), { ip: "203.0.113.2" } as any);
     expect(bad.status).toBe(400);
+    // ... and the TTL 503 comes after the attempt is counted, as the unset-cap 503 does (the global counter moved).
+    const w = Math.floor(Date.now() / 1000 / 900); // the handler uses the real clock; read this window and the one before it
+    const g = async (n: number) => Number(((await (await portalStore()).get(`authlimit/prelogin_global/${n}`, { type: "json" })) as any)?.count ?? 0);
+    expect((await g(w)) + (await g(w - 1))).toBeGreaterThan(0);
     delete process.env.CLAIM_PENDING_TTL_S;
     // 3 requests so far in one 60 s window: exactly one ALERT line, the claim_pending_ttl_unset one
     const lines = errLines(log, "claim_pending_ttl_unset");
