@@ -29,8 +29,10 @@
 //    valid JSON or not an object. The literal "unreadable" matches ONLY such a record (or, when there is no record, such a
 //    marker); anything else is `subject_mismatch`, and a 64-hex value or "none" never matches unreadable state. Both blobs
 //    unreadable: "unreadable" covers both. One readable and one not: `record_marker_differ` (or `subject_mismatch` when the
-//    record is the readable one and the expect is "unreadable"). The audit event records subject_hash "unreadable" and the
-//    sha256 of the raw stored text of each unreadable blob (`unreadable_sha256`), so the deleted bytes stay identifiable.
+//    record is the readable one and the expect is "unreadable"). With neither record nor marker, "unreadable" is a NO-OP too
+//    (exit 0, nothing written), as for every other expect value. The audit event records subject_hash "unreadable" and the
+//    sha256 of the RAW STORED BYTES of each unreadable blob (`unreadable_sha256`; the bytes as stored, before any
+//    decoding: invalid UTF-8 and a leading BOM change the hash), so the deleted bytes stay identifiable.
 //    Consistent with ADR-0159 I3.P1: the deleted state names no subject, so nothing is released and nothing is regained
 //    (coordinator ruling 2026-12-20). Clearing an unreadable marker raises the floor, skips the seat row, deletes the marker:
 //    a seat row is addressed by the subject hash ("identity/" + hash), which an unreadable marker does not give, and it is
@@ -58,7 +60,7 @@ export type ResetInput = {
   commit: string | null;
 };
 
-/** `unreadable: true` (with the sha256 of the raw stored text) only on a blob whose subject_hash is not 64 hex. */
+/** `unreadable: true` (with the sha256 of the raw stored bytes) only on a blob whose subject_hash is not 64 hex. */
 export type ResetState = {
   record: { exists: boolean; subject_hash: string | null; unreadable?: true; raw_sha256?: string };
   marker: { exists: boolean; status: string | null; subject_hash: string | null; unreadable?: true; raw_sha256?: string };
@@ -88,16 +90,18 @@ const CONTROL = /\p{Cc}|\p{Cf}|\p{Zl}|\p{Zp}/u;
 const OPERATOR_MAX = 100;
 const REASON_MAX = 500;
 const blank = (v: unknown): boolean => typeof v !== "string" || v.trim() === "";
-const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
+const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 
 type Blob = { exists: boolean; obj: Record<string, unknown> | null; hash: string | null; unreadable: boolean; rawSha: string | null };
 
-/** Read one blob as raw text (never as json: a non-JSON blob must read as unreadable, not throw). */
+/** Read one blob as raw bytes (never as json or text: a non-JSON blob must read as unreadable, not throw, and the hash is of the stored bytes). */
 async function readBlob(key: string): Promise<Blob> {
   const store = await portalStore();
-  const raw = (await store.get(key, { type: "text" })) as string | null;
+  const raw = (await store.get(key, { type: "arrayBuffer" })) as ArrayBuffer | null;
   if (raw === null || raw === undefined) return { exists: false, obj: null, hash: null, unreadable: false, rawSha: null };
-  const text = typeof raw === "string" ? raw : JSON.stringify(raw);
+  const bytes = new Uint8Array(raw);
+  // A decoded copy, for parsing only; the hash below is of `bytes`.
+  const text = new TextDecoder("utf-8").decode(bytes);
   let obj: Record<string, unknown> | null = null;
   try {
     const v = JSON.parse(text);
@@ -107,7 +111,7 @@ async function readBlob(key: string): Promise<Blob> {
   }
   const h = obj?.subject_hash;
   const hash = typeof h === "string" && HEX64.test(h) ? h : null;
-  return { exists: true, obj, hash, unreadable: hash === null, rawSha: hash === null ? sha256(text) : null };
+  return { exists: true, obj, hash, unreadable: hash === null, rawSha: hash === null ? sha256(bytes) : null };
 }
 
 async function readState(accountId: string) {

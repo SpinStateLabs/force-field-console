@@ -7,7 +7,10 @@ import { estateOrigin } from "../src/lib/fly";
 import type { User } from "../src/lib/users";
 
 class RawText {
-  constructor(readonly text: string) {}
+  constructor(readonly bytes: Uint8Array) {}
+  get text(): string {
+    return new TextDecoder("utf-8").decode(this.bytes);
+  }
 }
 
 export class MemStore implements KV {
@@ -18,15 +21,20 @@ export class MemStore implements KV {
     this.etags.set(key, ++this.clock);
   }
 
-  /** Seed a blob whose bytes are not (valid) JSON: `get` with type "json" throws on it, type "text" returns it as is. */
-  setRaw(key: string, text: string): void {
-    this.map.set(key, new RawText(text));
+  /** Seed a blob whose bytes are not (valid) JSON: `get` with type "json" throws on it, type "text" decodes it, "arrayBuffer" returns the bytes. */
+  setRaw(key: string, bytes: string | Uint8Array): void {
+    this.map.set(key, new RawText(typeof bytes === "string" ? new TextEncoder().encode(bytes) : Uint8Array.from(bytes)));
     this.touch(key);
   }
 
-  async get(key: string, opts?: { type?: "json" | "text" }): Promise<any> {
+  async get(key: string, opts?: { type?: "json" | "text" | "arrayBuffer" }): Promise<any> {
     if (!this.map.has(key)) return null;
     const v = this.map.get(key);
+    if (opts?.type === "arrayBuffer") {
+      // The stored bytes: raw ones as seeded, a structured value as the UTF-8 of JSON.stringify (what the real setJSON writes).
+      const b = v instanceof RawText ? v.bytes : new TextEncoder().encode(JSON.stringify(v));
+      return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+    }
     if (v instanceof RawText) return opts?.type === "text" ? v.text : JSON.parse(v.text);
     if (opts?.type === "text") return JSON.stringify(v);
     // Deep-cloned JSON so callers can never mutate stored state by reference.
@@ -48,6 +56,8 @@ export class MemStore implements KV {
 
   async getWithEtag(key: string): Promise<{ data: any; etag: string } | null> {
     if (!this.map.has(key)) return null;
+    // The real store reads the data as JSON and throws on a non-JSON blob.
+    if (this.map.get(key) instanceof RawText) throw new SyntaxError("blob is not JSON");
     return { data: structuredClone(this.map.get(key)), etag: String(this.etags.get(key)) };
   }
 

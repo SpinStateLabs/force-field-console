@@ -298,6 +298,10 @@ describe("claim reset (C-W2-40)", () => {
       expect(await completeClaim(reqWith(await cookieOf(user)), bind, PINNED_ISSUER, SUB_B)).toEqual({ ok: false, code: "claim_subject_locked" });
       expect(await completeClaim(reqWith(await cookieOf(user)), bind, PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "claim_subject_locked" });
       expect(await getClaim(user.id)).toBeNull();
+      // control: a third subject with no tombstone is NOT locked out, so the lock above comes from the tombstones
+      const SUB_C = "auth0|aaaaaaaaaaaaaaaaaaaaaaaa";
+      await new Promise((r) => setTimeout(r, 5)); // a session issued after the floor the reset raised
+      expect((await claim(user, key, SUB_C)).ok).toBe(true);
     });
   });
 
@@ -527,6 +531,61 @@ describe("claim reset (C-W2-40)", () => {
         });
       }
     }
+
+    it("the hash is of the RAW STORED BYTES: two different invalid-UTF-8 blobs hash differently, each to sha256 of its exact bytes", async () => {
+      const shaB = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
+      const hashes: string[] = [];
+      for (const bytes of [Uint8Array.from([0xff, 0x41]), Uint8Array.from([0xfe, 0x41])]) {
+        const { user } = await account();
+        store.setRaw(claimSubjectKey(user.id), bytes);
+        const { feed, events } = collect();
+        const r = await resetClaimPriority(base(user.id, { expectSubjectHash: "unreadable" }), feed);
+        expect([r.exit, r.status]).toEqual([0, "done"]);
+        expect(events[0]).toMatchObject({ unreadable_sha256: { record: shaB(bytes), marker: null } });
+        hashes.push(shaB(bytes));
+      }
+      expect(hashes[0]).not.toBe(hashes[1]);
+    });
+
+    it("a BOM-prefixed unreadable blob: the hash includes the BOM bytes", async () => {
+      const { user } = await account();
+      const bytes = Uint8Array.from([0xef, 0xbb, 0xbf, ...new TextEncoder().encode(JSON.stringify({ issuer: PINNED_ISSUER, at: "t" }))]);
+      store.setRaw(claimKey(user.id), bytes);
+      const { feed, events } = collect();
+      const dry = await resetClaimPriority(base(user.id, { confirm: false, expectSubjectHash: "unreadable" }));
+      expect(dry.state!.marker).toMatchObject({ unreadable: true, raw_sha256: createHash("sha256").update(bytes).digest("hex") });
+      expect((await resetClaimPriority(base(user.id, { expectSubjectHash: "unreadable" }), feed)).status).toBe("done");
+      expect(events[0]).toMatchObject({ unreadable_sha256: { record: null, marker: createHash("sha256").update(bytes).digest("hex") } });
+      expect(createHash("sha256").update(bytes).digest("hex")).not.toBe(createHash("sha256").update(bytes.slice(3)).digest("hex"));
+    });
+
+    it("`unreadable` on empty state is a no-op (exit 0, no event, nothing written); a re-run after a confirmed unreadable reset is a no-op too", async () => {
+      const { user } = await account();
+      const before = await snapshot(store);
+      const { feed, events } = collect();
+      for (const confirm of [true]) {
+        const r = await resetClaimPriority(base(user.id, { expectSubjectHash: "unreadable", confirm }), feed);
+        expect([r.exit, r.status]).toEqual([0, "noop"]);
+      }
+      expect(events).toEqual([]);
+      expect(await snapshot(store)).toBe(before);
+      // a confirmed unreadable reset, then the same arguments again
+      store.setRaw(claimSubjectKey(user.id), "garbage");
+      expect((await resetClaimPriority(base(user.id, { expectSubjectHash: "unreadable" }), feed)).status).toBe("done");
+      const after = await snapshot(store);
+      const again = await resetClaimPriority(base(user.id, { expectSubjectHash: "unreadable" }), feed);
+      expect([again.exit, again.status]).toEqual([0, "noop"]);
+      expect(events).toHaveLength(1);
+      expect(await snapshot(store)).toBe(after);
+    });
+
+    it("the test store is faithful to the real one: a JSON read with etag of a non-JSON blob throws; bytes read as stored", async () => {
+      store.setRaw("probe/raw", Uint8Array.from([0xff, 0x41]));
+      await expect(store.getWithEtag("probe/raw")).rejects.toThrow();
+      expect(new Uint8Array(await store.get("probe/raw", { type: "arrayBuffer" }))).toEqual(Uint8Array.from([0xff, 0x41]));
+      await store.setJSON("probe/json", { a: 1 });
+      expect(new TextDecoder().decode(await store.get("probe/json", { type: "arrayBuffer" }))).toBe('{"a":1}');
+    });
 
     it("a 64-hex value never matches unreadable state; unreadable never matches a readable record or marker", async () => {
       const { user } = await account();

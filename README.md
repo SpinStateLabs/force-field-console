@@ -182,8 +182,10 @@ netlify dev
   UNREADABLE state: a record or marker whose `subject_hash` is not 64 lowercase hex (missing, null, wrong type, malformed), or whose
   blob is not valid JSON, is read as unreadable and never faults the run. `--expect-subject-hash unreadable` matches ONLY such a
   record (or, with no record, such a marker); a 64-hex value or `none` never matches it, and `unreadable` against a readable one is
-  `subject_mismatch`. Both blobs unreadable: `unreadable` covers both. One readable and one not: refused (`record_marker_differ`). The
-  audit event records `subject_hash` `unreadable` and `unreadable_sha256` (sha256 of the raw stored text of each unreadable blob), so
+  `subject_mismatch`. Both blobs unreadable: `unreadable` covers both. One readable and one not: a readable record plus an unreadable marker gives `subject_mismatch` with expect `unreadable` and
+  `record_marker_differ` with expect equal to the record's hash; an unreadable record plus a readable marker gives `record_marker_differ`.
+  With neither record nor marker, `unreadable` is a no-op (exit 0, nothing written), like every other expect value. The
+  audit event records `subject_hash` `unreadable` and `unreadable_sha256` (sha256 of the raw stored BYTES of each unreadable blob, before any decoding), so
   what was deleted stays identifiable. An unreadable marker is cleared by raising the floor and deleting it; its seat row is skipped
   (it is keyed by the marker's hash, which is unreadable; a lapse cannot reach it either). Consistent with ADR-0159 I3.P1: the deleted
   state names no subject, so nothing is released and nothing is regained (coordinator ruling 2026-12-20). Tombstones stay untouched.
