@@ -5,11 +5,16 @@
 // sign-in and no legacy session is honoured (ADR-0159 I3: a successful claim revokes every other session, and a
 // session made in the pending window must not outlive it).
 
+import { createHash } from "node:crypto";
 import { env, portalStore } from "./store";
+
+/** The ONE form of a subject outside a session: sha256(issuer + "\n" + subject). Seat rows, markers and every event use it. */
+export const subjectHash = (issuer: string, subject: string): string => createHash("sha256").update(issuer + "\n" + subject).digest("hex");
 
 export type ClaimMarker = {
   issuer: string;
-  subject: string;
+  /** subjectHash(issuer, subject): the raw subject is not kept in the marker. */
+  subject_hash: string;
   status: "pending" | "done";
   proof_key: string;
   at: string;

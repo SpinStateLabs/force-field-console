@@ -4,7 +4,7 @@
 // C-W2-21a, claim proof only for the legacy window (ADR-0159 I3 (b), I12).
 // Never log emails, passwords, or tokens.
 import type { Context, Config } from "@netlify/functions";
-import { createUser, verifyUser, getUserByEmail, BadEmail, WeakPassword, EmailTaken } from "../../src/lib/users";
+import { createUser, verifyUser, BadEmail, WeakPassword, EmailTaken } from "../../src/lib/users";
 import { issueSession, sessionCookie, clearSessionCookie, revokeSession, csrfFor, checkSession } from "../../src/lib/session";
 import { getClaim, pendingExpired } from "../../src/lib/claimstate";
 import { processLapsedClaim } from "../../src/lib/claim";
@@ -22,6 +22,7 @@ function json(status: number, body: unknown, headers?: Record<string, string>): 
 }
 
 /** A lock that stayed taken: retryable, nothing was issued. */
+// The retry-after of 2 s is a [placeholder] (open-values row 18).
 const busy = () => json(503, { error: { code: "busy", message: "Busy; try again shortly." } }, { "retry-after": "2" });
 
 function err(status: number, code: string, message: string): Response {
@@ -95,34 +96,31 @@ export default async (req: Request, context: Context): Promise<Response> => {
   }
 
   if (pathname === "/api/auth/login") {
-    // ADR-0159 I3, F8: an account with a claim (pending, lapsed-unprocessed or done) has no password sign-in left. The
-    // marker is checked BEFORE the password, and the answer is the one a wrong password gets, so it tells nothing; the log
-    // keeps the true reason. A LAPSED pending claim reopens login only after it has been processed under the lock (audit
-    // event written, seat freed, marker deleted); if the audit cannot be written, access stays closed.
-    const stored = await getUserByEmail(email);
-    if (stored) {
-      const m = await getClaim(stored.id);
-      if (m) {
-        let reopened = false;
-        const lapsed = pendingExpired(m, new Date());
-        if (lapsed) {
-          try {
-            reopened = (await processLapsedClaim(stored.id)) && !(await getClaim(stored.id));
-          } catch (e) {
-            if (e instanceof LockBusyError) return busy();
-            throw e;
-          }
-        }
-        if (!reopened) {
-          console.error("login refused", "account_claimed", lapsed ? "lapse_unprocessed" : "claimed");
-          await verifyUser(email, password); // same work as a real attempt
-          return err(401, "invalid_credentials", "Email or password is incorrect.");
-        }
-      }
-    }
+    // The password is checked FIRST: a wrong password is always 401 invalid_credentials, whatever the lock or lapse state.
     const user = await verifyUser(email, password);
     if (!user) {
       return err(401, "invalid_credentials", "Email or password is incorrect.");
+    }
+    // ADR-0159 I3, F8: an account with a claim (pending, lapsed-unprocessed or done) has no password sign-in left. The
+    // answer is the one a wrong password gets, so it tells nothing; the log keeps the true reason. A LAPSED pending claim
+    // reopens login only after it has been processed under the lock (audit event written, seat freed, marker deleted); if
+    // the audit cannot be written, access stays closed. Only a correct password reaches this (it may answer 503).
+    const m = await getClaim(user.id);
+    if (m) {
+      let reopened = false;
+      const lapsed = pendingExpired(m, new Date());
+      if (lapsed) {
+        try {
+          reopened = (await processLapsedClaim(user.id)) && !(await getClaim(user.id));
+        } catch (e) {
+          if (e instanceof LockBusyError) return busy();
+          throw e;
+        }
+      }
+      if (!reopened) {
+        console.error("login refused", "account_claimed", lapsed ? "lapse_unprocessed" : "claimed");
+        return err(401, "invalid_credentials", "Email or password is incorrect.");
+      }
     }
     let token: string | null;
     try {

@@ -4,8 +4,8 @@ import { freshStore, csrfHeaders } from "./helpers";
 import { createUser, getUserById, type User } from "../src/lib/users";
 import { issueKey, revokeKey, lookupKey } from "../src/lib/keys";
 import { issueSession, sessionCookie, checkSession, csrfFor, revokeAllSessions, sessionKey } from "../src/lib/session";
-import { completeClaim, resumeClaim, checkProof, proofKeyHash, getClaim, seatFor, claimKey, identityKey, type RevocationFeed } from "../src/lib/claim";
-import { claimPendingTtlS } from "../src/lib/claimstate";
+import { OutboxRevocationFeed, completeClaim, resumeClaim, checkProof, proofKeyHash, getClaim, seatFor, claimKey, identityKey, type RevocationFeed } from "../src/lib/claim";
+import { claimPendingTtlS, subjectHash } from "../src/lib/claimstate";
 import { queueEstate } from "../src/lib/estates";
 import { withUserLock } from "../src/lib/locks";
 import { portalStore } from "../src/lib/store";
@@ -64,7 +64,8 @@ describe("claim (I3 (b))", () => {
     expect((await checkSession(reqWith(cookie))).ok).toBe(false);
     expect((await checkSession(reqWith(other))).ok).toBe(false);
     expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ type: "claim", account: user.id, subject: SUB_A });
+    expect(events[0]).toMatchObject({ type: "claim", account: user.id, subject_hash: subjectHash(PINNED_ISSUER, SUB_A) });
+    expect(JSON.stringify(events[0])).not.toContain(SUB_A); // the raw subject is never in an event
     expect(events[0].revoked_keys).toEqual([second.ref.hash]);
     expect(await seatFor(PINNED_ISSUER, SUB_A)).toBe(user.id);
     expect((await getClaim(user.id))!.status).toBe("done");
@@ -113,7 +114,8 @@ describe("claim (I3 (b))", () => {
     const c = await cookieOf(user); // a session minted directly, as an attacker holding a stale one would
     expect(await checkSession(reqWith(c))).toEqual({ ok: false, reason: "claimed" });
     expect(await checkProof(reqWith(c), proofKeyHash(key))).toEqual({ ok: false, code: "already_claimed" });
-    expect(await completeClaim(reqWith(c), { user_id: user.id, key_hash: proofKeyHash(key)!, session_hash: "x" }, PINNED_ISSUER, SUB_B)).toEqual({ ok: false, code: "already_claimed" });
+    expect(await completeClaim(reqWith(c), { user_id: user.id, key_hash: proofKeyHash(key)!, session_hash: "x" }, PINNED_ISSUER, SUB_B)).toEqual({ ok: false, code: "claim_subject_locked" }); // N2 comes first: S2 is not told a claim exists
+    expect(await completeClaim(reqWith(c), { user_id: user.id, key_hash: proofKeyHash(key)!, session_hash: "x" }, PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "already_claimed" });
     const tryLogin = async (password: string) =>
       authHandler(new Request("http://portal.test/api/auth/login", { method: "POST", body: JSON.stringify({ email: user.email, password }) }), ctx);
     const right = await tryLogin("correct horse battery");
@@ -192,7 +194,8 @@ describe("claim (I3 (b))", () => {
     expect(r).toMatchObject({ ok: true, userId: user.id });
     expect(events).toHaveLength(1);
     // the resume event names every key of the account but the proving one, though the first attempt had revoked them
-    expect(events[0]).toMatchObject({ type: "claim", account: user.id, subject: SUB_A, revoked_keys: [second.ref.hash] });
+    expect(events[0]).toMatchObject({ type: "claim", account: user.id, subject_hash: subjectHash(PINNED_ISSUER, SUB_A), revoked_keys: [second.ref.hash] });
+    expect(JSON.stringify(events[0])).not.toContain(SUB_A);
     expect((await lookupKey(second.plaintext))!.ref.revoked).toBe(true);
     expect((await lookupKey(key))!.ref.revoked).toBe(false);
     expect((await getClaim(user.id))!.status).toBe("done");
@@ -336,6 +339,7 @@ describe("claim (I3 (b))", () => {
     };
     expect(await completeClaim(reqWith(cookie), bind, PINNED_ISSUER, SUB_B)).toEqual({ ok: false, code: "claim_subject_locked" });
     expect(await getClaim(user.id)).toBeNull();
+    expect(await store.get(identityKey(PINNED_ISSUER, SUB_B), { type: "json" })).toBeNull(); // the seat row made for the loser is dropped
     expect(((await store.get("claim_subject/" + user.id, { type: "json" })) as any).subject_hash).toBe("f".repeat(64));
   });
 
@@ -345,11 +349,11 @@ describe("claim (I3 (b))", () => {
     const [decoy, target] = [a, b].sort((x, y) => (x.user.id < y.user.id ? -1 : 1)); // the decoy's marker lists first
     const down = { emit: async () => { throw new Error("down"); } };
     await claim(decoy.user, decoy.key, SUB_A, undefined, down);
-    const wasDecoy = (await getClaim(decoy.user.id))!.subject;
+    const wasDecoy = (await getClaim(decoy.user.id))!.subject_hash;
     await claim(target.user, target.key, SUB_B, undefined, down);
     const store = await portalStore();
     await store.delete(identityKey(PINNED_ISSUER, SUB_B)); // the target's claim was cut before its seat row
-    expect(wasDecoy).toBe(SUB_A);
+    expect(wasDecoy).toBe(subjectHash(PINNED_ISSUER, SUB_A));
     expect(await resumeClaim(PINNED_ISSUER, SUB_B, { emit: async () => {} })).toMatchObject({ ok: true, userId: target.user.id });
     expect((await getClaim(target.user.id))!.status).toBe("done");
     expect((await getClaim(decoy.user.id))!.status).toBe("pending");
@@ -370,6 +374,134 @@ describe("claim (I3 (b))", () => {
     expect(await getClaim(user.id)).toBeNull();
     expect((await lookupKey(extra.plaintext))!.ref.revoked).toBe(false);
     expect((await checkSession(reqWith(cookie))).ok).toBe(true);
+  });
+
+  it("R4-1: a first-path subject_has_seat refusal leaves no first-claimant record, and a later subject can claim the account", async () => {
+    const a = await account();
+    const b = await account();
+    expect((await claim(a.user, a.key, SUB_A)).ok).toBe(true);
+    expect(await claim(b.user, b.key, SUB_A)).toEqual({ ok: false, code: "subject_has_seat" });
+    const store = await portalStore();
+    expect(await store.get("claim_subject/" + b.user.id, { type: "json" })).toBeNull();
+    expect(await getClaim(b.user.id)).toBeNull();
+    expect(await claim(b.user, b.key, SUB_B)).toMatchObject({ ok: true });
+  });
+
+  it("R4-1: a first-path estate_secrets refusal (estate queued after the re-check) leaves no first-claimant record, and a later subject can claim once the estate is gone", async () => {
+    const { user, key } = await account();
+    const cookie = await cookieOf(user);
+    const bind = await bindOf(user, key, cookie);
+    const store = (await portalStore()) as any;
+    const realNew = store.setJSONIfNew.bind(store);
+    store.setJSONIfNew = async (k: string, v: any) => {
+      if (k === "claims/" + user.id) await queueEstate((await getUserById(user.id))!);
+      return realNew(k, v);
+    };
+    expect(await completeClaim(reqWith(cookie), bind, PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "estate_secrets" });
+    store.setJSONIfNew = realNew;
+    expect(await store.get("claim_subject/" + user.id, { type: "json" })).toBeNull();
+    await store.delete("estates/" + user.id);
+    const c2 = await cookieOf(user);
+    expect(await completeClaim(reqWith(c2), await bindOf(user, key, c2), PINNED_ISSUER, SUB_B)).toMatchObject({ ok: true });
+  });
+
+  it("R4-1: the first-claimant record is written only once the claim stays, with an audit line", async () => {
+    const { user, key } = await account();
+    const logged: any[][] = [];
+    const orig = console.error;
+    console.error = (...a: any[]) => void logged.push(a);
+    try {
+      await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
+    } finally {
+      console.error = orig;
+    }
+    const rec = (await (await portalStore()).get("claim_subject/" + user.id, { type: "json" }))!;
+    expect(rec.subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_A));
+    expect(JSON.stringify(rec)).not.toContain(SUB_A);
+    expect(logged.some((a) => a[0] === "AUDIT claim_subject_recorded" && !String(a[1]).includes(SUB_A))).toBe(true);
+  });
+
+  it("R4-2: no outbox record, marker or first-claimant record holds the raw subject; every one carries the same hash form", async () => {
+    const a = await account();
+    expect((await claim(a.user, a.key, SUB_A)).ok).toBe(true); // default outbox feed
+    const b = await account();
+    await claim(b.user, b.key, SUB_B, undefined, { emit: async () => { throw new Error("down"); } });
+    await lapse(b.user.id);
+    expect((await loginReq(b.user)).status).toBe(200); // writes claim_expired through the outbox
+    const store = await portalStore();
+    const all = JSON.stringify(await Promise.all([
+      ...(await store.list({ prefix: "revocation_outbox/" })).blobs.map((x) => store.get(x.key, { type: "json" })),
+      store.get(claimKey(a.user.id), { type: "json" }),
+      store.get("claim_subject/" + a.user.id, { type: "json" }),
+      store.get("claim_subject/" + b.user.id, { type: "json" }),
+    ]));
+    expect(all).not.toContain(SUB_A);
+    expect(all).not.toContain(SUB_B);
+    const types = (await outboxTypes()).map((e) => e.type).sort();
+    expect(types).toEqual(["claim", "claim_expired"]);
+    for (const e of await outboxTypes()) expect(e.subject_hash).toBe(subjectHash(PINNED_ISSUER, e.type === "claim" ? SUB_A : SUB_B));
+    expect((await getClaim(a.user.id))!.subject_hash).toBe(subjectHash(PINNED_ISSUER, SUB_A));
+  });
+
+  it("R4-7: two outbox events of one type for one account in one millisecond leave two records", async () => {
+    const feed = new OutboxRevocationFeed();
+    const e = { type: "claim" as const, account: "acct-1", issuer: PINNED_ISSUER, subject_hash: "h".repeat(64), revoked_keys: [], at: "2026-12-20T00:00:00.000Z" };
+    await feed.emit(e);
+    await feed.emit(e);
+    expect((await (await portalStore()).list({ prefix: "revocation_outbox/" })).blobs).toHaveLength(2);
+  });
+
+  it("SHOULD-1: S2 racing S1's PENDING claim gets the neutral refusal and the audit, not `already_claimed`", async () => {
+    const { user, key } = await account();
+    const c2 = await cookieOf(user); // S2's password session and proof, read before S1 opens the claim
+    const bind2 = await bindOf(user, key, c2);
+    await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
+    expect((await getClaim(user.id))!.status).toBe("pending");
+    const events: any[] = [];
+    expect(await completeClaim(reqWith(c2), bind2, PINNED_ISSUER, SUB_B, { emit: async (e) => void events.push(e) })).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(events.map((x) => x.type)).toEqual(["claim_subject_locked"]);
+    expect((await getClaim(user.id))!.status).toBe("pending");
+  });
+
+  it("ruling (b): a resume refused for estate secrets ENDS the claim with an audit event; login reopens; S2 stays locked out", async () => {
+    const { user, key } = await account();
+    await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
+    await queueEstate((await getUserById(user.id))!); // a grant while the claim is pending
+    // the audit write failing keeps the claim pending and access closed
+    expect(await resumeClaim(PINNED_ISSUER, SUB_A, { emit: async () => { throw new Error("down"); } })).toEqual({ ok: false, code: "revocation_feed_failed" });
+    expect((await getClaim(user.id))!.status).toBe("pending");
+    expect((await loginReq(user)).status).toBe(401);
+    // the audit written: the claim ends
+    const startedAt = (await getClaim(user.id))!.at;
+    const logged: any[][] = [];
+    const origErr = console.error;
+    console.error = (...x: any[]) => void logged.push(x);
+    try {
+      expect(await resumeClaim(PINNED_ISSUER, SUB_A)).toEqual({ ok: false, code: "estate_secrets" });
+    } finally {
+      console.error = origErr;
+    }
+    const auditLine = logged.find((x) => x[0] === "AUDIT claim_ended");
+    expect(auditLine).toBeDefined();
+    expect(String(auditLine![1])).toContain("estate_secrets");
+    expect(String(auditLine![1])).not.toContain(SUB_A);
+    const ended = (await outboxTypes()).filter((e) => e.type === "claim_ended");
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({ started_at: startedAt, account: user.id, reason: "estate_secrets", subject_hash: subjectHash(PINNED_ISSUER, SUB_A) });
+    expect(JSON.stringify(ended[0])).not.toContain(SUB_A);
+    expect(await getClaim(user.id)).toBeNull();
+    const store = await portalStore();
+    expect(await store.get(identityKey(PINNED_ISSUER, SUB_A), { type: "json" })).toBeNull();
+    expect(await store.get("claim_subject/" + user.id, { type: "json" })).not.toBeNull(); // N2 still holds
+    const login = await loginReq(user);
+    expect(login.status).toBe(200);
+    const cookie = login.headers.get("set-cookie")!.split(";")[0];
+    // S2 with the reopened login: refused with the neutral code and the audit
+    const events: any[] = [];
+    const c2 = cookie;
+    const r = await completeClaim(reqWith(c2), { user_id: user.id, key_hash: proofKeyHash(key)!, session_hash: "x" }, PINNED_ISSUER, SUB_B, { emit: async (e) => void events.push(e) });
+    expect(r).toEqual({ ok: false, code: "claim_subject_locked" });
+    expect(events.map((x) => x.type)).toEqual(["claim_subject_locked"]);
   });
 
   it("N2: resume re-checks the first-claimant record under the lock", async () => {
@@ -400,8 +532,8 @@ describe("claim (I3 (b))", () => {
     await claim(user, key, SUB_A, undefined, { emit: async () => { throw new Error("down"); } });
     await lapse(user.id);
     const store = (await portalStore()) as any;
-    const realSet = store.setJSON.bind(store);
-    store.setJSON = async (k: string, v: any) => {
+    const realSet = store.setJSONIfNew.bind(store);
+    store.setJSONIfNew = async (k: string, v: any) => {
       if (k.startsWith("revocation_outbox/")) throw new Error("feed down");
       return realSet(k, v);
     };
@@ -421,7 +553,7 @@ describe("claim (I3 (b))", () => {
     expect(body).toContain("invalid_credentials");
     expect(logged.some((a) => a[0] === "login refused" && a[1] === "account_claimed")).toBe(true);
     expect((await getClaim(user.id))!.status).toBe("pending"); // nothing was cleared
-    store.setJSON = realSet;
+    store.setJSONIfNew = realSet;
     expect((await loginReq(user)).status).toBe(200); // feed back: processed, reopened
   });
 
@@ -519,7 +651,7 @@ describe("claim (I3 (b))", () => {
     await new Promise((r) => setTimeout(r, 20));
     const racing = login();
     await new Promise((r) => setTimeout(r, 250));
-    await (await portalStore()).setJSON(claimKey(user.id), { issuer: PINNED_ISSUER, subject: SUB_A, status: "done", proof_key: proofKeyHash(key), at: new Date().toISOString() });
+    await (await portalStore()).setJSON(claimKey(user.id), { issuer: PINNED_ISSUER, subject_hash: subjectHash(PINNED_ISSUER, SUB_A), status: "done", proof_key: proofKeyHash(key), at: new Date().toISOString() });
     release();
     await held;
     const r1 = await racing;
@@ -547,7 +679,7 @@ describe("claim (I3 (b))", () => {
     const post = async () => keysHandler(new Request("http://portal.test/api/keys", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ label: "late" }) }), ctx);
     const racing = post(); // waits for the lock; its session is valid right now
     await new Promise((r) => setTimeout(r, 50));
-    await (await portalStore()).setJSON(claimKey(user.id), { issuer: PINNED_ISSUER, subject: SUB_A, status: "done", proof_key: bind.key_hash, at: new Date().toISOString() });
+    await (await portalStore()).setJSON(claimKey(user.id), { issuer: PINNED_ISSUER, subject_hash: subjectHash(PINNED_ISSUER, SUB_A), status: "done", proof_key: bind.key_hash, at: new Date().toISOString() });
     release();
     await held;
     expect((await racing).status).toBe(401);
@@ -563,7 +695,7 @@ describe("claim (I3 (b))", () => {
     await new Promise((r) => setTimeout(r, 20));
     const racing = keysHandler(new Request("http://portal.test/api/keys/" + second.ref.hash, { method: "DELETE", headers: await csrfHeaders(cookie) }), ctx);
     await new Promise((r) => setTimeout(r, 50));
-    await (await portalStore()).setJSON(claimKey(user.id), { issuer: PINNED_ISSUER, subject: SUB_A, status: "done", proof_key: proofKeyHash(key), at: new Date().toISOString() });
+    await (await portalStore()).setJSON(claimKey(user.id), { issuer: PINNED_ISSUER, subject_hash: subjectHash(PINNED_ISSUER, SUB_A), status: "done", proof_key: proofKeyHash(key), at: new Date().toISOString() });
     release();
     await held;
     expect((await racing).status).toBe(404); // refused: nothing was revoked by this request

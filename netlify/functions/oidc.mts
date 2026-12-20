@@ -44,8 +44,12 @@ export default async (req: Request, context: Context): Promise<Response> => {
   try {
     return await afterSignIn(req, r, clearPre);
   } catch (e) {
-    // The account lock stayed taken: retryable, no session issued, no claim finished.
-    if (e instanceof LockBusyError) return new Response("Busy; try again shortly.", { status: 503, headers: { "retry-after": "2" } });
+    // The account lock stayed taken. The pre-login record is already consumed, so a retry of THIS callback cannot work:
+    // clear the pre-login cookie and answer as every other callback failure (a fresh sign-in starts again). No retry-after.
+    if (e instanceof LockBusyError) {
+      console.error(r.prelogin.claim ? "claim refused" : "oidc callback refused", "busy");
+      return redirect(r.prelogin.claim ? "/app.html?claim_error=busy" : FAIL, [clearPre]);
+    }
     throw e;
   }
 };

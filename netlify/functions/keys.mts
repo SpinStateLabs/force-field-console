@@ -17,7 +17,7 @@ function json(status: number, body: unknown): Response {
   });
 }
 
-/** The account lock stayed taken: retryable, nothing was changed. */
+/** The account lock stayed taken: retryable, nothing was changed. The retry-after of 2 s is a [placeholder] (open-values row 18). */
 function busy(): Response {
   return new Response(JSON.stringify({ error: { code: "busy", message: "Busy; try again shortly." } }), { status: 503, headers: { "content-type": "application/json", "retry-after": "2" } });
 }

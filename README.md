@@ -100,6 +100,12 @@ netlify dev
   The FIRST subject to open a claim on an account keeps priority for good: after a lapse only that subject may claim
   it; any other gets the neutral `key_unknown`, with `claim_subject_locked` in the audit and log. An operator reset of
   that priority is OWED (not built).
+  The first-claimant record is written only once the claim stays (after the estate and seat checks), so a refused first
+  claim locks nothing. A resume refused for estate secrets ENDS the claim at once (a `claim_ended` audit event first; if
+  it cannot be written the claim stays pending): the marker and seat row go, the password login reopens, and the
+  first-claimant record stays. Markers and outbox events carry `subject_hash` (sha256 of issuer, newline, subject), never
+  the raw subject; outbox keys are unique and create-only. A lock timeout in the callback redirects with
+  `claim_error=busy` (the pre-login record is spent), not a retryable 503; login still answers 503 and checks the password first.
 - Refusal reason codes: `no_password_session`, `key_unknown`, `key_revoked`, `key_other_account`, `already_claimed`,
   `subject_has_seat`, `subject_shape_invalid`, `estate_secrets`, `too_many_attempts`, `revocation_feed_failed`,
   `open_value_unset`; each is logged by code, nothing else. An account with per-estate secrets derived for it (any

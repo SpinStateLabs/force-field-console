@@ -8,6 +8,7 @@ import { issueKey } from "../src/lib/keys";
 import { issueSession, sessionCookie, checkSession } from "../src/lib/session";
 import { startSignIn, completeCallback, pkceChallenge, preloginKey, setOidcDepsForTesting, PINNED_ISSUER, AUTHORIZE_URL, TOKEN_URL, JWKS_URL, REDIRECT_URI, REGISTERED_CALLBACKS, type OidcDeps } from "../src/lib/oidc";
 import { getClaim, seatFor } from "../src/lib/claim";
+import { subjectHash } from "../src/lib/claimstate";
 import { portalStore } from "../src/lib/store";
 import { withUserLock } from "../src/lib/locks";
 import { queueEstate } from "../src/lib/estates";
@@ -441,7 +442,7 @@ describe("callback route end to end (claim, sign-in, subject change)", () => {
     const store = await portalStore();
     // two claimed seats
     const other = await legacy();
-    await store.setJSON("claims/" + other.user.id, { issuer: PINNED_ISSUER, subject: SUB2, status: "done", proof_key: "x", at: "t" });
+    await store.setJSON("claims/" + other.user.id, { issuer: PINNED_ISSUER, subject_hash: subjectHash(PINNED_ISSUER, SUB2), status: "done", proof_key: "x", at: "t" });
     await store.setJSON("identity/" + (await import("../src/lib/oidc")).sha256hex(PINNED_ISSUER + "\n" + SUB2), { user_id: other.user.id });
     const live = sessionCookie(await issueSession(user.id, { via: "oidc", issuer: PINNED_ISSUER, subject: SUB })).split(";")[0];
     const b = await begin();
@@ -457,9 +458,9 @@ describe("callback route end to end (claim, sign-in, subject change)", () => {
     const { user, key, cookie } = await legacy();
     const second = await issueKey((await getUserById(user.id))!, "second");
     const store = (await portalStore()) as any;
-    const realSet = store.setJSON.bind(store);
+    const realSet = store.setJSONIfNew.bind(store);
     let feedDown = true;
-    store.setJSON = async (k: string, v: any) => {
+    store.setJSONIfNew = async (k: string, v: any) => {
       if (feedDown && k.startsWith("revocation_outbox/")) throw new Error("feed down");
       return realSet(k, v);
     };
@@ -552,14 +553,14 @@ describe("callback route end to end (claim, sign-in, subject change)", () => {
     expect((await out({})).status).toBe(204);
   });
 
-  it("BLOCK: a claim that is pending when an estate is queued (a grant) is NOT finished by the resume: estate_secrets, still pending, nothing more revoked", async () => {
+  it("BLOCK: a claim that is pending when an estate is queued (a grant) is NOT finished by the resume: estate_secrets, and the claim ends (ruling (b))", async () => {
     setOidcDepsForTesting(deps());
     const { user, key, cookie } = await legacy();
     const second = await issueKey((await getUserById(user.id))!, "second");
     const store = (await portalStore()) as any;
-    const realSet = store.setJSON.bind(store);
+    const realSet = store.setJSONIfNew.bind(store);
     let feedDown = true;
-    store.setJSON = async (k: string, v: any) => {
+    store.setJSONIfNew = async (k: string, v: any) => {
       if (feedDown && k.startsWith("revocation_outbox/")) throw new Error("feed down");
       return realSet(k, v);
     };
@@ -586,7 +587,9 @@ describe("callback route end to end (claim, sign-in, subject change)", () => {
     expect(fin.headers.get("location")).toBe("/app.html?claim_error=estate_secrets");
     expect(fin.headers.getSetCookie().some((c) => c.startsWith("__Host-ff_session=") && !c.includes("Max-Age=0"))).toBe(false);
     expect(logged.some((a) => a[0] === "claim refused" && a[1] === "estate_secrets")).toBe(true);
-    expect((await getClaim(user.id))!.status).toBe("pending");
+    // ruling (b): the refused resume ENDS the claim (marker and seat gone, audit written); the first-claimant record stays
+    expect(await getClaim(user.id)).toBeNull();
+    expect(await store.get("claim_subject/" + user.id, { type: "json" })).not.toBeNull();
     expect(await seatFor(PINNED_ISSUER, SUB)).toBeNull();
     void second;
   });
@@ -636,8 +639,8 @@ describe("callback route end to end (claim, sign-in, subject change)", () => {
     const { user, key, cookie } = await legacy();
     const store = (await portalStore()) as any;
     // S1 (SUB) opens a claim that fails on the feed and lapses
-    const realSet = store.setJSON.bind(store);
-    store.setJSON = async (k: string, v: any) => {
+    const realSet = store.setJSONIfNew.bind(store);
+    store.setJSONIfNew = async (k: string, v: any) => {
       if (k.startsWith("revocation_outbox/") && v?.type === "claim") throw new Error("feed down");
       return realSet(k, v);
     };
@@ -646,7 +649,7 @@ describe("callback route end to end (claim, sign-in, subject change)", () => {
     const r1 = (await store.get(preloginKey(st), { type: "json" }))!;
     tokenBody = { id_token: await sign({}, {}, r1.nonce) };
     await callback(st, `${cookie}; __Host-ff_prelogin=${st}`);
-    store.setJSON = realSet;
+    store.setJSONIfNew = realSet;
     const m = (await getClaim(user.id))!;
     await store.setJSON("claims/" + user.id, { ...m, expires_at: new Date(Date.now() - 1000).toISOString() });
     // the owner signs in with the password again (this processes the lapse), then S2 holds a password session and the key
@@ -675,7 +678,7 @@ describe("callback route end to end (claim, sign-in, subject change)", () => {
     expect(await getClaim(user.id)).toBeNull();
   });
 
-  it("a lock that stays taken answers 503 retryable (login, key create, claim callback), with no session and no change", async () => {
+  it("a lock that stays taken answers 503 retryable (login, key create) and a cleared, neutral failure at the callback (its pre-login record is spent), with no session and no change", async () => {
     setOidcDepsForTesting(deps());
     const { user, key, cookie } = await legacy();
     const start = await claimHandler(new Request("http://portal.test/api/auth/claim", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ api_key: key }) }), { ip: "1.2.3.4" } as any);
@@ -692,11 +695,16 @@ describe("callback route end to end (claim, sign-in, subject change)", () => {
     ]);
     release();
     await held;
-    for (const r of [login, keyPost, cb2]) {
+    for (const r of [login, keyPost]) {
       expect(r.status).toBe(503);
       expect(r.headers.get("retry-after")).toBeTruthy();
     }
     expect(login.headers.get("set-cookie")).toBeNull();
+    // the callback's pre-login record is already consumed: no retryable 503, the cookie is cleared, a neutral failure
+    expect(cb2.status).toBe(302);
+    expect(cb2.headers.get("location")).toBe("/app.html?claim_error=busy");
+    expect(cb2.headers.get("retry-after")).toBeNull();
+    expect(cb2.headers.getSetCookie().some((c) => c.startsWith("__Host-ff_prelogin=") && c.includes("Max-Age=0"))).toBe(true);
     expect(cb2.headers.getSetCookie().some((c) => c.startsWith("__Host-ff_session=") && !c.includes("Max-Age=0"))).toBe(false);
     expect(await getClaim(user.id)).toBeNull();
     expect((await getUserById(user.id))!.keys).toHaveLength(1);
@@ -707,7 +715,7 @@ describe("callback route end to end (claim, sign-in, subject change)", () => {
     const plain = await legacy(); // no claim: a valid session reaches the key lock
     const second = await issueKey((await getUserById(plain.user.id))!, "second");
     const store = await portalStore();
-    await store.setJSON("claims/" + user.id, { issuer: PINNED_ISSUER, subject: SUB, status: "pending", proof_key: "x", at: "t", expires_at: new Date(Date.now() - 1000).toISOString() });
+    await store.setJSON("claims/" + user.id, { issuer: PINNED_ISSUER, subject_hash: subjectHash(PINNED_ISSUER, SUB), status: "pending", proof_key: "x", at: "t", expires_at: new Date(Date.now() - 1000).toISOString() });
     let release!: () => void;
     let release2!: () => void;
     const held = withUserLock(user.id, () => new Promise<void>((r) => (release = r)));
@@ -726,6 +734,22 @@ describe("callback route end to end (claim, sign-in, subject change)", () => {
     expect(del.status).toBe(503);
     expect((await lookupKey(second.plaintext))!.ref.revoked).toBe(false);
     void key;
+  }, 20000);
+
+  it("R4-3: a wrong password answers 401 at once, with the lock held and a lapsed claim in place; only a right password reaches the 503", async () => {
+    const { user } = await legacy();
+    const store = await portalStore();
+    await store.setJSON("claims/" + user.id, { issuer: PINNED_ISSUER, subject_hash: subjectHash(PINNED_ISSUER, SUB), status: "pending", proof_key: "x", at: "t", expires_at: new Date(Date.now() - 1000).toISOString() });
+    let release!: () => void;
+    const held = withUserLock(user.id, () => new Promise<void>((r) => (release = r)));
+    await new Promise((r) => setTimeout(r, 20));
+    const t0 = Date.now();
+    const wrong = await authHandler(new Request("http://portal.test/api/auth/login", { method: "POST", body: JSON.stringify({ email: user.email, password: "wrong horse battery" }) }), { ip: "4.4.4.4" } as any);
+    expect(Date.now() - t0).toBeLessThan(1500);
+    expect(wrong.status).toBe(401);
+    expect((await wrong.json()).error.code).toBe("invalid_credentials");
+    release();
+    await held;
   }, 20000);
 
   it("logout with no live session answers 204 with NO Set-Cookie (a cross-site POST cannot clear a cookie)", async () => {
