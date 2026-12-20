@@ -1,0 +1,49 @@
+// ADR-0170 T3 rows owned by C-W4-53, as DATA so a change is a table edit (T3, C-W4-53).
+// Any (state, event) pair not listed here is "refuse, no change" (T15).
+// Left out on purpose:
+//  - row 11 (dispute won/lost): a record cannot tell won/lost/operator hold apart (C4 OPEN-6); it is operator entry.
+//  - row 8c (export-only + granting record): not in this slice's brief; refused (fails closed) until built.
+//  - rows 7, 14-16 (timers, notices, destroy): C-W4-27 / C-W4-29. Rows 1-6, 12, 17-21: other items.
+import type { EstateState, EventKind } from "./types.ts";
+
+export type GuardName = "none" | "no_dispute_and_not_replayed_expiry" | "sequence_above_window";
+export type ActionName = "stop" | "dispute" | "resume" | "end_window" | "mark_pending_stop" | "stop_at_ready";
+
+export interface Row {
+  id: string;
+  from: readonly EstateState[];
+  events: readonly EventKind[];
+  guard: GuardName;
+  action: ActionName;
+}
+
+const REMOVING: readonly EventKind[] = ["failed_renewal", "reversed_payment"];
+const NON_DESTROYED_BEFORE_DESTROY: readonly EstateState[] = [
+  "running", "stopped", "export-only", "resuming", "destroy-eligible", "awaiting-protected-act",
+];
+
+export const ROWS: readonly Row[] = [
+  { id: "8", from: ["running"], events: ["failed_renewal"], guard: "none", action: "stop" },
+  // Row 9 is present but unreachable until C4 OPEN-6: no record status maps to `reversed_payment`.
+  { id: "9", from: ["running"], events: ["reversed_payment"], guard: "none", action: "stop" },
+  { id: "8a", from: ["export-only"], events: REMOVING, guard: "sequence_above_window", action: "end_window" },
+  { id: "8b", from: ["resuming"], events: REMOVING, guard: "none", action: "stop" },
+  { id: "10", from: NON_DESTROYED_BEFORE_DESTROY, events: ["dispute"], guard: "none", action: "dispute" },
+  { id: "13", from: ["stopped", "destroy-eligible", "awaiting-protected-act"], events: ["grant"],
+    guard: "no_dispute_and_not_replayed_expiry", action: "resume" },
+  { id: "2b", from: ["provisioning"], events: [...REMOVING, "dispute"], guard: "none", action: "mark_pending_stop" },
+  { id: "2b-done", from: ["provisioning"], events: ["provisioned"], guard: "none", action: "stop_at_ready" },
+];
+
+// C4 OPEN-6 fail-closed default (also a table). L1: past_due is NOT a grant for a platform estate.
+// Any other status (unpaid, canceled, incomplete, incomplete_expired, paused, unknown) -> other_status:
+// no stop_reason exists for it (C4 OPEN-2), so no change and an alert.
+export const STATUS_EVENT: Readonly<Record<string, EventKind>> = {
+  active: "grant", trialing: "grant", comp: "grant",
+  past_due: "failed_renewal",
+  hold: "dispute", // stricter reading; dispute vs operator hold is OPEN-6
+};
+
+export function findRow(state: EstateState, event: EventKind): Row | null {
+  return ROWS.find((r) => r.from.includes(state) && r.events.includes(event)) ?? null;
+}
