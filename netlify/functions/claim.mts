@@ -5,7 +5,7 @@
 import type { Context, Config } from "@netlify/functions";
 import { checkProof, proofKeyHash } from "../../src/lib/claim";
 import { startSignIn, oidcEnabled, PRELOGIN_TTL } from "../../src/lib/oidc";
-import { takeAttempt } from "../../src/lib/authlimit";
+import { takeAttempt, limitedAlertLine } from "../../src/lib/authlimit";
 import { claimPendingTtlS } from "../../src/lib/claimstate";
 import { hostCookie, PRELOGIN_COOKIE } from "../../src/lib/cookies";
 
@@ -21,7 +21,11 @@ export default async (req: Request, context: Context): Promise<Response> => {
   if (req.method !== "POST") return refuse(405, "method_not_allowed");
   if (!oidcEnabled()) return refuse(404, "oidc_disabled");
   // The pending-claim lifetime is a required config value; without it no claim starts (fail closed).
-  if (claimPendingTtlS() === null) return refuse(503, "open_value_unset");
+  // Answered like the unset global cap: a generic 503 that names no setting, logged through the rate-limited ALERT helper.
+  if (claimPendingTtlS() === null) {
+    limitedAlertLine("claim_pending_ttl_unset", "CLAIM_PENDING_TTL_S is missing or invalid; claims are refused");
+    return refuse(503, "sign_in_unavailable");
+  }
   let body: any;
   try { body = await req.json(); } catch { return refuse(400, "bad_json"); }
   const hash = proofKeyHash(body?.api_key);

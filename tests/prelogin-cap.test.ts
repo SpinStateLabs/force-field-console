@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import authHandler from "../netlify/functions/auth.mts";
 import claimHandler from "../netlify/functions/claim.mts";
 import oidcHandler from "../netlify/functions/oidc.mts";
-import { takeAttempt, preloginGlobalCap, _resetAlertState } from "../src/lib/authlimit";
+import { takeAttempt, preloginGlobalCap, contendedAdmitted, _resetAlertState } from "../src/lib/authlimit";
 import { portalStore } from "../src/lib/store";
 import { freshStore } from "./helpers";
 
@@ -103,13 +103,16 @@ describe("global pre-login cap", () => {
 describe("global counter contention (F2) and ALERT limits (F6)", () => {
   const errLines = (log: any, name: string) => log.mock.calls.filter((c: any[]) => String(c[0]).includes(name)).map((c: any[]) => c.join(" "));
   /** Make every write to the global counter fail, as under heavy contention. */
-  async function failGlobalCas() {
+  async function failGlobalCas(prefix = "authlimit/prelogin_global/") {
     const store = (await portalStore()) as any;
-    const isG = (k: string) => k.startsWith("authlimit/prelogin_global/");
+    const isG = (k: string) => k.startsWith(prefix);
     const ifNew = store.setJSONIfNew.bind(store), ifMatch = store.setJSONIfMatch.bind(store);
     store.setJSONIfNew = async (k: string, v: any) => (isG(k) ? false : ifNew(k, v));
     store.setJSONIfMatch = async (k: string, v: any, e: string) => (isG(k) ? false : ifMatch(k, v, e));
+    return () => { store.setJSONIfNew = ifNew; store.setJSONIfMatch = ifMatch; }; // contention clears
   }
+  const win = (d: Date) => Math.floor(d.getTime() / 1000 / 900);
+  const sharedCount = async (d: Date) => ((await (await portalStore()).get(`authlimit/prelogin_global/${win(d)}`, { type: "json" })) as any)?.count ?? 0;
 
   it("a forced global CAS failure admits the attempt and logs the contention ALERT", async () => {
     process.env.PRELOGIN_GLOBAL_CAP = "5";
@@ -120,7 +123,7 @@ describe("global counter contention (F2) and ALERT limits (F6)", () => {
   });
 
   it("admission never skips a per-source refusal: a source over its own limit is refused while the global CAS fails", async () => {
-    process.env.PRELOGIN_GLOBAL_CAP = "5";
+    process.env.PRELOGIN_GLOBAL_CAP = "100"; // above the per-source 30, so only the per-source limit refuses
     vi.spyOn(console, "error").mockImplementation(() => {});
     await failGlobalCas();
     for (let i = 0; i < 30; i++) expect((await takeAttempt("oidc_start", "203.0.113.7", "", at)).allowed, "attempt " + i).toBe(true);
@@ -151,5 +154,106 @@ describe("global counter contention (F2) and ALERT limits (F6)", () => {
     const lines = errLines(log, "prelogin_global_cap_unset");
     expect(lines).toHaveLength(2);
     expect(lines[1]).toContain("count=6");
+  });
+
+  it("R1: 200 concurrent attempts from distinct sources with cap 20 and a failing global CAS admit exactly cap, refuse the rest as over-cap", async () => {
+    process.env.PRELOGIN_GLOBAL_CAP = "20";
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await failGlobalCas();
+    const rs = await Promise.all(Array.from({ length: 200 }, (_, i) => takeAttempt("oidc_start", "198.51." + Math.floor(i / 250) + "." + (i % 250), "", at)));
+    const admitted = rs.filter((r) => r.allowed).length;
+    expect(admitted).toBe(20);
+    for (const r of rs.filter((x) => !x.allowed)) { expect((r as any).reason).toBeUndefined(); expect((r as any).retry_after_s).toBeGreaterThan(0); }
+    expect(contendedAdmitted()).toBe(20);
+  });
+
+  it("R1: the budget is per window: a new window starts a fresh budget", async () => {
+    process.env.PRELOGIN_GLOBAL_CAP = "3";
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await failGlobalCas();
+    const next = new Date(at.getTime() + 900_000);
+    for (let i = 0; i < 3; i++) expect((await takeAttempt("login", "203.0.113." + i, "a@example.com", at)).allowed).toBe(true);
+    expect((await takeAttempt("login", "203.0.113.9", "a@example.com", at)).allowed).toBe(false);
+    for (let i = 0; i < 3; i++) expect((await takeAttempt("login", "203.0.114." + i, "a@example.com", next)).allowed, "next " + i).toBe(true);
+    expect((await takeAttempt("login", "203.0.114.9", "a@example.com", next)).allowed).toBe(false);
+  });
+
+  it("R1: once contention clears, the pending admissions are added to the shared counter in the same window", async () => {
+    process.env.PRELOGIN_GLOBAL_CAP = "20";
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const restore = await failGlobalCas();
+    for (let i = 0; i < 3; i++) expect((await takeAttempt("login", "203.0.113." + i, "a@example.com", at)).allowed).toBe(true);
+    expect(await sharedCount(at)).toBe(0);
+    restore();
+    expect((await takeAttempt("login", "203.0.113.50", "a@example.com", at)).allowed).toBe(true);
+    expect(await sharedCount(at)).toBe(4); // 3 pending + this attempt
+    expect((await takeAttempt("login", "203.0.113.51", "a@example.com", at)).allowed).toBe(true);
+    expect(await sharedCount(at)).toBe(5); // pending was added once only
+  });
+
+  it("R1: pending from a past window is not added to a later window's counter", async () => {
+    process.env.PRELOGIN_GLOBAL_CAP = "20";
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const restore = await failGlobalCas();
+    for (let i = 0; i < 3; i++) await takeAttempt("login", "203.0.113." + i, "a@example.com", at);
+    restore();
+    const next = new Date(at.getTime() + 900_000);
+    expect((await takeAttempt("login", "203.0.113.50", "a@example.com", next)).allowed).toBe(true);
+    expect(await sharedCount(next)).toBe(1);
+    expect(await sharedCount(at)).toBe(0);
+  });
+
+  it("R1: pending that pushes the counter past the cap makes later attempts answer full", async () => {
+    process.env.PRELOGIN_GLOBAL_CAP = "4";
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const restore = await failGlobalCas();
+    for (let i = 0; i < 4; i++) await takeAttempt("login", "203.0.113." + i, "a@example.com", at);
+    restore();
+    expect((await takeAttempt("login", "203.0.113.50", "a@example.com", at)).allowed).toBe(true); // counter 0 < cap: written as 4 + 1
+    expect(await sharedCount(at)).toBe(5);
+    expect((await takeAttempt("login", "203.0.113.51", "a@example.com", at)).allowed).toBe(false);
+  });
+
+  it("N-B: a forced per-source CAS failure is refused, not admitted, and spends nothing of the global budget", async () => {
+    process.env.PRELOGIN_GLOBAL_CAP = "20";
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await failGlobalCas("authlimit/oidc_start/ip/");
+    const r = await takeAttempt("oidc_start", "203.0.113.1", "", at);
+    expect(r).toMatchObject({ allowed: false });
+    expect((r as any).retry_after_s).toBeGreaterThan(0);
+    expect(contendedAdmitted()).toBe(0);
+    expect(await sharedCount(at)).toBe(0);
+  });
+
+  it("the contended_admitted metric is read by contendedAdmitted() and carried on the ALERT line", async () => {
+    process.env.PRELOGIN_GLOBAL_CAP = "5";
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(contendedAdmitted()).toBe(0);
+    await failGlobalCas();
+    for (let i = 0; i < 3; i++) await takeAttempt("login", "203.0.113." + i, "a@example.com", new Date(at.getTime() + i * 1000));
+    expect(contendedAdmitted()).toBe(3);
+    await takeAttempt("login", "203.0.113.9", "a@example.com", new Date(at.getTime() + 61_000));
+    const lines = errLines(log, "prelogin_global_cap_contention");
+    expect(lines[0]).toContain("contended_admitted=1");
+    expect(lines[1]).toContain("contended_admitted=4");
+  });
+
+  it("claim: an unset or invalid CLAIM_PENDING_TTL_S answers the generic 503, names no setting, and logs a rate-limited ALERT", async () => {
+    process.env.PRELOGIN_GLOBAL_CAP = "20";
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const post = (ip: string) => claimHandler(new Request("http://portal.test/api/auth/claim", { method: "POST", body: JSON.stringify({ api_key: "ff_live_" + "0".repeat(40) }) }), { ip } as any);
+    for (const v of [undefined, "99", "abc"]) {
+      if (v === undefined) delete process.env.CLAIM_PENDING_TTL_S; else process.env.CLAIM_PENDING_TTL_S = v;
+      const r = await post("203.0.113.1");
+      expect(r.status).toBe(503);
+      const text = JSON.stringify(await r.json());
+      expect(text).toContain("sign_in_unavailable");
+      expect(text).not.toMatch(/CLAIM_PENDING|TTL|setting|open_value_unset/i);
+    }
+    delete process.env.CLAIM_PENDING_TTL_S;
+    // 3 requests so far in one 60 s window: exactly one ALERT line, the claim_pending_ttl_unset one
+    const lines = errLines(log, "claim_pending_ttl_unset");
+    expect(lines).toHaveLength(1);
+    expect(log.mock.calls.some((c) => c.join(" ").includes("open_value_unset"))).toBe(false);
   });
 });

@@ -83,17 +83,20 @@ export function preloginGlobalCap(): number | null {
   return raw !== undefined && /^[1-9][0-9]{0,8}$/.test(raw) ? Number(raw) : null;
 }
 
-/** One counted attempt against `key`: "ok", "full" (the counter is at its limit), or "contended" (not written after a few tries). */
-async function count(store: Awaited<ReturnType<typeof portalStore>>, key: string, max: number): Promise<"ok" | "full" | "contended"> {
+/**
+ * One counted attempt against `key`: "ok", "full" (the counter is at its limit), or "contended" (not written after a few
+ * tries). `add` is what one write adds (1 for an attempt; 1 plus the instance's pending admissions for the global counter).
+ */
+async function count(store: Awaited<ReturnType<typeof portalStore>>, key: string, max: number, add = 1): Promise<"ok" | "full" | "contended"> {
   for (let i = 0; i < WRITE_TRIES; i++) {
     const cur = await store.getWithEtag(key);
     if (!cur) {
-      if (await store.setJSONIfNew(key, { count: 1 })) return "ok";
+      if (await store.setJSONIfNew(key, { count: add })) return "ok";
       continue;
     }
     const n = Number((cur.data as { count?: number }).count);
     if (!Number.isFinite(n) || n >= max) return "full";
-    if (await store.setJSONIfMatch(key, { count: n + 1 }, cur.etag)) return "ok";
+    if (await store.setJSONIfMatch(key, { count: n + add }, cur.etag)) return "ok";
   }
   return "contended";
 }
@@ -114,8 +117,19 @@ function limitedAlert(name: string, detail: string, now: Date): void {
   st.last = t;
   st.n = 0;
 }
-/** Test hook: forget the alert rate-limit state. */
-export function _resetAlertState(): void { alertState.clear(); }
+/** Same limiter for other entry points (claim.mts uses it for the unset pending lifetime). */
+export function limitedAlertLine(name: string, detail: string, now: Date = new Date()): void { limitedAlert(name, detail, now); }
+
+/**
+ * Per-instance state for GLOBAL pre-login admissions made while the shared counter could not be written (contention), for
+ * the window `window`. `admitted` is the budget used (never above the cap); `pending` is the part not yet added to the
+ * shared counter (added with the next successful global write in the same window; dropped when the window ends).
+ */
+const contention = { window: -1, admitted: 0, pending: 0 };
+/** Contended, uncounted admissions made by this instance in the last window it served (the `contended_admitted` metric). */
+export function contendedAdmitted(): number { return contention.admitted; }
+/** Test hook: forget the alert rate-limit state and the per-instance contention state. */
+export function _resetAlertState(): void { alertState.clear(); contention.window = -1; contention.admitted = 0; contention.pending = 0; }
 
 export type AttemptResult =
   | { allowed: true }
@@ -153,11 +167,26 @@ export async function takeAttempt(
   // source past its own limit cannot exhaust the cap for everyone else.
   if (prelogin && cap !== null) {
     const window = Math.floor(seconds / PRELOGIN_CAP_WINDOW_S);
-    const g = await count(store, `authlimit/prelogin_global/${window}`, cap);
-    if (g === "full") return { allowed: false, retry_after_s: Math.max(1, (window + 1) * PRELOGIN_CAP_WINDOW_S - seconds) };
-    // Contention (F2, coordinator ruling 2026-12-20, b): the shared counter could not be written after its tries. ADMIT: the
-    // per-source rules above already passed and stay hard; under contention the global cap is soft. Logged, rate-limited.
-    if (g === "contended") limitedAlert("prelogin_global_cap_contention", "global counter not writable; attempt admitted (per-source limits applied)", now);
+    const retry = Math.max(1, (window + 1) * PRELOGIN_CAP_WINDOW_S - seconds);
+    if (contention.window !== window) { contention.window = window; contention.admitted = 0; contention.pending = 0; } // a past window's pending is dropped
+    const flush = contention.pending;
+    const g = await count(store, `authlimit/prelogin_global/${window}`, cap, 1 + flush);
+    if (g === "full") return { allowed: false, retry_after_s: retry };
+    if (g === "ok") {
+      // the write carried the pending admissions of THIS window into the shared counter (best effort)
+      if (contention.window === window) contention.pending = Math.max(0, contention.pending - flush);
+    } else {
+      // Contention (F2; R1 red-team): the shared counter could not be written after its tries. Each instance admits at most
+      // `cap` such attempts per window (the per-source rules above already passed and stay hard); past that, refuse as over-cap.
+      if (contention.window !== window) { contention.window = window; contention.admitted = 0; contention.pending = 0; }
+      if (contention.admitted >= cap) {
+        limitedAlert("prelogin_global_cap_contention", "global counter not writable; attempt refused (instance budget spent) contended_admitted=" + contention.admitted, now);
+        return { allowed: false, retry_after_s: retry };
+      }
+      contention.admitted++;
+      contention.pending++;
+      limitedAlert("prelogin_global_cap_contention", "global counter not writable; attempt admitted (per-source limits applied) contended_admitted=" + contention.admitted, now);
+    }
   }
   return { allowed: true };
 }
