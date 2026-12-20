@@ -36,11 +36,14 @@ export const ROWS: readonly Row[] = [
 ];
 
 // C4 OPEN-6 fail-closed default (also a table). L1: past_due is NOT a grant for a platform estate.
-// Any other status (unpaid, canceled, incomplete, incomplete_expired, paused, unknown) -> other_status:
-// no stop_reason exists for it (C4 OPEN-2), so no change and an alert.
+// Owner ruling 2026-12-20 (C4 OPEN-2, PR 70): the known non-payment statuses stop like a failed renewal
+// (row 8, same 90-day window). T1 has no distinct reason for a cancellation, so it is recorded as
+// failed_renewal until an ADR-0170 amendment adds one.
+// Any other status (incomplete, paused, unknown) -> other_status: no change and an alert.
 export const STATUS_EVENT: Readonly<Record<string, EventKind>> = {
   active: "grant", trialing: "grant", comp: "grant",
   past_due: "failed_renewal",
+  unpaid: "failed_renewal", canceled: "failed_renewal", incomplete_expired: "failed_renewal",
   hold: "dispute", // stricter reading; dispute vs operator hold is OPEN-6
 };
 

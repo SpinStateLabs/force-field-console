@@ -12,7 +12,7 @@ const stoppedBase = (state: EstateState): EstateRecord => base({
 });
 
 const SCENARIOS: Record<string, Input> = {
-  grant: rec("active"), past_due: rec("past_due"), hold: rec("hold"), other: rec("unpaid"),
+  grant: rec("active"), past_due: rec("past_due"), hold: rec("hold"), other: rec("paused"), canceled: rec("canceled"),
   unverified: rec("past_due", { verified: false }), stale: rec("past_due", { sequence: 10 }),
   older: rec("past_due", { issued_at: 1 }), expiredGrant: rec("active", { expires_at: NOW }),
   timer: { type: "timer" }, none: { type: "none" }, provisioned: { type: "provisioned" },
@@ -21,6 +21,7 @@ const PRE_DESTROY: EstateState[] = ["running", "stopped", "export-only", "resumi
 // Independent hand-written expectation of T3 (rows in scope); null = refuse, no change.
 function expected(state: EstateState, s: string): string | null {
   if (s === "none") s = "past_due"; // level-triggered replay of the stored past_due record
+  if (s === "canceled") s = "past_due"; // owner ruling on C4 OPEN-2: known non-pay stops like a failed renewal
   if (s === "past_due") return ({ running: "8", "export-only": "8a", resuming: "8b", provisioning: "2b" } as Record<string, string>)[state] ?? null;
   if (s === "hold") return state === "provisioning" ? "2b" : PRE_DESTROY.includes(state) ? "10" : null;
   if (s === "grant") return ["stopped", "destroy-eligible", "awaiting-protected-act"].includes(state) ? "13" : null;
@@ -50,8 +51,15 @@ describe("rules", () => {
       expect(decide(base(), rec(st), NOW).next.stop_reason).not.toBe("reversed_payment");
     }
   });
+  it("known non-pay statuses stop like a failed renewal, with the 90-day window (C4 OPEN-2 ruling)", () => {
+    for (const st of ["unpaid", "canceled", "incomplete_expired"]) {
+      const d = decide(base(), rec(st), NOW);
+      expect(d.row).toBe("8");
+      expect(d.next).toMatchObject({ state: "stopped", stop_reason: "failed_renewal", stopped_at: NOW, destroy_after: NOW + 7_776_000 });
+    }
+  });
   it("other statuses: no change, alert naming OPEN-2/OPEN-6, never an out-of-enum reason", () => {
-    for (const st of ["unpaid", "canceled", "incomplete", "incomplete_expired", "paused", "bogus"]) {
+    for (const st of ["incomplete", "paused", "bogus"]) {
       const d = decide(base(), rec(st), NOW);
       expect(d.next.state).toBe("running"); expect(d.next.stop_reason).toBeNull();
       expect(d.alerts[0]).toMatch(/OPEN-2\/OPEN-6/);
