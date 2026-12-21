@@ -22,7 +22,7 @@ describe("row 12: export-only start, through the table", () => {
     const e = state === "stopped" ? stopped() : base({ state, stop_reason: state === "running" ? null : "failed_renewal",
       record: { sequence: 10, issued_at: 1, status: "past_due", expires_at: null } });
     const d = decide(e, REQ, NOW, CTX);
-    expect(d.row).toBe(state === "stopped" ? "12" : state === "export-only" ? "12a" : null); // an open window just moves on
+    expect(d.row).toBe(state === "stopped" ? "12" : state === "export-only" ? "12b" : null); // an open window just moves on (no window sequence: ended, not started)
     if (state !== "stopped" && state !== "export-only") { expect(d.next).toBe(e); expect(d.effects).toEqual([]); }
   });
 
@@ -51,9 +51,13 @@ describe("row 12: export-only start, through the table", () => {
       refused(stopped(), { ...CTX, storeRestored: true });
       expect(decide(stopped(), REQ, NOW, { ...CTX, storeRestored: true, freshPullDone: true }).row).toBe("12");
     });
-    it("limit unset (fail closed), zero, negative, fractional, NaN", () => {
-      expect(decide(stopped(), REQ, NOW).row).toBeNull(); refused(stopped(), {});
+    it("limit set but invalid: zero, negative, fractional, NaN", () => {
       for (const l of [0, -1, 1.5, NaN]) refused(stopped(), { exportWindowLimit: l });
+    });
+    it("limit unset = the T5 floor of one window per hold: first accepted, second refused", () => {
+      expect(decide(stopped(), REQ, NOW).row).toBe("12");
+      expect(decide(stopped({ export_windows_used: 0 }), REQ, NOW, {}).row).toBe("12");
+      refused(stopped({ export_windows_used: 1 }), {});
     });
     it("limit reached", () => { refused(stopped({ export_windows_used: 2 })); refused(stopped({ export_windows_used: 3 })); });
     it("garbage count refuses", () => { refused(stopped({ export_windows_used: -1 })); refused(stopped({ export_windows_used: 0.5 })); });
@@ -77,14 +81,25 @@ describe("row 12: export-only start, through the table", () => {
       expect(d.next.export_started_at).toBe(NOW);
       const p = fakePorts();
       const r = await apply(d, p, NOW + 5);
-      expect(p.calls).toEqual(["leaseHeld", "startMachine:export-only", "exportJob"]);
+      expect(p.calls).toEqual(["leaseHeld", "startMachine:export-only", "leaseHeld", "exportJob"]);
       expect(r.record).toMatchObject({ state: "export-only", export_started_at: NOW, export_done_at: NOW + 5 });
     });
     it("a failing job alerts and is still marked done", async () => {
       const p = fakePorts({ exportFails: true });
       const r = await apply(decide(open(), { type: "none" }, NOW, CTX), p, NOW);
-      expect(p.calls).toEqual(["leaseHeld", "startMachine:export-only", "exportJob", "alert"]);
+      expect(p.calls).toEqual(["leaseHeld", "startMachine:export-only", "leaseHeld", "exportJob", "alert"]);
       expect(r.record.export_done_at).toBe(NOW);
+    });
+    it("lease lost between start and job (ADR-0165 D5d): job skipped, alert, marked done so 12b ends the window", async () => {
+      const p = fakePorts(); let n = 0; p.leaseHeld = () => { p.calls.push("leaseHeld"); return ++n < 2; };
+      const r = await apply(decide(open(), { type: "none" }, NOW, CTX), p, NOW);
+      expect(p.calls).toEqual(["leaseHeld", "startMachine:export-only", "leaseHeld", "alert"]);
+      expect(r.record.export_done_at).toBe(NOW);
+      expect(decide(r.record, { type: "none" }, NOW + 1, CTX).row).toBe("12b");
+    });
+    it("a window with a dispute open is ended, never started (mayStart dispute arm)", () => {
+      expect(decide(open({ dispute_open: true }), { type: "none" }, NOW, CTX).row).toBe("12b");
+      expect(decide(open({ window_record_sequence: null }), { type: "none" }, NOW, CTX).row).toBe("12b");
     });
     it("12b: job done (or started with no done marker) ends the window: stopMachine only, clock and stamps untouched", async () => {
       for (const over of [{ export_started_at: NOW, export_done_at: NOW + 1 }, { export_started_at: NOW }]) {
@@ -179,12 +194,12 @@ describe("sweeper replay and export through reconcileOnce", () => {
 
   const ops = (p: { calls: string[] }) => p.calls.filter((c) => c !== "leaseHeld");
 
-  it("export request via the sweeper, three sweeps: accept (write only), job, end; limit unset refuses", async () => {
+  it("export request via the sweeper, three sweeps: accept (write only), job, end; limit unset = floor of one", async () => {
     const e = stopped(); putEstate(db, e, new Date(NOW * 1000));
     const p0 = fakePorts();
-    expect((await reconcileOnce(deps(p0, REQ))).estates[0]!.outcome).toBe("no_change"); // limit unset
+    expect((await reconcileOnce(deps(p0, REQ, { exportWindowLimit: 0 }))).estates[0]!.outcome).toBe("no_change"); // invalid limit
     expect(ops(p0)).toEqual([]);
-    const lim = { exportWindowLimit: 1 };
+    const lim = {}; // unset: the T5 floor of 1
     const a = fakePorts();
     expect((await reconcileOnce(deps(a, REQ, lim))).estates[0]!.outcome).toBe("row_12");
     expect(ops(a)).toEqual([]); // persisted, no machine call yet
@@ -202,6 +217,16 @@ describe("sweeper replay and export through reconcileOnce", () => {
     await reconcileOnce(deps(d, REQ, lim)); // limit reached
     expect(ops(d)).toEqual([]);
     expect([a, b, c, d].some((x) => x.calls.some((y) => /remint|gateway|notice/.test(y)))).toBe(false);
+  });
+
+  it("lease lost before the start marker: nothing written, no machine call", async () => {
+    putEstate(db, decide(stopped(), REQ, NOW, CTX).next, new Date(NOW * 1000));
+    const before = JSON.stringify(loadEstate(db, stopped().estate_id));
+    let n = 0; const p = fakePorts();
+    // sweep-start check passes; the check before the marker write fails
+    const s = await reconcileOnce(deps(p, { type: "none" }, { lease: { guardAct: () => { if (++n > 1) throw new Error("lease_expired"); } } }));
+    expect(s.estates[0]!.outcome).toBe("lease"); expect(ops(p)).toEqual([]);
+    expect(JSON.stringify(loadEstate(db, stopped().estate_id))).toBe(before);
   });
 
   it("persist-before-start: if the start marker cannot be written, no machine call is made", async () => {

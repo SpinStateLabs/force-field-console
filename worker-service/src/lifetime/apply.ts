@@ -1,7 +1,8 @@
 // Executor (ADR-0170 T3 row 22, T5, T6). Effects run through injected ports; fakes only in tests.
 // Ordering (simplest correct): lease check first; then effects in decision order, stop before dormant before gateway
-// before notice. Every effect is idempotent, so any failure aborts and persists only the verified record (the decided
-// state is not recorded as stopped; the next sweep replays the record and retries) and raises an alert. The notice is the exception: a refused or failed
+// before notice. Every effect is idempotent, so any failure aborts, returns applied:false with the prior state (the
+// verified record is carried in the return value, but reconcile.ts persists NOTHING on applied:false) and raises an
+// alert; the retry depends on the record port returning the record again on the next sweep. The notice is the exception: a refused or failed
 // notice never blocks the stop; its stamp stays unset and it is requested again next sweep (T7).
 import type { Decision, EstateRecord, StopReason } from "./types.ts";
 
@@ -74,8 +75,11 @@ async function resume(d: Decision, ports: Ports): Promise<Applied> {
 // "stopped, reason"), run the job, mark it done. Success or failure, the marker is set; a failure alerts. The machine
 // is stopped by row 12b on the next sweep, never here, so a crash anywhere in this step converges the same way.
 async function exportJob(d: Decision, ports: Ports, now: number): Promise<Applied> {
+  // A failed bundle build is not retried here: "build fails: retried in the window" (row 12) is C-W4-28's, with the bundle.
   try {
     await ports.startMachine({ mode: "export-only" });
+    // ADR-0165 D5d: re-check the lease before the job. Lost: skip the job; row 12b ends the window and stops the machine.
+    if (!(await ports.leaseHeld())) throw new Error("lease lost after start; job skipped, window ends on the next sweep");
     await ports.runExportJob();
   } catch (err) { await ports.alert(`export window job failed for ${d.prev.estate_id}: ${(err as Error).message}`); }
   return { record: { ...d.next, export_done_at: now }, applied: true };

@@ -75,7 +75,10 @@ function guardPasses(row: Row, e: EstateRecord, replay: boolean, rec: RecordInFo
     case "sequence_above_window":
       return rec !== null && e.window_record_sequence !== null && rec.sequence > e.window_record_sequence;
     case "export_allowed": { // T5: no dispute, a listed reason, a record in force to pin, and a set limit not yet reached
-      const limit = ctx.exportWindowLimit; // [placeholder] in ADR-0170 T5: unset refuses
+      // ADR-0170 T5: "at least one export-only window per hold (floor); at most [placeholder] windows per hold ... (fail
+      // closed means no launch, never zero windows)". The maximum is a [placeholder], so unset means the T5 floor of 1.
+      // A value that is set but not a positive integer (0, negative, fractional, NaN) is invalid and refuses.
+      const limit = ctx.exportWindowLimit === undefined ? 1 : ctx.exportWindowLimit;
       const used = e.export_windows_used ?? 0;
       return !e.dispute_open && e.stop_reason !== null && EXPORT_REASONS.includes(e.stop_reason) && e.record !== null &&
         typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && Number.isInteger(used) && used >= 0 && used < limit;
@@ -145,7 +148,7 @@ export function decideEvent(e: EstateRecord, kind: EventKind, rec: RecordInForce
 /** An export-only estate that no record row moved: start the job (once, if safe) or end the window. A stop is always safe. */
 function windowStep(e: EstateRecord, now: number, ctx: Ctx, open: Decision): Decision {
   const restored = ctx.storeRestored === true && ctx.freshPullDone !== true;
-  const mayStart = e.export_started_at == null && (PROFILES as readonly string[]).includes(e.profile) && !restored && !e.dispute_open;
+  const mayStart = e.export_started_at == null && e.window_record_sequence !== null && (PROFILES as readonly string[]).includes(e.profile) && !restored && !e.dispute_open;
   const kind: EventKind = mayStart ? "window_start" : "window_end";
   const d = decideEvent(open.next, kind, open.next.record, true, now, ctx);
   return d.row === null ? open : { ...d, prev: open.prev, alerts: [...open.alerts, ...d.alerts] };

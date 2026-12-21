@@ -109,8 +109,8 @@ describe("rules", () => {
     expect(d.row).toBe("8a");
     expect(d.next).toMatchObject({ state: "stopped", destroy_after: e.destroy_after, stopped_at: e.stopped_at, notice_stop_sent_at: e.notice_stop_sent_at });
     expect(d.effects.some((x) => x.kind === "requestNotice")).toBe(false);
-    expect(decide({ ...e, window_record_sequence: null }, rec("past_due"), NOW).row).not.toBe("8a"); // unknown window: fail closed
-    expect(decide({ ...e, window_record_sequence: 11 }, rec("past_due"), NOW).row).not.toBe("8a"); // the stopping record never ends a window
+    expect(decide({ ...e, window_record_sequence: null }, rec("past_due"), NOW).row).toBe("12b"); // unknown window: fail closed, ended not started
+    expect(decide({ ...e, window_record_sequence: 11 }, rec("past_due"), NOW).row).toBe("12a"); // the stopping record never ends a window
   });
   it("row 8b: resume aborted by removing record, new clock", () => {
     const d = decide(stoppedBase("resuming"), rec("past_due"), NOW);

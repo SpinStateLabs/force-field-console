@@ -74,7 +74,7 @@ export type Input =
 
 export interface Ctx {
   storeRestored?: boolean; freshPullDone?: boolean;
-  /** T5 "at most [placeholder] windows per hold". Unset (or not a positive integer) refuses every export-only start: fail closed. */
+  /** T5 "at most [placeholder] windows per hold". Unset = the T5 floor of 1 window per hold; set but not a positive integer refuses. */
   exportWindowLimit?: number;
 }
 
