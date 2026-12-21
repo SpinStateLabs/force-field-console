@@ -47,9 +47,10 @@ export const ROWS: readonly Row[] = [
 // Owner ruling 2026-12-20 (C4 OPEN-2, PR 70): the known non-payment statuses stop like a failed renewal
 // (row 8, same 90-day window). T1 has no distinct reason for a cancellation, so it is recorded as
 // failed_renewal until an ADR-0170 amendment adds one.
-// Any other status (incomplete, paused, unknown) -> other_status: no change and an alert.
+// Any other status (incomplete, paused, trialing, unknown) -> other_status: no change and an alert.
+// A trial status is not a grant: it never starts or resumes a platform estate (ADR-0161 GR1).
 export const STATUS_EVENT: Readonly<Record<string, EventKind>> = {
-  active: "grant", trialing: "grant", comp: "grant",
+  active: "grant", comp: "grant",
   past_due: "failed_renewal",
   unpaid: "failed_renewal", canceled: "failed_renewal", incomplete_expired: "failed_renewal",
   hold: "dispute", // stricter reading; dispute vs operator hold is OPEN-6
