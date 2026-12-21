@@ -5,7 +5,7 @@
 import type { Context, Config } from "@netlify/functions";
 import { checkProof, proofKeyHash } from "../../src/lib/claim";
 import { startSignIn, oidcEnabled, PRELOGIN_TTL } from "../../src/lib/oidc";
-import { takeAttempt } from "../../src/lib/authlimit";
+import { takeAttempt, limitedAlertLine } from "../../src/lib/authlimit";
 import { claimPendingTtlS } from "../../src/lib/claimstate";
 import { hostCookie, PRELOGIN_COOKIE } from "../../src/lib/cookies";
 
@@ -20,13 +20,19 @@ const refuse = (status: number, code: string) => {
 export default async (req: Request, context: Context): Promise<Response> => {
   if (req.method !== "POST") return refuse(405, "method_not_allowed");
   if (!oidcEnabled()) return refuse(404, "oidc_disabled");
-  // The pending-claim lifetime is a required config value; without it no claim starts (fail closed).
-  if (claimPendingTtlS() === null) return refuse(503, "open_value_unset");
   let body: any;
   try { body = await req.json(); } catch { return refuse(400, "bad_json"); }
   const hash = proofKeyHash(body?.api_key);
   // Counted before any read, per source and per key (a malformed key counts against the source alone).
   const attempt = await takeAttempt("claim", context?.ip || "unknown", hash ?? "malformed");
+  if (!attempt.allowed && attempt.reason === "prelogin_cap_unset") return refuse(503, "sign_in_unavailable"); // PRELOGIN_GLOBAL_CAP missing or invalid (logged by takeAttempt)
+  // The pending-claim lifetime is a required config value; without it no claim starts (fail closed). Answered like the
+  // unset global cap and at the same point (after the body is read and the attempt counted, red-team F3): a generic 503 that
+  // names no setting, logged through the rate-limited ALERT helper.
+  if (claimPendingTtlS() === null) {
+    limitedAlertLine("claim_pending_ttl_unset", "CLAIM_PENDING_TTL_S is missing or invalid; claims are refused");
+    return refuse(503, "sign_in_unavailable");
+  }
   if (!attempt.allowed) console.error("claim refused", "too_many_attempts");
   if (!attempt.allowed) return json(429, { error: { code: "too_many_attempts", message: "Too many attempts." } }, { "retry-after": String(attempt.retry_after_s) });
   const proof = await checkProof(req, hash);

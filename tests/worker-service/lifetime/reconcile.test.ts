@@ -1,0 +1,167 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { join } from "node:path";
+import { DatabaseSync } from "../../../worker-service/src/db";
+import { openStore } from "../../../worker-service/src/store";
+import { verifyAudit } from "../../../worker-service/src/audit";
+import {
+  estateIds, lifetimeEnabled, loadEstate, putEstate, reconcileOnce, type EstateRecord, type Input, type ReconcileDeps,
+} from "../../../worker-service/src/lifetime/index.ts";
+import { tempDir } from "../helpers";
+import { NOW, base, fakePorts, rec, type Fake } from "./helpers";
+
+let t: ReturnType<typeof tempDir>;
+let db: DatabaseSync;
+beforeEach(() => { t = tempDir(); db = openStore(join(t.dir, "w.sqlite")); });
+afterEach(() => { db.close(); t.cleanup(); });
+
+const audit = (kind = "lifetime_transition") =>
+  db.prepare("SELECT body FROM audit_log WHERE kind = ? ORDER BY seq").all(kind).map((r) => JSON.parse(String(r.body)));
+
+function rig(over: Partial<ReconcileDeps> & { input?: Input; leaseHeld?: boolean } = {}) {
+  const ports: Fake = fakePorts();
+  const alerts: string[] = [];
+  let held = over.leaseHeld ?? true;
+  const deps: ReconcileDeps = {
+    enabled: true, db, nowS: () => NOW, alert: (m) => alerts.push(m), ports: () => ports,
+    lease: { guardAct: () => { if (!held) throw new Error("lease_expired"); } },
+    recordFor: async () => over.input ?? { type: "none" },
+    ...over,
+  };
+  return { deps, ports, alerts, setLease: (v: boolean) => { held = v; } };
+}
+const put = (e: EstateRecord = base()) => putEstate(db, e, new Date(NOW * 1000));
+const stored = (id = base().estate_id) => loadEstate(db, id)!;
+
+describe("lifetime persistence and reconcileOnce (C-W4-53 slice 2)", () => {
+  it("migrates a version-1 store in place and refuses a newer one", () => {
+    const p = join(t.dir, "old.sqlite");
+    const o = openStore(p); o.exec("DROP TABLE estate_lifetime; UPDATE meta SET v='1' WHERE k='schema_version'"); o.close();
+    const u = openStore(p);
+    expect(u.prepare("SELECT v FROM meta WHERE k='schema_version'").get()?.v).toBe("2");
+    expect(estateIds(u)).toEqual([]);
+    u.exec("UPDATE meta SET v='3' WHERE k='schema_version'"); u.close();
+    expect(() => openStore(p)).toThrow(/refusing/);
+  });
+
+  it("round-trips a record and refuses an unreadable one", () => {
+    const e = base({ state: "stopped", stop_reason: "failed_renewal", stopped_at: 5, destroy_after: 5 + 7_776_000 });
+    put(e);
+    expect(loadEstate(db, e.estate_id)).toEqual(e);
+    expect(loadEstate(db, "nope")).toBeNull();
+    db.prepare("UPDATE estate_lifetime SET body = '{\"estate_id\":\"x\"}'").run();
+    expect(() => loadEstate(db, e.estate_id)).toThrow(/not a valid/);
+  });
+
+  it("a failed-renewal record stops the estate end to end, through the store, with an audit row", async () => {
+    put();
+    const r = rig({ input: rec("unpaid") });
+    const s = await reconcileOnce(r.deps);
+    expect(s.estates[0]!.outcome).toBe("row_8");
+    const e = stored();
+    expect(e).toMatchObject({ state: "stopped", stop_reason: "failed_renewal", stopped_at: NOW, notice_stop_sent_at: NOW });
+    expect(e.destroy_after).toBe(NOW + 7_776_000);
+    expect(r.ports.calls).toEqual(expect.arrayContaining(["stopMachine", "addonsDormant", "gateway:stopped:failed_renewal", "notice"]));
+    const [a] = audit();
+    expect(a).toMatchObject({ estate_id: e.estate_id, prior_state: "running", event: "failed_renewal", row: "8",
+      next_state: "stopped", stop_reason: "failed_renewal", alerts: [] });
+    expect(a.effects).toEqual(["stopMachine", "addonsDormant", "gatewayAnswer", "requestNotice"]);
+    verifyAudit(db);
+  });
+
+  it("an unverified or stale record changes nothing and writes no transition", async () => {
+    put();
+    const before = JSON.stringify(stored());
+    for (const input of [rec("unpaid", { verified: false }), rec("unpaid", { sequence: 10 }), rec("unpaid", { issued_at: 1 }),
+      rec("unpaid", { organisation_id: "someone-else" })]) {
+      const r = rig({ input });
+      await reconcileOnce(r.deps);
+      expect(r.ports.calls.filter((c) => c !== "leaseHeld")).toEqual([]);
+    }
+    expect(JSON.stringify(stored())).toBe(before);
+    expect(audit()).toEqual([]);
+  });
+
+  it("a record port that throws, or the default port, changes nothing", async () => {
+    put();
+    const r = rig({ recordFor: async () => { throw new Error("feed down"); } });
+    await reconcileOnce(r.deps);
+    const d = rig(); delete d.deps.recordFor;
+    await reconcileOnce(d.deps);
+    expect(stored().state).toBe("running");
+    expect(audit()).toEqual([]);
+    expect(r.alerts[0]).toMatch(/no change/);
+  });
+
+  it("lease lost: no effect, no write; lease lost during effects: no write", async () => {
+    put();
+    const r = rig({ input: rec("unpaid"), leaseHeld: false });
+    expect((await reconcileOnce(r.deps)).skipped).toBe("lease");
+    expect(r.ports.calls).toEqual([]);
+    const mid = rig({ input: rec("unpaid") });
+    mid.deps.ports = () => ({ ...mid.ports, stopMachine: async () => { mid.setLease(false); } });
+    await reconcileOnce(mid.deps);
+    expect(stored().state).toBe("running");
+    expect(audit()).toEqual([]);
+    expect(mid.alerts.join()).toMatch(/lease lost/);
+  });
+
+  it("a crash between decide and write leaves the prior state (one transaction)", async () => {
+    put();
+    const before = JSON.stringify(stored());
+    db.exec("CREATE TRIGGER boom BEFORE INSERT ON audit_log WHEN NEW.kind = 'lifetime_transition' BEGIN SELECT RAISE(ABORT, 'boom'); END");
+    const r = rig({ input: rec("unpaid") });
+    expect((await reconcileOnce(r.deps)).estates[0]!.outcome).toBe("write_failed");
+    expect(JSON.stringify(stored())).toBe(before);
+    db.exec("DROP TRIGGER boom");
+    expect(audit()).toEqual([]);
+    // the effects are idempotent: the next sweep retries and succeeds
+    await reconcileOnce(rig({ input: rec("unpaid") }).deps);
+    expect(stored().state).toBe("stopped");
+  });
+
+  it("replay is idempotent: a second sweep sends no second notice and writes no second transition", async () => {
+    put();
+    const r = rig({ input: rec("unpaid") });
+    await reconcileOnce(r.deps);
+    const seq = audit().length;
+    const again = rig(); // default port: level-triggered re-apply of the stored record
+    await reconcileOnce(again.deps);
+    await reconcileOnce(rig({ input: rec("unpaid") }).deps); // same record again: stale sequence
+    expect(r.ports.notices).toBe(1);
+    expect(again.ports.notices).toBe(0);
+    expect(again.ports.calls.filter((c) => c !== "leaseHeld")).toEqual([]);
+    expect(audit().length).toBe(seq);
+  });
+
+  it("a failed notice stays unstamped and is retried once, never twice", async () => {
+    put();
+    const r = rig({ input: rec("unpaid") });
+    r.deps.ports = () => ({ ...r.ports, requestNotice: async () => false });
+    await reconcileOnce(r.deps);
+    expect(stored()).toMatchObject({ state: "stopped", notice_stop_sent_at: null });
+    const retry = rig();
+    await reconcileOnce(retry.deps);
+    await reconcileOnce(retry.deps);
+    expect(retry.ports.notices).toBe(1);
+    expect(stored().notice_stop_sent_at).toBe(NOW);
+  });
+
+  it("an effect that fails persists nothing", async () => {
+    put();
+    const r = rig({ input: rec("unpaid") });
+    r.deps.ports = () => ({ ...r.ports, stopMachine: async () => { throw new Error("fly down"); } });
+    expect((await reconcileOnce(r.deps)).estates[0]!.outcome).toBe("not_applied");
+    expect(stored().state).toBe("running");
+    expect(audit()).toEqual([]);
+  });
+
+  it("is off unless enabled is exactly true; the env switch is exact", async () => {
+    put();
+    const r = rig({ input: rec("unpaid"), enabled: false });
+    expect((await reconcileOnce(r.deps)).skipped).toBe("disabled");
+    expect(r.ports.calls).toEqual([]);
+    expect(stored().state).toBe("running");
+    expect([{}, { WORKER_LIFETIME_RECONCILER: "ON" }, { WORKER_LIFETIME_RECONCILER: "1" }].map(lifetimeEnabled)).toEqual([false, false, false]);
+    expect(lifetimeEnabled({ WORKER_LIFETIME_RECONCILER: "on" })).toBe(true);
+  });
+});

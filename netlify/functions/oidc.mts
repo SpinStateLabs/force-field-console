@@ -29,6 +29,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
   if (url.pathname === "/auth/start") {
     // One pre-login record per call: counted per source before it is written (fix round F6).
     const attempt = await takeAttempt("oidc_start", context?.ip || "unknown", "");
+    if (!attempt.allowed && attempt.reason === "prelogin_cap_unset") return new Response("Sign-in unavailable", { status: 503 });
     if (!attempt.allowed) return new Response("Too many attempts", { status: 429, headers: { "retry-after": String(attempt.retry_after_s) } });
     const s = await startSignIn();
     if (!s.ok) return redirect(FAIL);

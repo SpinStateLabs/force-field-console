@@ -67,6 +67,9 @@ export default async (req: Request, context: Context): Promise<Response> => {
   if (pathname === "/api/auth/register" || pathname === "/api/auth/login") {
     const kind = pathname === "/api/auth/login" ? "login" : "register";
     const attempt = await takeAttempt(kind, context?.ip || "unknown", email);
+    if (!attempt.allowed && attempt.reason === "prelogin_cap_unset") {
+      return err(503, "sign_in_unavailable", "Sign-in is unavailable.");
+    }
     if (!attempt.allowed) {
       return json(
         429,
