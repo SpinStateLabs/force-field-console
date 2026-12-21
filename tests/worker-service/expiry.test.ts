@@ -9,7 +9,7 @@ import {
   type Ports,
 } from "../../worker-service/src/expiry";
 import {
-  apply, decide, estateIds, gatewayAnswer, loadEstate, noticeRecorded, putEstate, reconcileOnce, TEMPLATE_SANDBOX_EXPIRED,
+  alertedFor, apply, decide, estateIds, gatewayAnswer, loadEstate, noticeRecorded, putEstate, reconcileOnce, TEMPLATE_SANDBOX_EXPIRED,
   type EstateRecord, type NoticeAccepted, type ReconcileDeps,
 } from "../../worker-service/src/lifetime/index.ts";
 import { start } from "../../worker-service/src/main";
@@ -805,7 +805,7 @@ describe("the reconciler and the sweeper never act on one estate at the same tim
     }));
     expect(sweep.estates).toEqual([{ estate_id: rec.estate_id, outcome: "changed" }]);
     expect(ports.stops).toHaveLength(0);
-    expect(ports.gateway).toHaveLength(0);
+    expect(ports.gateway).toEqual(["open"]); // only the stored record's answer
     expect(ports.stopNotices).toHaveLength(0);
   });
 
@@ -823,6 +823,31 @@ describe("the reconciler and the sweeper never act on one estate at the same tim
     await sweeper.sweep();
     expect(repo.get(rec.estate_id).state).toBe("stopped");
   });
+
+  for (const loop of ["sweeper", "reconciler"] as const) {
+    it(`a timed-out gateway call that lands late is put right by the next ${loop} sweep`, async () => {
+      const rec = dueRecord();
+      let land!: () => void;
+      const late = new Promise<void>((r) => { land = r; });
+      let landed: Promise<void> | undefined; // only the transition's own call is held back
+      await reconcileOnce(reconciler({
+        recordFor: unpaid(rec), portTimeoutMs: 10,
+        ports: (e) => {
+          const effects = ports.effects(e);
+          return { ...effects, setGatewayAnswer: (a: Parameters<typeof effects.setGatewayAnswer>[0]) =>
+            landed ? effects.setGatewayAnswer(a) : (landed = late.then(() => effects.setGatewayAnswer(a))) };
+        },
+      }));
+      await sweeper.sweep();
+      expect(repo.get(rec.estate_id).stop_reason).toBe("expired");
+      land();
+      await landed;
+      expect(ports.gatewayReasons.at(-1)).toBe("failed_renewal"); // the late call did land
+      if (loop === "sweeper") await sweepAt(due + 60);
+      else await reconcileOnce(reconciler());
+      expect([ports.gateway.at(-1), ports.gatewayReasons.at(-1)]).toEqual(["stopped", "expired"]);
+    });
+  }
 
   it("the export job is not held to the short port limit", async () => {
     repo.put({ ...fixtureRecord("r-individual-stopped-failed-renewal"), state: "export-only", window_record_sequence: 10 });
@@ -984,5 +1009,105 @@ describe("a hung billing or mail port fails that call only", () => {
     ports.notice = send;
     await sweepAt(READY + 22 * DAY_S + 60);
     expect(noticeRecorded(repo.get(id()), "export_window")).toBe(true);
+  });
+});
+
+describe("the gateway answer is re-sent from the stored record (level-triggered)", () => {
+  const READY = 1_800_000_000;
+  const id = () => provisioning().estate_id;
+  const sandbox = (over: Partial<EstateRecord> = {}) => repo.put({ ...fixtureRecord("r-sandbox-running"), ...asserted, ...over });
+  const stopped = (state: EstateRecord["state"]) => sandbox({ state, stop_reason: "failed_renewal", stopped_at: READY });
+  const sent = () => ports.gateway.map((answer, i) => [answer, ports.gatewayReasons[i]]);
+  const deps = (over: Partial<ReconcileDeps> = {}): ReconcileDeps => ({
+    enabled: true, db, nowS: () => READY + 60, lease: ports, alert: (m) => { ports.alert(m); }, ports: (e) => ports.effects(e), ...over,
+  });
+
+  for (const loop of ["sweeper", "reconciler"] as const) {
+    const run = async () => { if (loop === "sweeper") await sweepAt(READY + 60); else await reconcileOnce(deps()); };
+    for (const state of ["stopped", "destroy-eligible", "awaiting-protected-act", "resuming"] as const) {
+      it(`${loop}: '${state}' is sent stopped with the stored reason`, async () => {
+        stopped(state);
+        await run();
+        expect(sent()).toEqual([["stopped", "failed_renewal"]]);
+      });
+    }
+    it(`${loop}: running is sent open`, async () => {
+      sandbox();
+      await run();
+      expect(sent()).toEqual([["open", null]]);
+    });
+    it(`${loop}: an estate that is not serving or stopped is sent nothing`, async () => {
+      sandbox({ state: "provisioning", ready_at: null, expires_at: null });
+      await run();
+      expect(sent()).toEqual([]);
+    });
+    it(`${loop}: nothing is sent without the lease`, async () => {
+      stopped("stopped");
+      ports.leaseLive = false;
+      await run();
+      expect(sent()).toEqual([]);
+    });
+  }
+
+  it("is re-sent even when the sweeper refuses the clock", async () => {
+    stopped("stopped");
+    ports.trusted = null;
+    await sweepAt(READY + 60);
+    expect(ports.alerts).toContain("clock_unverified");
+    expect(sent()).toEqual([["stopped", "failed_renewal"]]);
+  });
+  it("follows what is stored after the transition, not what was loaded before it", async () => {
+    sandbox();
+    await reconcileOnce(deps({ recordFor: async (e) => ({ type: "record", verified: true, sequence: 11, issued_at: READY + 60,
+      status: "unpaid", expires_at: null, organisation_id: e.organisation_id }) }));
+    expect(sent()).toEqual([["stopped", "failed_renewal"], ["stopped", "failed_renewal"]]);
+  });
+  it("a failure alerts once per estate across both loops, goes on to the others, and alerts again after a success", async () => {
+    stopped("stopped");
+    repo.put({ ...fixtureRecord("r-individual-running"), ...asserted });
+    const alerts: string[] = [];
+    const answered: string[] = [];
+    let failing = true;
+    const flaky = deps({ ports: (e) => ({ ...ports.effects(e), alert: (m: string) => { alerts.push(m); },
+      setGatewayAnswer: async () => { if (failing && e.estate_id === id()) throw new Error("gateway down"); answered.push(e.estate_id); } }) });
+    await reconcileOnce(flaky);
+    await reconcileOnce(flaky);
+    expect(alerts).toHaveLength(1);
+    expect(answered).toHaveLength(2); // the other estate, on both sweeps
+    failing = false;
+    await reconcileOnce(flaky);
+    failing = true;
+    await reconcileOnce(flaky);
+    expect(alerts).toHaveLength(2);
+  });
+  it("a hung re-send is bounded", async () => {
+    stopped("stopped");
+    sweeper = newSweeper(10);
+    const effects = ports.effects.bind(ports);
+    ports.effects = (e) => ({ ...effects(e), setGatewayAnswer: () => new Promise<void>(() => {}) });
+    await sweepAt(READY + 60);
+    await reconcileOnce(deps({ portTimeoutMs: 10 }));
+    expect(ports.alerts).toEqual(["lifetime"]); // once, whichever loop saw it
+  });
+});
+
+describe("alert de-duplication keys are cleared", () => {
+  const at = 1_800_000_000;
+  const stoppedExpired = (): EstateRecord => ({ ...fixtureRecord("r-sandbox-running"), state: "stopped", stop_reason: "expired", stopped_at: at });
+
+  it("a notice recorded for a stop re-arms its alert", async () => {
+    const e = stoppedExpired();
+    const alerts: string[] = [];
+    const alerted = new Set<string>();
+    const ask = () => apply(decide(e, { type: "none" }, at), { ...ports.effects(e), leaseHeld: () => true,
+      alert: (m: string) => { alerts.push(m); } }, at, alerted);
+    for (const refused of [true, true, false, true]) { ports.stopNoticeRefused = refused; await ask(); }
+    expect(alerts).toHaveLength(2);
+  });
+  it("an estate running again drops its stop keys", async () => {
+    repo.put({ ...fixtureRecord("r-sandbox-running"), ...asserted });
+    alertedFor(db).add(`${provisioning().estate_id}:stop:5`).add("est-other:stop:5");
+    await sweepAt(at + 60);
+    expect([...alertedFor(db)]).toEqual(["est-other:stop:5"]);
   });
 });

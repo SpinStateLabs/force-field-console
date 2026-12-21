@@ -4,7 +4,7 @@
 // The record pull and its verification are C-W3-17 / C-W4-51 and are not here: the default port answers {type:"none"},
 // which only re-applies the record already in force (T2) and never fetches or trusts anything new.
 import { classify, decide } from "./decide.ts";
-import { apply, noticeAlertsFor, type Ports } from "./apply.ts";
+import { alertedFor, apply, reassertGateway, type Ports } from "./apply.ts";
 import { bounded, boundPorts, PORT_TIMEOUT_MS } from "./bounded.ts";
 import { sweepSerial, type Serial } from "../serial";
 import { estateIds, loadEstate, writeTransition } from "./persist.ts";
@@ -83,7 +83,7 @@ async function sweepAll(deps: ReconcileDeps): Promise<Sweep> {
       }
       dd = { ...d, prev: d.next };
     }
-    const applied = await apply(dd, ports, now, noticeAlertsFor(deps.db));
+    const applied = await apply(dd, ports, now, alertedFor(deps.db));
     // A failed effect persists nothing (by design, tested): the retry therefore depends on the record port returning the
     // same verified record again, which is higher than the stored watermark and so is decided afresh.
     if (!applied.applied) { note("not_applied"); continue; }
@@ -99,5 +99,20 @@ async function sweepAll(deps: ReconcileDeps): Promise<Sweep> {
       deps.alert(`write failed for ${id}: ${(err as Error).message}; prior state kept`); note("write_failed");
     }
   }
+  await reassertGateways(deps, timeoutMs);
   return out;
+}
+
+/** After the transitions, from what is now stored: covers every estate the loop above left early. */
+async function reassertGateways(deps: ReconcileDeps, timeoutMs: number): Promise<void> {
+  for (const id of estateIds(deps.db)) {
+    try {
+      const stored = loadEstate(deps.db, id);
+      if (!stored) continue;
+      const ports = boundPorts({ ...deps.ports(stored), leaseHeld: () => leaseHeld(deps.lease) }, timeoutMs);
+      await reassertGateway(stored, ports, alertedFor(deps.db));
+    } catch (err) {
+      deps.alert(`gateway not re-asserted for ${id}: ${(err as Error).message}`);
+    }
+  }
 }

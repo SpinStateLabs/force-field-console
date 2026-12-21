@@ -9,7 +9,7 @@
 
 import { appendAudit } from "./audit";
 import type { DatabaseSync } from "./db";
-import { apply, noticeAlertsFor, reassertStop, restartRunning, type Ports as LifetimePorts } from "./lifetime/apply";
+import { alertedFor, apply, reassertGateway, reassertStop, restartRunning, type Ports as LifetimePorts } from "./lifetime/apply";
 import { bounded, boundPorts, PORT_TIMEOUT_MS } from "./lifetime/bounded";
 import { acceptedMatches, decide, noticeRecorded } from "./lifetime/decide";
 import { estateIds, loadEstate, writeTransition } from "./lifetime/persist";
@@ -234,17 +234,25 @@ export class ExpirySweeper {
     try {
       await (this.o.serial ?? sweepSerial).run(async () => {
         const now = await this.checkClocks(); // read inside the lock, so it is not stale after a wait
-        if (now === null) return;
-        for (const id of estateIds(this.o.db)) {
-          try {
-            await this.one(id, now);
-          } catch (err) {
-            this.o.ports.alert("sweep_estate_failed", errText(err), id);
-          }
-        }
+        if (now !== null) await this.eachEstate((id) => this.one(id, now));
+        // The answer follows the stored record, not the clock, so it is re-sent even when the clock is refused.
+        await this.eachEstate((id) => {
+          const stored = load(this.o.db, id);
+          return reassertGateway(stored, this.lifetimePorts(stored), alertedFor(this.o.db));
+        });
       });
     } finally {
       this.running = false;
+    }
+  }
+
+  private async eachEstate(act: (id: string) => Promise<void>): Promise<void> {
+    for (const id of estateIds(this.o.db)) {
+      try {
+        await act(id);
+      } catch (err) {
+        this.o.ports.alert("sweep_estate_failed", errText(err), id);
+      }
     }
   }
 
@@ -316,7 +324,7 @@ export class ExpirySweeper {
   private async stop(rec: EstateRecord, now: number): Promise<void> {
     const { db, ports } = this.o;
     const d = decide(rec, { type: "timer" }, now);
-    const applied = await apply(d, this.lifetimePorts(rec), now, noticeAlertsFor(db));
+    const applied = await apply(d, this.lifetimePorts(rec), now, alertedFor(db));
     if (!applied.applied) {
       ports.alert("expiry_stop_failed", "stop not confirmed: intent kept, retried next sweep", rec.estate_id);
       return;

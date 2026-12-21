@@ -75,7 +75,7 @@ describe("lifetime persistence and reconcileOnce (C-W4-53 slice 2)", () => {
       rec("unpaid", { organisation_id: "someone-else" })]) {
       const r = rig({ input });
       await reconcileOnce(r.deps);
-      expect(r.ports.calls.filter((c) => c !== "leaseHeld")).toEqual([]);
+      expect(r.ports.calls.filter((c) => c !== "leaseHeld")).toEqual(["gateway:open:null"]) /* only the stored answer, re-sent */;
     }
     expect(JSON.stringify(stored())).toBe(before);
     expect(audit()).toEqual([]);
@@ -129,7 +129,7 @@ describe("lifetime persistence and reconcileOnce (C-W4-53 slice 2)", () => {
     await reconcileOnce(rig({ input: rec("unpaid") }).deps); // same record again: stale sequence
     expect(r.ports.notices).toBe(1);
     expect(again.ports.notices).toBe(0);
-    expect(again.ports.calls.filter((c) => c !== "leaseHeld")).toEqual([]);
+    expect(again.ports.calls.filter((c) => c !== "leaseHeld")).toEqual(["gateway:stopped:failed_renewal"]);
     expect(audit().length).toBe(seq);
   });
 

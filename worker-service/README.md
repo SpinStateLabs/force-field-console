@@ -92,9 +92,12 @@ compressed clock) is met only as a rehearsal against fakes here; the live walk i
 - **No stale writes.** Each estate is read again before it is acted on, and every write is compare-and-swap.
 - **One loop at a time.** The sweeper and the lifetime reconciler both hold one in-process lock (`src/serial.ts`) for a
   whole sweep, so neither sends effects for an estate while the other has effects out on it; the reconciler also runs no
-  effect for a record that changed while the record port was out. So the gateway is not re-asserted every sweep: two
-  loops cannot set it from different records. Across processes this rests on the lease (ADR-0165 D5d). A call given up
-  on after its time limit is outside the lock (see residual risks).
+  effect for a record that changed while the record port was out. Across processes this rests on the lease
+  (ADR-0165 D5d). The lock does not cover a call given up on after its time limit: it can still land later.
+- **Gateway answer is level-triggered.** At the end of every sweep, either loop re-sends each estate's answer from its
+  stored record (`open` for `running`; `stopped` with the reason for `stopped`, `destroy-eligible`,
+  `awaiting-protected-act`, `export-only` and `resuming`), under a live lease. So a late gateway call stands only until
+  the next sweep. This costs one idempotent call per estate per sweep. A failing re-send alerts once per estate.
 - **Lost stop answer.** A `stop_intent` is stored before the machine is stopped. A later sweep finishes the stop if it is
   still due, or starts the machine again and alerts (`stop_unconfirmed_restarting`) if the estate was upgraded.
   Add-ons made dormant by the lost stop have no wake port: the alert asks for a check.
@@ -109,8 +112,14 @@ compressed clock) is met only as a rehearsal against fakes here; the live walk i
 - **Ports.** Each port call, in both loops, is bounded (30 s by default; the export job 1 h; both chosen values). The
   sweeper waits while an export job runs, and refuses further sweeps (`sweep_overlap`) until it has had its turn. A paid-state answer that is neither known
   value stops nothing (`paid_state_unknown`); a paid-state read that fails or times out stops anyway (row 7).
-- **Residual risks.** A call given up on can still complete later: a late stop arriving after the machine was started
-  again is not detected. A high-water mark stored from a wrong time needs operator correction.
+- **Residual risks.** A call given up on can still complete later.
+  - A late notice request can send a second mail. It is not cancelled here. De-duplication is owed to the mail adapter
+    and sender (C-W2-30 / C-W4-53). Each retry carries a new request id, so de-duplicating by request id alone does not
+    remove this second mail: the sender also needs to know which estate, notice and stop a request is for.
+  - A late machine stop arriving after the machine was started again is not detected.
+  - A store restored from a backup would re-send answers from old records. The restore wiring must hold the re-send
+    until the fresh record pull (ADR-0170 T2).
+  - A high-water mark stored from a wrong time needs operator correction.
 
 | Owed | Owner |
 |---|---|

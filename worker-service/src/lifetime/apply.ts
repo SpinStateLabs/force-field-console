@@ -5,7 +5,7 @@
 // alert; the retry depends on the record port returning the record again on the next sweep. The notice is the exception: a refused or failed
 // notice never blocks the stop; its stamp stays unset and it is requested again next sweep (T7).
 import { randomUUID } from "node:crypto";
-import { acceptedMatches, stopNoticeTemplate } from "./decide.ts";
+import { acceptedMatches, gatewayAnswer, stopNoticeTemplate } from "./decide.ts";
 import type { Decision, EstateRecord, NoticeAccepted, StopReason } from "./types.ts";
 
 export interface Ports {
@@ -25,13 +25,34 @@ export interface Ports {
 
 export interface Applied { record: EstateRecord; applied: boolean }
 
-// Stops whose unrecorded notice has been alerted, per store: the request is repeated every sweep, the alert is not.
-// In memory only, so a restart alerts once more.
-const noticeAlerts = new WeakMap<object, Set<string>>();
-export function noticeAlertsFor(store: object): Set<string> {
-  let seen = noticeAlerts.get(store);
-  if (!seen) noticeAlerts.set(store, (seen = new Set()));
+// Lasting failures already alerted (stop notice, gateway re-assert), per store: the call is repeated every sweep, the
+// alert is not. In memory only, so a restart alerts once more.
+const alertsByStore = new WeakMap<object, Set<string>>();
+export function alertedFor(store: object): Set<string> {
+  let seen = alertsByStore.get(store);
+  if (!seen) alertsByStore.set(store, (seen = new Set()));
   return seen;
+}
+
+/** Level-triggered (ADR-0170 T2): sends the gateway the answer the STORED record calls for, so a call that timed out and
+ *  landed late does not stand. Every sweep of either loop does this for every running or stopped-like estate; the port
+ *  is idempotent. A failure alerts once and is retried next sweep. */
+export async function reassertGateway(e: EstateRecord, ports: Ports, alerted: Set<string>): Promise<void> {
+  if (e.state === "running") { // the stop is over: its notice key will not be asked about again
+    for (const key of alerted) if (key.startsWith(`${e.estate_id}:stop:`)) alerted.delete(key);
+  }
+  const stopped = gatewayAnswer(e) !== null;
+  if (!stopped && e.state !== "running") return;
+  if (!(await ports.leaseHeld())) return; // row 22: an outside effect
+  const failing = `${e.estate_id}:gateway`;
+  try {
+    await ports.setGatewayAnswer(stopped ? { answer: "stopped", reason: e.stop_reason } : { answer: "open", reason: null });
+    alerted.delete(failing);
+  } catch (err) {
+    if (alerted.has(failing)) return;
+    alerted.add(failing);
+    await ports.alert(`gateway answer not re-sent for ${e.estate_id}: ${(err as Error).message}; retried every sweep`);
+  }
 }
 
 /** After a stop that was asked but never written, for a record that still says `running` (row 7): start the machine
