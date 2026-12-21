@@ -54,6 +54,25 @@ describe("server-side session (C-W2-21a; ADR-0159 I3, I8)", () => {
     expect(await readSession(get(`${NAME}=${other}`))).toBe("user-2");
   });
 
+  it("the session floor never moves backwards: a later call with an earlier `now` leaves it, and sessions stay refused", async () => {
+    const a = await issueSession("user-1", { now: new Date("2026-01-01T00:00:00Z") });
+    const store = await portalStore();
+    const mid = await issueSession("user-1", { now: new Date("2026-01-04T00:00:00Z") });
+    const rec = await store.get(sessionKey(a), { type: "json" });
+    const recMid = await store.get(sessionKey(mid), { type: "json" });
+    await revokeAllSessions("user-1", new Date("2026-01-05T00:00:00Z"));
+    await revokeAllSessions("user-1", new Date("2026-01-03T00:00:00Z")); // earlier now (clock skew)
+    expect(await store.get("session_floor/user-1", { type: "json" })).toEqual({ valid_after: "2026-01-05T00:00:00.000Z" });
+    // Surviving records of sessions made before the higher floor stay dead (the floor alone refuses them).
+    await store.setJSON(sessionKey(a), rec);
+    await store.setJSON(sessionKey(mid), recMid);
+    expect(await checkSession(get(`${NAME}=${a}`), new Date("2026-01-05T00:00:01Z"))).toEqual({ ok: false, reason: "revoked" });
+    expect(await checkSession(get(`${NAME}=${mid}`), new Date("2026-01-05T00:00:01Z"))).toEqual({ ok: false, reason: "revoked" });
+    // A later call does raise it.
+    await revokeAllSessions("user-1", new Date("2026-01-06T00:00:00Z"));
+    expect(await store.get("session_floor/user-1", { type: "json" })).toEqual({ valid_after: "2026-01-06T00:00:00.000Z" });
+  });
+
   it("expires after the lifetime, not before", async () => {
     const t0 = new Date("2026-01-01T00:00:00Z");
     const sid = await issueSession("user-1", { now: t0 });

@@ -7,7 +7,7 @@ import { issueKey } from "../src/lib/keys";
 import { issueSession, sessionCookie, checkSession } from "../src/lib/session";
 import { completeClaim, checkProof, proofKeyHash, getClaim, claimKey, identityKey, releasedKey, type RevocationFeed, type RevocationEvent } from "../src/lib/claim";
 import { resetClaimPriority, type ResetInput, type ResetResult } from "../src/lib/claim-reset";
-import { subjectHash, claimSubjectKey } from "../src/lib/claimstate";
+import { subjectHash, claimSubjectKey, claimIndexKey } from "../src/lib/claimstate";
 import { withUserLock } from "../src/lib/locks";
 import { PINNED_ISSUER } from "../src/lib/oidc";
 
@@ -219,6 +219,7 @@ describe("claim reset (C-W2-40)", () => {
       const old = await cookieOf(user);
       expect((await claim(user, key, SUB_A, failOn("claim"))).ok).toBe(false); // cut before done: marker stays pending
       expect((await getClaim(user.id))!.status).toBe("pending");
+      expect(await store.get(claimIndexKey(HA))).toEqual({ user_id: user.id }); // the row exists before the reset
       expect(await store.get(identityKey(PINNED_ISSUER, SUB_A))).toEqual({ user_id: user.id });
       await new Promise((r) => setTimeout(r, 5));
       const { feed, events } = collect();
@@ -229,6 +230,7 @@ describe("claim reset (C-W2-40)", () => {
       expect(await getClaim(user.id)).toBeNull();
       expect(await store.get(identityKey(PINNED_ISSUER, SUB_A))).toBeNull();
       expect(await store.get(claimSubjectKey(user.id))).toBeNull();
+      expect(await store.get(claimIndexKey(HA))).toBeNull(); // N2: the claims-by-subject row goes with the marker
       expect((await checkSession(reqWith(old))).ok).toBe(false); // the floor is up: a session from before the reset is dead
     });
 

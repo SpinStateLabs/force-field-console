@@ -523,7 +523,9 @@ describe("callback route end to end (claim, sign-in, subject change)", () => {
     expect(logged.some((a) => a[0] === "claim refused" && a[1] === "open_value_unset")).toBe(true);
     const noTtlStart = await claimHandler(new Request("http://portal.test/api/auth/claim", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ api_key: key }) }), { ip: "1.2.3.5" } as any);
     expect(noTtlStart.status).toBe(503);
-    expect((await noTtlStart.json()).error.code).toBe("open_value_unset");
+    const noTtlBody = await noTtlStart.json();
+    expect(noTtlBody.error.code).toBe("sign_in_unavailable");
+    expect(JSON.stringify(noTtlBody)).not.toMatch(/CLAIM_PENDING|TTL|setting|open_value_unset/i);
   });
 
   it("H26 comes before the seat check: a different subject's live OIDC session ends even when the new subject has no seat", async () => {
