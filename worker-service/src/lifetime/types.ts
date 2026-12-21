@@ -25,6 +25,21 @@ export interface RecordInForce {
   expires_at: number | null;
 }
 
+/** Timer durations (ADR-0170 T4). */
+export const SANDBOX_SECONDS = 30 * 86_400;
+
+/** Mail template for the stop of an `expired` Sandbox (FFE mail_templates, FFE PR 233; wording [placeholder]). No
+ *  other stop reason has a template yet, and none may use this one. */
+export const TEMPLATE_SANDBOX_EXPIRED = "estate_sandbox_expired";
+
+/** The mail sender's accepted record (FFE services/frontdoor/mailer.py NoticeAccepted). "Recorded sent" is this record
+ *  stored beside its stamp (ADR-0170 T7; C4 section 0 correction 5). */
+export interface NoticeAccepted { notice_id: string; request_id: string; template_id: string; recipients: number; accepted_at: string }
+/** billingd's answer to the signed ready assertion (T3 row 2). */
+export interface ReadyAsserted { assertion_id: string; accepted_at: string }
+/** A stop that was asked of the machine and whose result is not yet written (T3 row 7). */
+export interface StopIntent { reason: StopReason; at: number }
+
 export interface DestroyHold { reason: string; set_by: string; until: number | null }
 
 export interface EstateRecord {
@@ -61,6 +76,15 @@ export interface EstateRecord {
   export_started_at?: number | null;
   /** Row 12a: set when the job step ended (success or failure). A window with a start but no done marker is a crash. */
   export_done_at?: number | null;
+  /** C4 section 0 correction 5: the accepted record and the request id it answered, written with each stamp. */
+  notice_stop_accepted?: NoticeAccepted | null;
+  notice_stop_request_id?: string | null;
+  notice_export_window_accepted?: NoticeAccepted | null;
+  notice_export_window_request_id?: string | null;
+  ready_asserted?: ReadyAsserted | null;
+  /** Set (and persisted) BEFORE the machine is stopped by the expiry timer; cleared by the write that records the stop,
+   *  or once the machine is brought back in line with the record. */
+  stop_intent?: StopIntent | null;
 }
 
 /** T2 input. `verified` is C-W4-51's job; here anything not exactly `true` is no change. */

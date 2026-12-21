@@ -1,61 +1,76 @@
-// C-W4-27: Sandbox expiry clock, notices and the day-30 stop (ADR-0170 T4, T7, T15, rows 2, 2b, 3, 7; FFE C4).
-// Fakes only: the estate table (C-W4-18), stop path (C-W4-53), notice signer (C-W2-30) and billingd are ports here.
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+// C-W4-27: Sandbox expiry clock, export-window notice and the day-30 stop (ADR-0170 T4, T7, T15, rows 2, 2b, 3, 7;
+// FFE C4). The estate table is the real lifetime store; machine, mail and billingd are fakes behind the ports.
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { appendAudit, verifyAudit } from "../../worker-service/src/audit";
+import { verifyAudit } from "../../worker-service/src/audit";
 import type { DatabaseSync } from "../../worker-service/src/db";
 import {
-  DAY_S, ExpiryRefused, ExpirySweeper, TEMPLATE_EXPORT_WINDOW, TEMPLATE_SANDBOX_EXPIRED, gatewayAnswer,
-  loadSweeperConfig, markProvisionFailed, markReady,
-  type AuditEntry, type EstateRecord, type EstateRepo, type NoticeAccepted, type Ports, type StopReason,
+  DAY_S, ExpiryRefused, ExpirySweeper, TEMPLATE_EXPORT_WINDOW, loadSweeperConfig, markProvisionFailed, markReady,
+  type Ports,
 } from "../../worker-service/src/expiry";
+import {
+  apply, decide, estateIds, gatewayAnswer, loadEstate, noticeRecorded, putEstate, TEMPLATE_SANDBOX_EXPIRED,
+  type EstateRecord, type NoticeAccepted,
+} from "../../worker-service/src/lifetime/index.ts";
+import { start } from "../../worker-service/src/main";
 import { openStore } from "../../worker-service/src/store";
 import { tempDir } from "./helpers";
-
-const ROOT = resolve(__dirname, "../..");
-const FIXTURE = resolve(ROOT, "vendor/C4-estate-records.json");
-const PIN = resolve(ROOT, "vendor/C4-estate-records.json.sha256");
-
-class Repo implements EstateRepo {
-  recs = new Map<string, EstateRecord>();
-  audit: AuditEntry[] = [];
-  constructor(private readonly db: DatabaseSync) {}
-  put(r: EstateRecord): void { this.recs.set(r.estate_id, structuredClone(r)); }
-  get(id: string): EstateRecord { return structuredClone(this.recs.get(id)!); }
-  list(): EstateRecord[] { return [...this.recs.values()].map((r) => structuredClone(r)); }
-  commit(next: EstateRecord, a: AuditEntry, nowS: number): void {
-    this.db.exec("BEGIN");
-    appendAudit(this.db, a.kind, a.body, new Date(nowS * 1000));
-    this.db.exec("COMMIT");
-    this.recs.set(next.estate_id, structuredClone(next));
-    this.audit.push(a);
-  }
-}
+import { fakePorts, fixture, fromFixture } from "./lifetime/helpers";
 
 class FakePorts implements Ports {
-  stops: Array<{ estate: string; reason: StopReason }> = [];
+  machine = "started";
+  stops: Array<{ estate: string }> = [];
+  starts: string[] = [];
+  gateway: string[] = [];
   notices: Array<{ template: string; request: string }> = [];
+  stopNotices: Array<{ template: string | null }> = [];
   alerts: string[] = [];
   asserted: string[] = [];
   stopFails = false;
+  answerLost = false;
   noticeRefusal: string | null = null;
+  stopNoticeRefused = false;
   assertFails = false;
-  paid: "paid_upgrade" | "not_upgraded" | "unavailable" = "not_upgraded";
+  paid: unknown = "not_upgraded";
+  paidHook: (() => void) | null = null;
+  noticeHook: (() => void) | null = null;
+  stopHook: (() => void) | null = null;
   leaseLive = true;
   stopGate: Promise<void> | null = null;
   wrongRequestId = false;
+  wrongTemplate: string | null = null;
+  trusted: number | null | "wall" = "wall";
   private n = 0;
-  async stop(e: EstateRecord, reason: StopReason): Promise<void> {
-    if (this.stopGate) await this.stopGate;
-    if (this.stopFails) throw new Error("fly stop failed");
-    this.stops.push({ estate: e.estate_id, reason });
+  constructor(private readonly clocks: Clocks) {}
+  private accept(template: string, request: string): NoticeAccepted {
+    return { notice_id: `n-${this.notices.length + this.stopNotices.length}`, request_id: this.wrongRequestId ? "req-other" : request,
+      template_id: this.wrongTemplate ?? template, recipients: 1, accepted_at: "2027-01-01T00:00:00Z" };
   }
-  async notice(e: EstateRecord, template: string, request: string): Promise<NoticeAccepted> {
+  effects(e: EstateRecord) {
+    return {
+      ...fakePorts(),
+      stopMachine: async () => {
+        if (this.stopGate) await this.stopGate;
+        if (this.stopFails) throw new Error("fly stop failed");
+        this.machine = "stopped";
+        this.stops.push({ estate: e.estate_id });
+        this.stopHook?.();
+        if (this.answerLost) throw new Error("answer lost");
+      },
+      startMachine: async () => { this.machine = "started"; this.starts.push(e.estate_id); },
+      setGatewayAnswer: async (a: { answer: string }) => { this.gateway.push(a.answer); },
+      requestNotice: async (_n: "stop", _e: EstateRecord, r: { requestId: string; templateId: string | null }) => {
+        if (this.noticeRefusal || this.stopNoticeRefused) throw new Error("refused");
+        this.stopNotices.push({ template: r.templateId });
+        return this.accept(r.templateId ?? "[fixture] stop", r.requestId);
+      },
+    };
+  }
+  async notice(_e: EstateRecord, template: string, request: string): Promise<NoticeAccepted> {
     if (this.noticeRefusal) throw new Error(this.noticeRefusal);
     this.notices.push({ template, request });
-    return { notice_id: `n-${this.notices.length}`, request_id: this.wrongRequestId ? "req-other" : request, template_id: template, recipients: 1, accepted_at: "2027-01-01T00:00:00Z" };
+    this.noticeHook?.();
+    return this.accept(template, request);
   }
   async assertReady(e: EstateRecord) {
     if (this.assertFails) throw new Error("billingd unreachable");
@@ -63,9 +78,11 @@ class FakePorts implements Ports {
     return { assertion_id: `a-${e.estate_id}`, accepted_at: "2027-01-01T00:00:00Z" };
   }
   async paidState(): Promise<"paid_upgrade" | "not_upgraded"> {
+    this.paidHook?.();
     if (this.paid === "unavailable") throw new Error("billing unreadable");
-    return this.paid;
+    return this.paid as "paid_upgrade" | "not_upgraded";
   }
+  async trustedTime(): Promise<number | null> { return this.trusted === "wall" ? this.clocks.wall : this.trusted; }
   guardAct(): void { if (!this.leaseLive) throw new Error("lease_expired"); }
   alert(code: string): void { this.alerts.push(code); }
   newRequestId(): string { return `req-${++this.n}`; }
@@ -77,50 +94,49 @@ class Clocks {
   set(t: number): void { this.boot += t - this.wall; this.wall = t; }
 }
 
-const fixture = JSON.parse(readFileSync(FIXTURE, "utf8"));
-const fixtureRecord = (id: string): EstateRecord => {
-  const r = structuredClone(fixture.records.find((x: { id: string }) => x.id === id));
-  delete r.id;
-  return r as EstateRecord;
-};
-const provisioning = (profile: EstateRecord["profile"] = "sandbox"): EstateRecord => ({
+const fixtureRecord = (id: string): EstateRecord => fromFixture(id);
+const asserted = { ready_asserted: { assertion_id: "a", accepted_at: "x" } };
+const provisioning = (profile = "sandbox"): EstateRecord => ({
   ...fixtureRecord("r-sandbox-running"), profile, state: "provisioning", ready_at: null, expires_at: null,
 });
 
 let tmp: { dir: string; cleanup: () => void };
 let db: DatabaseSync;
-let repo: Repo;
 let ports: FakePorts;
 let clocks: Clocks;
 let sweeper: ExpirySweeper;
 
-const newSweeper = () => new ExpirySweeper({
-  repo, ports, wall: { nowEpochS: () => clocks.wall }, boot: { nowS: () => clocks.boot },
-  config: { intervalS: 60, skewToleranceS: 5 },
+const repo = {
+  put: (r: EstateRecord) => putEstate(db, r, new Date(0)),
+  get: (id: string) => loadEstate(db, id)!,
+  list: () => estateIds(db).map((id) => loadEstate(db, id)!),
+  events: () => db.prepare("SELECT body FROM audit_log WHERE kind = 'lifetime_transition' ORDER BY seq").all()
+    .map((r) => String(JSON.parse(String(r.body)).event)),
+};
+const ready = async (r: EstateRecord, nowS: number, removing = false) => {
+  repo.put(r);
+  return markReady(db, ports, r.estate_id, nowS, removing);
+};
+
+const newSweeper = (portTimeoutMs?: number) => new ExpirySweeper({
+  db, ports, wall: { nowEpochS: () => clocks.wall }, boot: { nowS: () => clocks.boot },
+  config: { intervalS: 60, skewToleranceS: 5 }, portTimeoutMs,
 });
 const sweepAt = async (t: number) => { clocks.set(t); await sweeper.sweep(); };
 
 beforeEach(() => {
   tmp = tempDir();
   db = openStore(join(tmp.dir, "w.db"));
-  repo = new Repo(db);
-  ports = new FakePorts();
   clocks = new Clocks();
+  ports = new FakePorts(clocks);
   sweeper = newSweeper();
 });
 afterEach(() => { db.close(); tmp.cleanup(); });
 
-describe("C4 fixture vendoring", () => {
-  it("the vendored fixture matches its sha256 pin", () => {
-    const pinned = readFileSync(PIN, "utf8").trim().split(/\s+/)[0];
-    expect(createHash("sha256").update(readFileSync(FIXTURE)).digest("hex")).toBe(pinned);
-  });
-});
-
 describe("C4 cases c1 and c2 (row 7)", () => {
   for (const c of fixture.cases.filter((x: { case: string }) => x.case.startsWith("c1") || x.case.startsWith("c2"))) {
     it(c.case, async () => {
-      const rec = { ...fixtureRecord(c.record), ready_asserted: { assertion_id: "a", accepted_at: "x" } };
+      const rec = { ...fixtureRecord(c.record), ...asserted };
       repo.put(rec);
       await sweepAt(c.now);
       const got = repo.get(rec.estate_id);
@@ -144,44 +160,47 @@ describe("C4 cases c1 and c2 (row 7)", () => {
 describe("rows 2, 2b, 3: the clock starts once, at ready, for a Sandbox only", () => {
   it("ready sets ready_at and expires_at = ready_at + 30 d, sends the ready assertion and writes audit rows", async () => {
     const r = provisioning();
-    const got = await markReady(repo, ports, r, 1_800_000_000, false);
+    const got = await ready(r, 1_800_000_000);
     expect(got.state).toBe("running");
     expect(got.ready_at).toBe(1_800_000_000);
     expect(got.expires_at).toBe(1_800_000_000 + 30 * DAY_S);
     expect(ports.asserted).toEqual([r.estate_id]);
-    expect(repo.audit.map((a) => a.kind)).toEqual(["estate_ready", "ready_asserted"]);
+    expect(repo.events()).toEqual(["ready", "ready_asserted"]);
   });
   it("an Individual gets ready_at but no expiry clock", async () => {
-    const got = await markReady(repo, ports, provisioning("individual"), 1_800_000_000, false);
+    const got = await ready(provisioning("individual"), 1_800_000_000);
     expect(got.expires_at).toBeNull();
   });
   it("a second ready never moves the clock", async () => {
-    const got = await markReady(repo, ports, provisioning(), 1_800_000_000, false);
-    await expect(markReady(repo, ports, { ...got, state: "provisioning" }, 1_900_000_000, false))
+    const got = await ready(provisioning(), 1_800_000_000);
+    await expect(ready({ ...got, state: "provisioning" }, 1_900_000_000))
       .rejects.toMatchObject({ code: "clock_already_set" });
   });
   it("row 2b: a removing record in force refuses; no clock, no assertion, nothing written", async () => {
-    await expect(markReady(repo, ports, provisioning(), 1_800_000_000, true)).rejects.toMatchObject({ code: "removing_record_in_force" });
+    await expect(ready(provisioning(), 1_800_000_000, true)).rejects.toMatchObject({ code: "removing_record_in_force" });
+    await expect(ready({ ...provisioning(), pending_stop_reason: "failed_renewal" }, 1_800_000_000))
+      .rejects.toMatchObject({ code: "removing_record_in_force" });
     expect(ports.asserted).toHaveLength(0);
-    expect(repo.audit).toHaveLength(0);
+    expect(repo.events()).toHaveLength(0);
   });
   it("markReady without a live lease writes no clock start", async () => {
     ports.leaseLive = false;
-    await expect(markReady(repo, ports, provisioning(), 1_800_000_000, false)).rejects.toThrow("lease_expired");
+    await expect(ready(provisioning(), 1_800_000_000)).rejects.toThrow("lease_expired");
     expect(repo.list().filter((r) => r.ready_at !== null)).toHaveLength(0);
     expect(ports.asserted).toHaveLength(0);
   });
   it("row 3: a provisioning failure never starts the clock and the sweeper never stops it", async () => {
-    const got = markProvisionFailed(repo, provisioning(), 1_800_000_000);
+    repo.put(provisioning());
+    const got = markProvisionFailed(db, provisioning().estate_id, 1_800_000_000);
     expect([got.state, got.ready_at, got.expires_at]).toEqual(["provision-failed", null, null]);
     await sweepAt(1_800_000_000 + 400 * DAY_S);
     expect(ports.stops).toHaveLength(0);
     expect(ports.notices).toHaveLength(0);
-    expect(repo.audit.map((a) => a.kind)).toEqual(["estate_provision_failed"]);
+    expect(repo.events()).toEqual(["provision_failed"]);
   });
   it("a failed ready assertion alerts and is retried by the next sweep, once", async () => {
     ports.assertFails = true;
-    const got = await markReady(repo, ports, provisioning(), 1_800_000_000, false);
+    const got = await ready(provisioning(), 1_800_000_000);
     expect(got.ready_asserted).toBeUndefined();
     expect(ports.alerts).toContain("ready_assertion_failed");
     ports.assertFails = false;
@@ -190,13 +209,13 @@ describe("rows 2, 2b, 3: the clock starts once, at ready, for a Sandbox only", (
     expect(ports.asserted).toHaveLength(1);
   });
   it("times in milliseconds are refused", async () => {
-    await expect(markReady(repo, ports, provisioning(), 1_800_000_000_000, false)).rejects.toBeInstanceOf(ExpiryRefused);
+    await expect(ready(provisioning(), 1_800_000_000_000)).rejects.toBeInstanceOf(ExpiryRefused);
   });
 });
 
 describe("T4/T7 boundaries: one second before and at", () => {
   const READY = 1_800_000_000;
-  const start = async () => { await markReady(repo, ports, provisioning(), READY, false); clocks.set(READY); await sweeper.sweep(); };
+  const start = async () => { await ready(provisioning(), READY); clocks.set(READY); await sweeper.sweep(); };
   const id = () => provisioning().estate_id;
 
   it("export-window notice: not at ready + 22 d - 1 s, once at ready + 22 d", async () => {
@@ -229,8 +248,9 @@ describe("T4/T7 boundaries: one second before and at", () => {
     expect(ports.stops).toHaveLength(0);
     await sweepAt(READY + 30 * DAY_S);
     await sweepAt(READY + 30 * DAY_S + 60);
-    expect(ports.stops).toEqual([{ estate: id(), reason: "expired" }]);
-    expect(ports.notices.filter((n) => n.template === TEMPLATE_SANDBOX_EXPIRED)).toHaveLength(1);
+    expect(ports.stops).toEqual([{ estate: id() }]);
+    expect(repo.get(id()).stop_reason).toBe("expired");
+    expect(ports.stopNotices).toEqual([{ template: TEMPLATE_SANDBOX_EXPIRED }]);
     const got = repo.get(id());
     expect(got.stopped_at).toBe(READY + 30 * DAY_S);
     expect(got.destroy_after).toBe(READY + 120 * DAY_S);
@@ -240,7 +260,7 @@ describe("T4/T7 boundaries: one second before and at", () => {
 
 describe("guards, each negated", () => {
   const READY = 1_800_000_000;
-  const running = async () => { await markReady(repo, ports, provisioning(), READY, false); clocks.set(READY); await sweeper.sweep(); };
+  const running = async () => { await ready(provisioning(), READY); clocks.set(READY); await sweeper.sweep(); };
   const id = () => provisioning().estate_id;
 
   it("a failed stop keeps the estate running, alerts, and is retried next sweep", async () => {
@@ -289,20 +309,22 @@ describe("guards, each negated", () => {
       expect(ports.notices[0].request).not.toBe("req-1");
     });
   }
-  it("a stop notice that fails is resent by a later sweep, and the estate stays stopped", async () => {
+  it("a refused stop notice never blocks the stop; the lifetime row asks again until it is recorded", async () => {
     await running();
     ports.noticeRefusal = "503";
     await sweepAt(READY + 30 * DAY_S);
-    expect(repo.get(id()).state).toBe("stopped");
-    expect(repo.get(id()).notice_stop_sent_at).toBeNull();
+    const got = repo.get(id());
+    expect([got.state, got.notice_stop_sent_at, noticeRecorded(got, "stop")]).toEqual(["stopped", null, false]);
     ports.noticeRefusal = null;
-    await sweepAt(READY + 30 * DAY_S + 60);
-    expect(repo.get(id()).notice_stop_sent_at).toBe(READY + 30 * DAY_S + 60);
+    const again = await apply(decide(got, { type: "none" }, READY + 30 * DAY_S + 60),
+      { ...ports.effects(got), leaseHeld: () => true }, READY + 30 * DAY_S + 60);
+    expect(again.record.notice_stop_sent_at).toBe(READY + 30 * DAY_S + 60);
+    expect(ports.stopNotices).toEqual([{ template: TEMPLATE_SANDBOX_EXPIRED }]);
   });
   it("the stop write clears t14, t1 and the stop stamp (T4, T7)", async () => {
     await running();
     repo.put({ ...repo.get(id()), notice_t14_sent_at: 1, notice_t1_sent_at: 2, notice_stop_sent_at: 3 });
-    ports.noticeRefusal = "503"; // keep the stop stamp cleared after the write
+    ports.stopNoticeRefused = true; // keep the stop stamp cleared after the write
     await sweepAt(READY + 30 * DAY_S);
     const got = repo.get(id());
     expect([got.notice_t14_sent_at, got.notice_t1_sent_at, got.notice_stop_sent_at]).toEqual([null, null, null]);
@@ -334,6 +356,7 @@ describe("guards, each negated", () => {
     ports.stopGate = new Promise<void>((r) => { release = r; });
     clocks.set(READY + 30 * DAY_S);
     const first = sweeper.sweep();
+    await new Promise((r) => setTimeout(r, 5));
     await sweeper.sweep();
     expect(ports.alerts).toContain("sweep_overlap");
     release();
@@ -356,25 +379,26 @@ describe("guards, each negated", () => {
     expect(ports.alerts).toContain("clock_backward");
   });
   it("expires_at that is not ready_at + 30 d is not acted on", async () => {
-    repo.put({ ...fixtureRecord("r-sandbox-running"), expires_at: 1_800_000_000 + 10 * DAY_S, ready_asserted: { assertion_id: "a", accepted_at: "x" } });
+    repo.put({ ...fixtureRecord("r-sandbox-running"), expires_at: 1_800_000_000 + 10 * DAY_S, ...asserted });
     await sweepAt(1_800_000_000 + 10 * DAY_S);
     expect(ports.stops).toHaveLength(0);
     expect(ports.alerts).toContain("timer_mismatch");
   });
   it("one estate's failure does not stop the sweep of the others", async () => {
     repo.put({ ...fixtureRecord("r-sandbox-running"), estate_id: "est-bad", ready_at: 1.5 }); // not an integer
-    repo.put({ ...fixtureRecord("r-sandbox-running"), ready_asserted: { assertion_id: "a", accepted_at: "x" } });
+    repo.put({ ...fixtureRecord("r-sandbox-running"), ...asserted });
     await sweepAt(1_802_592_000);
     expect(ports.alerts).toContain("sweep_estate_failed");
     expect(ports.stops.map((s) => s.estate)).toEqual(["est-test0001"]);
   });
-  it("Individual, stopped and other states are never expired", async () => {
-    for (const id of ["r-individual-running", "r-individual-stopped-failed-renewal", "r-dispute-lost", "r-enterprise-held"]) {
-      repo.put({ ...fixtureRecord(id), ready_asserted: { assertion_id: "a", accepted_at: "x" } });
+  it("Individual, stopped and other states are never expired or mailed (no expiry mail for another stop reason)", async () => {
+    for (const [n, id] of ["r-individual-running", "r-individual-stopped-failed-renewal", "r-dispute-lost", "r-enterprise-held"].entries()) {
+      repo.put({ ...fixtureRecord(id), estate_id: `est-${n}`, notice_stop_sent_at: null, ...asserted });
     }
     await sweepAt(1_900_000_000);
     expect(ports.stops).toHaveLength(0);
     expect(ports.notices).toHaveLength(0);
+    expect(ports.stopNotices).toHaveLength(0);
   });
 });
 
@@ -384,14 +408,14 @@ describe("T15: exhaustive (state, event) table for the rows this item owns", () 
   for (const state of states) {
     it(`timer at expiry on a Sandbox in '${state}' stops only when running`, async () => {
       repo.put({ ...fixtureRecord("r-sandbox-running"), state, stop_reason: state === "stopped" ? "failed_renewal" : null,
-        notice_stop_sent_at: state === "stopped" ? 1 : null, ready_asserted: { assertion_id: "a", accepted_at: "x" } });
+        notice_stop_sent_at: state === "stopped" ? 1 : null, ...asserted });
       await sweepAt(1_802_592_000);
       expect(ports.stops).toHaveLength(state === "running" ? 1 : 0);
     });
     it(`ready in '${state}' is refused unless provisioning`, async () => {
       const r = { ...provisioning(), state };
-      if (state === "provisioning") await expect(markReady(repo, ports, r, 1_800_000_000, false)).resolves.toBeTruthy();
-      else await expect(markReady(repo, ports, r, 1_800_000_000, false)).rejects.toMatchObject({ code: "not_provisioning" });
+      if (state === "provisioning") await expect(ready(r, 1_800_000_000)).resolves.toBeTruthy();
+      else await expect(ready(r, 1_800_000_000)).rejects.toMatchObject({ code: "not_provisioning" });
     });
   }
 });
@@ -412,16 +436,296 @@ describe("gate rehearsal (fakes): purchase to stop under a compressed clock", ()
     repo.put(rec);
     clocks.set(READY - 600);
     await sweeper.sweep(); // provisioning: nothing to do
-    await markReady(repo, ports, repo.get(rec.estate_id), READY, false);
+    await markReady(db, ports, rec.estate_id, READY, false);
     expect(gatewayAnswer(repo.get(rec.estate_id))).toBeNull();
     for (let day = 1; day <= 31; day++) await sweepAt(READY + day * DAY_S - 1);
     for (let t = READY + 30 * DAY_S - 1; t <= READY + 30 * DAY_S + 1; t++) await sweepAt(t);
     const got = repo.get(rec.estate_id);
     expect(got.state).toBe("stopped");
     expect(gatewayAnswer(got)).toBe("expired, upgrade to resume");
-    expect(ports.notices.map((n) => n.template)).toEqual([TEMPLATE_EXPORT_WINDOW, TEMPLATE_SANDBOX_EXPIRED]);
+    expect(ports.notices.map((n) => n.template)).toEqual([TEMPLATE_EXPORT_WINDOW]);
+    expect(ports.stopNotices).toEqual([{ template: TEMPLATE_SANDBOX_EXPIRED }]);
     expect(ports.stops).toHaveLength(1);
-    expect(repo.audit.map((a) => a.kind)).toEqual(["estate_ready", "ready_asserted", "notice_sent", "estate_expired", "notice_sent"]);
-    expect(verifyAudit(db).seq).toBe(5);
+    expect(repo.events()).toEqual(["ready", "ready_asserted", "export_window_notice", "stop_intent", "expiry"]);
+    verifyAudit(db);
+  });
+});
+
+describe("a change made while a port call is out is never overwritten", () => {
+  const READY = 1_800_000_000;
+  const id = () => provisioning().estate_id;
+  const running = async () => { await ready(provisioning(), READY); clocks.set(READY); await sweeper.sweep(); };
+  const upgrade = () => repo.put({ ...repo.get(id()), profile: "individual", expires_at: null });
+  const dispute = () => repo.put({ ...decide(repo.get(id()), { type: "record", verified: true, sequence: 11, issued_at: READY + 30 * DAY_S,
+    status: "hold", expires_at: null, organisation_id: "org-test0001" }, READY + 30 * DAY_S).next });
+
+  it("an upgrade during the paid read: no stop asked, none persisted", async () => {
+    await running();
+    ports.paidHook = upgrade;
+    await sweepAt(READY + 30 * DAY_S);
+    expect(repo.get(id())).toMatchObject({ profile: "individual", state: "running", expires_at: null });
+    expect(repo.get(id()).stop_intent ?? null).toBeNull();
+    expect(ports.stops).toHaveLength(0);
+  });
+  it("an unrelated change during the paid read: the stop is made on the current record in the same sweep", async () => {
+    await running();
+    ports.paidHook = () => repo.put({ ...repo.get(id()), display_name: "renamed" });
+    await sweepAt(READY + 30 * DAY_S);
+    expect(repo.get(id())).toMatchObject({ state: "stopped", display_name: "renamed" });
+    expect(ports.alerts).not.toContain("sweep_estate_failed");
+  });
+  it("a change during the export-window notice is kept, and the sent notice is still recorded", async () => {
+    await running();
+    ports.noticeHook = upgrade;
+    await sweepAt(READY + 22 * DAY_S);
+    expect(repo.get(id())).toMatchObject({ profile: "individual", expires_at: null, notice_export_window_sent_at: READY + 22 * DAY_S });
+    expect(ports.alerts).not.toContain("sweep_estate_failed");
+  });
+  it("a dispute seen while settling a lost stop: the machine is not started", async () => {
+    await running();
+    ports.answerLost = true;
+    await sweepAt(READY + 30 * DAY_S);
+    ports.paid = "paid_upgrade";
+    ports.paidHook = dispute;
+    await sweepAt(READY + 30 * DAY_S + 60);
+    expect(ports.starts).toHaveLength(0);
+    expect(repo.get(id())).toMatchObject({ state: "stopped", dispute_open: true });
+  });
+  it("an upgrade during the stop call: no stop persisted, then the machine is started again", async () => {
+    await running();
+    ports.stopHook = () => { ports.stopHook = null; upgrade(); };
+    await sweepAt(READY + 30 * DAY_S);
+    expect(repo.get(id())).toMatchObject({ profile: "individual", state: "running", stopped_at: null });
+    expect(ports.alerts).toContain("expiry_stop_not_written");
+    await sweepAt(READY + 30 * DAY_S + 60);
+    expect([repo.get(id()).state, ports.machine]).toEqual(["running", "started"]);
+    expect(repo.get(id()).stop_intent).toBeNull();
+  });
+  it("a dispute during the paid read or the stop call keeps dispute_open", async () => {
+    for (const hook of ["paidHook", "stopHook"] as const) {
+      db.exec("DELETE FROM estate_lifetime");
+      ports.paidHook = ports.stopHook = null;
+      sweeper = newSweeper();
+      await running();
+      ports[hook] = () => { ports[hook] = null; dispute(); };
+      await sweepAt(READY + 30 * DAY_S);
+      await sweepAt(READY + 30 * DAY_S + 60);
+      expect(repo.get(id())).toMatchObject({ state: "stopped", stop_reason: "dispute", dispute_open: true, destroy_after: null });
+      db.exec("DELETE FROM meta WHERE k = 'sweep_high_water'");
+      clocks = new Clocks(); ports = new FakePorts(clocks); sweeper = newSweeper();
+    }
+  });
+  it("lost stop answer, then an upgrade: the next sweep brings the machine back and alerts", async () => {
+    await running();
+    ports.answerLost = true;
+    await sweepAt(READY + 30 * DAY_S);
+    expect([repo.get(id()).state, ports.machine]).toEqual(["running", "stopped"]);
+    expect(repo.get(id()).stop_intent).toEqual({ reason: "expired", at: READY + 30 * DAY_S });
+    upgrade();
+    await sweepAt(READY + 30 * DAY_S + 60);
+    expect([repo.get(id()).state, ports.machine]).toEqual(["running", "started"]);
+    expect(repo.get(id()).stop_intent).toBeNull();
+    expect(ports.gateway.at(-1)).toBe("open");
+    expect(ports.alerts).toContain("stop_unconfirmed_restarting");
+  });
+  it("lost stop answer, nothing changed: the next sweep finishes the stop", async () => {
+    await running();
+    ports.answerLost = true;
+    await sweepAt(READY + 30 * DAY_S);
+    ports.answerLost = false;
+    await sweepAt(READY + 30 * DAY_S + 60);
+    expect([repo.get(id()).state, ports.machine]).toEqual(["stopped", "stopped"]);
+    expect(repo.get(id()).stop_intent).toBeNull();
+  });
+  it("lost stop answer, then a paid upgrade not yet in the record: the machine is started, row 6 applies", async () => {
+    await running();
+    ports.answerLost = true;
+    await sweepAt(READY + 30 * DAY_S);
+    ports.paid = "paid_upgrade";
+    await sweepAt(READY + 30 * DAY_S + 60);
+    expect([repo.get(id()).state, ports.machine]).toEqual(["running", "started"]);
+  });
+  it("the intent is stored before the machine is asked to stop", async () => {
+    await running();
+    let seen: unknown;
+    ports.stopHook = () => { seen = repo.get(id()).stop_intent; };
+    await sweepAt(READY + 30 * DAY_S);
+    expect(seen).toEqual({ reason: "expired", at: READY + 30 * DAY_S });
+  });
+});
+
+describe("a notice is recorded sent only with its accepted record (C4 correction 5)", () => {
+  const at = 1_800_000_000 + 22 * DAY_S;
+  const stamped = (over: Partial<EstateRecord> = {}): EstateRecord =>
+    ({ ...fixtureRecord("r-sandbox-running"), ...asserted, notice_export_window_sent_at: at, ...over });
+  const accepted = { notice_id: "n", request_id: "r1", template_id: TEMPLATE_EXPORT_WINDOW, recipients: 1, accepted_at: "x" };
+
+  for (const [name, over] of Object.entries({
+    "no accepted record": {},
+    "no request id": { notice_export_window_accepted: accepted },
+    "another request's record": { notice_export_window_accepted: accepted, notice_export_window_request_id: "r2" },
+  })) {
+    it(`export window, stamp with ${name}: sent again`, async () => {
+      repo.put(stamped(over));
+      await sweepAt(at + 60);
+      expect(ports.notices.map((n) => n.template)).toEqual([TEMPLATE_EXPORT_WINDOW]);
+      expect(noticeRecorded(repo.get(provisioning().estate_id), "export_window")).toBe(true);
+    });
+  }
+  it("export window, stamp with its accepted record: not sent again", async () => {
+    repo.put(stamped({ notice_export_window_accepted: accepted, notice_export_window_request_id: "r1" }));
+    await sweepAt(at + 60);
+    expect(ports.notices).toHaveLength(0);
+  });
+  it("stop notice, stamp without its accepted record: asked again", () => {
+    const e = fixtureRecord("r-individual-stopped-failed-renewal");
+    const bare = { ...e, notice_stop_accepted: null };
+    expect(decide(e, { type: "none" }, at).effects.some((x) => x.kind === "requestNotice")).toBe(false);
+    expect(decide(bare, { type: "none" }, at).effects.some((x) => x.kind === "requestNotice")).toBe(true);
+  });
+  it("an accepted record for another template is not stored as sent (export window)", async () => {
+    repo.put({ ...fixtureRecord("r-sandbox-running"), ...asserted });
+    ports.wrongTemplate = TEMPLATE_SANDBOX_EXPIRED;
+    await sweepAt(at);
+    expect(repo.get(provisioning().estate_id).notice_export_window_sent_at).toBeNull();
+    expect(ports.alerts).toContain("notice_not_sent");
+  });
+  it("stop notice: another template or request id is not stored; the expiry mail is for `expired` only", async () => {
+    const run = async (rec: EstateRecord, set: () => void) => {
+      set();
+      const r = await apply(decide(rec, { type: "none" }, at), { ...ports.effects(rec), leaseHeld: () => true }, at);
+      return r.record.notice_stop_sent_at;
+    };
+    const expired = { ...fixtureRecord("r-sandbox-running"), state: "stopped" as const, stop_reason: "expired" as const, stopped_at: at };
+    const renewal = { ...fixtureRecord("r-individual-stopped-failed-renewal"), notice_stop_sent_at: null, notice_stop_accepted: null };
+    expect(await run(expired, () => { ports.wrongTemplate = TEMPLATE_EXPORT_WINDOW; })).toBeNull();
+    expect(await run(expired, () => { ports.wrongTemplate = null; ports.wrongRequestId = true; })).toBeNull();
+    expect(await run(renewal, () => { ports.wrongRequestId = false; ports.wrongTemplate = TEMPLATE_SANDBOX_EXPIRED; })).toBeNull();
+    ports.wrongTemplate = null;
+    ports.stopNotices = [];
+    expect(await run(renewal, () => {})).toBe(at);
+    expect(ports.stopNotices).toEqual([{ template: null }]);
+  });
+  it("gateway answer for `expired` comes from the lifetime module, in every stopped-like state", () => {
+    for (const state of ["stopped", "destroy-eligible", "awaiting-protected-act", "export-only", "resuming"] as const) {
+      expect(gatewayAnswer({ ...fixtureRecord("r-sandbox-running"), state, stop_reason: "expired" })).toBe("expired, upgrade to resume");
+    }
+  });
+});
+
+describe("the clock is verified before anything is done", () => {
+  const READY = 1_800_000_000;
+  const due = () => repo.put({ ...fixtureRecord("r-sandbox-running"), ...asserted });
+  const late = READY + 30 * DAY_S;
+
+  it("a new process with a wrong wall clock and no agreeing reference stops nothing", async () => {
+    due();
+    for (const trusted of [null, READY + DAY_S]) {
+      ports.trusted = trusted;
+      await sweepAt(late);
+    }
+    expect(ports.stops).toHaveLength(0);
+    expect(ports.alerts.filter((a) => a === "clock_unverified")).toHaveLength(2);
+    ports.trusted = "wall";
+    await sweepAt(late + 60);
+    expect(ports.stops).toHaveLength(1);
+  });
+  it("a reference that fails is no reference", async () => {
+    due();
+    ports.trustedTime = async () => { throw new Error("unreachable"); };
+    await sweepAt(late);
+    expect(ports.alerts).toContain("clock_unverified");
+    expect(ports.stops).toHaveLength(0);
+  });
+  it("reference tolerance: exactly at it agrees, one second beyond does not", async () => {
+    due();
+    ports.trusted = late - 6;
+    await sweepAt(late);
+    expect(ports.stops).toHaveLength(0);
+    ports.trusted = late - 5;
+    await sweepAt(late);
+    expect(ports.stops).toHaveLength(1);
+  });
+  it("skew tolerance: exactly at it is accepted, one second beyond is refused", async () => {
+    await sweepAt(READY);
+    clocks.wall += 65; clocks.boot += 60;
+    await sweeper.sweep();
+    expect(ports.alerts).not.toContain("clock_skew");
+    clocks.wall += 66; clocks.boot += 60;
+    await sweeper.sweep();
+    expect(ports.alerts).toContain("clock_skew");
+  });
+  it("the high-water mark outlives a restart: an earlier clock is refused even with an agreeing reference", async () => {
+    await sweepAt(late);
+    sweeper = newSweeper();
+    due();
+    await sweepAt(late - 1);
+    expect(ports.alerts).toContain("clock_backward");
+    expect(ports.stops).toHaveLength(0);
+  });
+  it("a restart does not re-baseline on a jumped clock", async () => {
+    await sweepAt(READY);
+    sweeper = newSweeper();
+    ports.trusted = READY + 60;
+    due();
+    clocks.wall = late;
+    await sweeper.sweep();
+    expect(ports.alerts).toContain("clock_unverified");
+    expect(ports.stops).toHaveLength(0);
+  });
+});
+
+describe("guards and fail-closed edges", () => {
+  const READY = 1_800_000_000;
+  const id = () => provisioning().estate_id;
+  const due = () => repo.put({ ...fixtureRecord("r-sandbox-running"), ...asserted });
+
+  it("row 3 is refused unless provisioning", () => {
+    due();
+    expect(() => markProvisionFailed(db, id(), READY)).toThrow(ExpiryRefused);
+    expect(repo.get(id()).state).toBe("running");
+  });
+  it("no lease: the retried ready assertion is not sent", async () => {
+    repo.put(fixtureRecord("r-sandbox-running"));
+    ports.leaseLive = false;
+    await sweepAt(READY + 60);
+    expect(ports.asserted).toHaveLength(0);
+  });
+  for (const answer of [undefined, null, "", "upgraded"]) {
+    it(`a paid read answering ${JSON.stringify(answer)} stops nothing and alerts`, async () => {
+      due();
+      ports.paid = answer;
+      await sweepAt(READY + 30 * DAY_S);
+      expect(ports.stops).toHaveLength(0);
+      expect(repo.get(id()).state).toBe("running");
+      expect(ports.alerts).toContain("paid_state_unknown");
+    });
+  }
+  it("a hung port fails that estate and the next sweep still runs", async () => {
+    due();
+    sweeper = newSweeper(10);
+    ports.stopGate = new Promise<void>(() => {});
+    await sweepAt(READY + 30 * DAY_S);
+    expect(ports.alerts).toContain("expiry_stop_failed");
+    expect(repo.get(id()).state).toBe("running");
+    ports.stopGate = null;
+    await sweepAt(READY + 30 * DAY_S + 60);
+    expect(ports.alerts).not.toContain("sweep_overlap");
+    expect(repo.get(id()).state).toBe("stopped");
+  });
+  it("a hung trusted-time read does not block later sweeps", async () => {
+    due();
+    sweeper = newSweeper(10);
+    ports.trustedTime = () => new Promise<number>(() => {});
+    await sweepAt(READY + 30 * DAY_S);
+    await sweepAt(READY + 30 * DAY_S + 60);
+    expect(ports.alerts).toEqual(["clock_unverified", "clock_unverified"]);
+  });
+  it("main.ts refuses start-up on unset sweeper values only when the sweeper is on", async () => {
+    const key = (c: string) => Buffer.alloc(32, c).toString("base64");
+    const env = { WORKER_SEALING_KEY: key("a"), WORKER_BACKUP_KEY: key("b"), WORKER_STORE_PATH: join(tmp.dir, "m.db"),
+      WORKER_HEALTH_HOST: "127.0.0.1", WORKER_HEALTH_PORT: "0" };
+    await expect(start({ ...env, WORKER_EXPIRY_SWEEPER: "on" }, () => {}, "22.23.5")).rejects.toMatchObject({ code: "open_value_unset" });
+    await (await start(env, () => {}, "22.23.5")).close();
   });
 });

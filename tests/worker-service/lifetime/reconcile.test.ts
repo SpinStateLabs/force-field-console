@@ -136,7 +136,7 @@ describe("lifetime persistence and reconcileOnce (C-W4-53 slice 2)", () => {
   it("a failed notice stays unstamped and is retried once, never twice", async () => {
     put();
     const r = rig({ input: rec("unpaid") });
-    r.deps.ports = () => ({ ...r.ports, requestNotice: async () => false });
+    r.deps.ports = () => ({ ...r.ports, requestNotice: async () => null });
     await reconcileOnce(r.deps);
     expect(stored()).toMatchObject({ state: "stopped", notice_stop_sent_at: null });
     const retry = rig();

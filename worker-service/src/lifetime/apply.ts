@@ -4,7 +4,9 @@
 // verified record is carried in the return value, but reconcile.ts persists NOTHING on applied:false) and raises an
 // alert; the retry depends on the record port returning the record again on the next sweep. The notice is the exception: a refused or failed
 // notice never blocks the stop; its stamp stays unset and it is requested again next sweep (T7).
-import type { Decision, EstateRecord, StopReason } from "./types.ts";
+import { randomUUID } from "node:crypto";
+import { acceptedMatches, stopNoticeTemplate } from "./decide.ts";
+import type { Decision, EstateRecord, NoticeAccepted, StopReason } from "./types.ts";
 
 export interface Ports {
   leaseHeld(): boolean | Promise<boolean>;
@@ -15,7 +17,9 @@ export interface Ports {
   runExportJob(): Promise<void>; // stub here; the bundle is C-W4-28. Only outbound traffic allowed in an export-only window (T5)
   addonsDormant(): Promise<void>;
   setGatewayAnswer(a: { answer: "stopped" | "open"; reason: StopReason | null }): Promise<void>;
-  requestNotice(notice: "stop", estate: EstateRecord): Promise<boolean>; // true = mail sender accepted
+  /** Signed notice request. Resolves with the mail sender's accepted record, or null / throws when not accepted.
+   *  `templateId` null: the adapter picks the template for the stop reason (never the expiry one). */
+  requestNotice(notice: "stop", estate: EstateRecord, request: { requestId: string; templateId: string | null }): Promise<NoticeAccepted | null>;
   alert(message: string): void | Promise<void>;
 }
 
@@ -36,9 +40,16 @@ export async function apply(d: Decision, ports: Ports, now: number): Promise<App
         case "addonsDormant": await ports.addonsDormant(); break;
         case "gatewayAnswer": await ports.setGatewayAnswer({ answer: e.answer, reason: e.reason }); break;
         case "requestNotice": {
-          let ok = false;
-          try { ok = await ports.requestNotice(e.notice, record); } catch { ok = false; }
-          if (ok) record = { ...record, notice_stop_sent_at: now };
+          const requestId = randomUUID();
+          const templateId = stopNoticeTemplate(record.stop_reason);
+          let accepted: NoticeAccepted | null = null;
+          try { accepted = await ports.requestNotice(e.notice, record, { requestId, templateId }); } catch { accepted = null; }
+          // Stamp and accepted record go in together, or neither (C4 correction 5). A new request id each time.
+          if (accepted && acceptedMatches(accepted, requestId, templateId)) {
+            record = { ...record, notice_stop_sent_at: now, notice_stop_accepted: accepted, notice_stop_request_id: requestId };
+          } else {
+            await ports.alert(`stop notice not recorded for ${d.prev.estate_id}: requested again next sweep`);
+          }
           break;
         }
         default: throw new Error(`effect ${e.kind} is not valid outside a resume`);

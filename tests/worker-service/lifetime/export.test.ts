@@ -7,13 +7,13 @@ import {
   STATES, apply, decide, loadEstate, putEstate, reconcileOnce, type EstateRecord, type EstateState, type Input, type StopReason,
 } from "../../../worker-service/src/lifetime/index.ts";
 import { tempDir } from "../helpers";
-import { NOW, base, fakePorts, rec } from "./helpers";
+import { NOW, base, fakePorts, rec , recordedStopNotice } from "./helpers";
 
 const REQ: Input = { type: "export_request" };
 const CTX = { exportWindowLimit: 2 };
 const stopped = (over: Partial<EstateRecord> = {}): EstateRecord => base({
   state: "stopped", stop_reason: "failed_renewal", stopped_at: NOW - 1000, destroy_after: NOW - 1000 + 7_776_000,
-  notice_stop_sent_at: NOW - 1000, notice_t14_sent_at: 7, notice_t1_sent_at: 8, dispute_open: false,
+  notice_stop_sent_at: NOW - 1000, ...recordedStopNotice(), notice_t14_sent_at: 7, notice_t1_sent_at: 8, dispute_open: false,
   record: { sequence: 10, issued_at: 1_800_000_000, status: "past_due", expires_at: null }, ...over,
 });
 
