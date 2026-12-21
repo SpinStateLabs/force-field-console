@@ -96,7 +96,8 @@ walk is C-W4-31.
 Sweep values: `WORKER_SWEEP_INTERVAL_S` = 300 and `WORKER_SWEEP_SKEW_TOLERANCE_S` = 30 in `fly.toml`, FFE ADR-0170
 Revision 11, accepted by Don 2026-12-20T22:47:25Z. A skew refusal is not re-baselined: it repeats (alerting each sweep)
 until the wall clock agrees with the boot clock again (fail closed). To recover, correct the host clock and
-restart the worker: a new process takes a new baseline on its first sweep. Overlapping sweeps are refused (`sweep_overlap`).
+restart the worker: a new process takes a new baseline on its first sweep. Do not restart before the clock is
+corrected, or the new baseline takes the wrong clock and can stop a Sandbox early. Overlapping sweeps are refused (`sweep_overlap`).
 
 Residual risks: a wall-clock jump while the worker is down is not seen by the boot-clock cross-check (the first sweep
 after start has no baseline; the backward high-water mark is per process); a crash between the stop call and the
