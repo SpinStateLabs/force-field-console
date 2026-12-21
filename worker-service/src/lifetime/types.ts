@@ -81,6 +81,7 @@ export interface EstateRecord {
   notice_stop_request_id?: string | null;
   notice_export_window_accepted?: NoticeAccepted | null;
   notice_export_window_request_id?: string | null;
+  /** null: still owed. Absent: the estate was made ready before this field existed and is not asserted again. */
   ready_asserted?: ReadyAsserted | null;
   /** Set (and persisted) BEFORE the machine is stopped by the expiry timer; cleared by the write that records the stop,
    *  or once the machine is brought back in line with the record. */

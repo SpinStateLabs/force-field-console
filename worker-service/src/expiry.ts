@@ -9,18 +9,18 @@
 
 import { appendAudit } from "./audit";
 import type { DatabaseSync } from "./db";
-import { apply, type Ports as LifetimePorts } from "./lifetime/apply";
+import { apply, noticeAlertsFor, reassertStop, restartRunning, type Ports as LifetimePorts } from "./lifetime/apply";
+import { bounded, boundPorts, PORT_TIMEOUT_MS } from "./lifetime/bounded";
 import { acceptedMatches, decide, noticeRecorded } from "./lifetime/decide";
 import { estateIds, loadEstate, writeTransition } from "./lifetime/persist";
 import { SANDBOX_SECONDS, type EstateRecord, type NoticeAccepted, type ReadyAsserted } from "./lifetime/types";
+import { sweepSerial, type Serial } from "./serial";
 
 export const DAY_S = 86_400;
 export const EXPORT_WINDOW_START_DAYS = 22; // window [ready_at + 22 d, ready_at + 29 d): days 23-29 (ADR-0170 T4)
 export const EXPORT_WINDOW_END_DAYS = 29;
 /** Epoch seconds above this are refused as milliseconds misread as seconds (C4 section 0: times are seconds). */
 export const MAX_EPOCH_S = 99_999_999_999;
-/** Chosen default, not from a source: how long one port call may take before the sweep gives up on it. */
-export const PORT_TIMEOUT_MS = 30_000;
 const HIGH_WATER_KEY = "sweep_high_water"; // meta row: wall time of the last sweep that passed the clock checks
 
 export const TEMPLATE_EXPORT_WINDOW = "estate_export_window_open"; // FFE mail_templates (FFE PR 233); wording [placeholder]
@@ -90,16 +90,6 @@ function commit(db: DatabaseSync, prev: EstateRecord, next: EstateRecord, event:
   writeTransition(db, { prev, next, effects: [], alerts: [], row }, next, { event }, new Date(nowS * 1000));
 }
 
-function bounded<T>(name: string, ms: number, call: () => T | Promise<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${name} timed out after ${ms} ms`)), ms);
-    new Promise<T>((r) => r(call())).then(
-      (v) => { clearTimeout(timer); resolve(v); },
-      (e) => { clearTimeout(timer); reject(e); },
-    );
-  });
-}
-
 /** Rows 2 and 2b, provisioning -> running. Sets ready_at, and for a Sandbox expires_at = ready_at + 30 d, once.
  *  A removing record in force (row 2b) refuses: the clock never starts and no ready assertion is sent; the reconciler
  *  applies its stop row. The ready assertion is sent after the commit; if it fails the sweeper retries it. */
@@ -118,23 +108,27 @@ export async function markReady(db: DatabaseSync, ports: Ports, estateId: string
     state: "running",
     ready_at: nowS,
     expires_at: rec.profile === "sandbox" ? nowS + SANDBOX_SECONDS : null,
+    ready_asserted: null, // owed until billingd accepts it
   };
   commit(db, rec, next, "ready", "2", nowS);
-  await sendReadyAssertion(db, ports, estateId, nowS, timeoutMs);
+  const failed = await sendReadyAssertion(db, ports, estateId, nowS, timeoutMs);
+  if (failed !== null) ports.alert("ready_assertion_failed", failed, estateId);
   return load(db, estateId);
 }
 
-async function sendReadyAssertion(db: DatabaseSync, ports: Ports, estateId: string, nowS: number, timeoutMs: number): Promise<void> {
+/** null: nothing failed. Otherwise why the assertion is still owed. */
+async function sendReadyAssertion(db: DatabaseSync, ports: Ports, estateId: string, nowS: number, timeoutMs: number): Promise<string | null> {
   try {
     ports.guardAct();
     const rec = load(db, estateId);
     const accepted = await bounded("assertReady", timeoutMs, () => ports.assertReady(rec));
     ports.guardAct();
     const cur = load(db, estateId); // re-read: the record may have moved while billingd answered
-    if (cur.ready_at !== rec.ready_at || cur.ready_asserted) return;
+    if (cur.ready_at !== rec.ready_at || cur.ready_asserted) return null;
     commit(db, cur, { ...cur, ready_asserted: accepted }, "ready_asserted", null, nowS);
+    return null;
   } catch (err) {
-    ports.alert("ready_assertion_failed", errText(err), estateId);
+    return errText(err);
   }
 }
 
@@ -158,9 +152,10 @@ export class ExpirySweeper {
   private last: { wall: number; boot: number } | null = null;
   private running = false;
   private readonly timeoutMs: number;
+  private readonly assertionAlerted = new Set<string>(); // one alert per estate while its ready assertion keeps failing
 
   constructor(private readonly o: {
-    db: DatabaseSync; ports: Ports; wall: WallClock; boot: BootClock; config: SweeperConfig; portTimeoutMs?: number;
+    db: DatabaseSync; ports: Ports; wall: WallClock; boot: BootClock; config: SweeperConfig; portTimeoutMs?: number; serial?: Serial;
   }) {
     this.timeoutMs = o.portTimeoutMs ?? PORT_TIMEOUT_MS;
   }
@@ -174,12 +169,13 @@ export class ExpirySweeper {
     return row ? epochS(HIGH_WATER_KEY, Number(row.v)) : 0;
   }
 
-  private saveHighWater(wall: number): void {
+  /** Audited on a process's first good sweep only; later sweeps move the value without a row each time. */
+  private saveHighWater(wall: number, audit: boolean): void {
     const { db } = this.o;
     db.exec("BEGIN");
     try {
       db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").run(HIGH_WATER_KEY, String(wall));
-      appendAudit(db, HIGH_WATER_KEY, { wall }, new Date(wall * 1000));
+      if (audit) appendAudit(db, HIGH_WATER_KEY, { wall }, new Date(wall * 1000));
       db.exec("COMMIT");
     } catch (err) {
       db.exec("ROLLBACK");
@@ -219,7 +215,7 @@ export class ExpirySweeper {
           return null;
         }
       }
-      this.saveHighWater(wall);
+      this.saveHighWater(wall, this.last === null);
       this.last = { wall, boot };
       return wall;
     } catch (err) {
@@ -236,15 +232,17 @@ export class ExpirySweeper {
     }
     this.running = true;
     try {
-      const now = await this.checkClocks();
-      if (now === null) return;
-      for (const id of estateIds(this.o.db)) {
-        try {
-          await this.one(id, now);
-        } catch (err) {
-          this.o.ports.alert("sweep_estate_failed", errText(err), id);
+      await (this.o.serial ?? sweepSerial).run(async () => {
+        const now = await this.checkClocks(); // read inside the lock, so it is not stale after a wait
+        if (now === null) return;
+        for (const id of estateIds(this.o.db)) {
+          try {
+            await this.one(id, now);
+          } catch (err) {
+            this.o.ports.alert("sweep_estate_failed", errText(err), id);
+          }
         }
-      }
+      });
     } finally {
       this.running = false;
     }
@@ -253,8 +251,13 @@ export class ExpirySweeper {
   private async one(id: string, now: number): Promise<void> {
     const { db, ports } = this.o;
     let rec = load(db, id);
-    if (rec.state === "running" && rec.ready_at !== null && !rec.ready_asserted) {
-      await sendReadyAssertion(db, ports, id, now, this.timeoutMs);
+    if (rec.state === "running" && rec.ready_at !== null && rec.ready_asserted === null) {
+      const failed = await sendReadyAssertion(db, ports, id, now, this.timeoutMs);
+      if (failed === null) this.assertionAlerted.delete(id);
+      else if (!this.assertionAlerted.has(id)) {
+        this.assertionAlerted.add(id);
+        ports.alert("ready_assertion_failed", `${failed}; retried every sweep`, id);
+      }
       rec = load(db, id);
     }
     if (rec.stop_intent) return this.converge(rec, now);
@@ -313,7 +316,7 @@ export class ExpirySweeper {
   private async stop(rec: EstateRecord, now: number): Promise<void> {
     const { db, ports } = this.o;
     const d = decide(rec, { type: "timer" }, now);
-    const applied = await apply(d, this.lifetimePorts(rec), now);
+    const applied = await apply(d, this.lifetimePorts(rec), now, noticeAlertsFor(db));
     if (!applied.applied) {
       ports.alert("expiry_stop_failed", "stop not confirmed: intent kept, retried next sweep", rec.estate_id);
       return;
@@ -357,15 +360,11 @@ export class ExpirySweeper {
       const rec = load(db, id);
       if (rec.state !== "running") return; // stopped meanwhile: the next sweep clears the intent
       const effects = this.lifetimePorts(rec);
-      await effects.startMachine({ mode: "normal" });
-      await effects.remintSelfAgentTokens();
-      if (!(await effects.waitHealthy())) throw new Error("not healthy");
-      await effects.setGatewayAnswer({ answer: "open", reason: null });
+      await restartRunning(effects);
       ports.guardAct();
       let cur = load(db, id);
       if (cur.state !== "running") { // stopped by another writer while starting: the record wins
-        await effects.stopMachine();
-        await effects.setGatewayAnswer({ answer: "stopped", reason: cur.stop_reason });
+        await reassertStop(cur.stop_reason, effects);
         cur = load(db, id);
       }
       if (cur.stop_intent) commit(db, cur, { ...cur, stop_intent: null }, "stop_intent_cleared", null, now);
@@ -376,19 +375,11 @@ export class ExpirySweeper {
 
   private lifetimePorts(rec: EstateRecord): LifetimePorts {
     const { ports } = this.o;
-    const e = ports.effects(rec);
-    return {
+    return boundPorts({
+      ...ports.effects(rec),
       leaseHeld: () => { try { ports.guardAct(); return true; } catch { return false; } },
       alert: (message) => ports.alert("lifetime", message, rec.estate_id),
-      stopMachine: () => this.bounded("stopMachine", () => e.stopMachine()),
-      startMachine: (o) => this.bounded("startMachine", () => e.startMachine(o)),
-      remintSelfAgentTokens: () => this.bounded("remintSelfAgentTokens", () => e.remintSelfAgentTokens()),
-      waitHealthy: () => this.bounded("waitHealthy", () => e.waitHealthy()),
-      runExportJob: () => this.bounded("runExportJob", () => e.runExportJob()),
-      addonsDormant: () => this.bounded("addonsDormant", () => e.addonsDormant()),
-      setGatewayAnswer: (a) => this.bounded("setGatewayAnswer", () => e.setGatewayAnswer(a)),
-      requestNotice: (n, estate, r) => this.bounded("requestNotice", () => e.requestNotice(n, estate, r)),
-    };
+    }, this.timeoutMs);
   }
 
   /** One-shot informational notice (T7): stamped only with the accepted record; any refusal alerts and is retried with a

@@ -90,15 +90,23 @@ compressed clock) is met only as a rehearsal against fakes here; the live walk i
   record for that request are both stored (C4 section 0, correction 5); otherwise it is asked again. The stop notice is
   retried by the lifetime reconciler (`WORKER_LIFETIME_RECONCILER`), the export-window notice by the sweeper.
 - **No stale writes.** Each estate is read again before it is acted on, and every write is compare-and-swap.
+- **One loop at a time.** The sweeper and the lifetime reconciler both hold one in-process lock (`src/serial.ts`) for a
+  whole sweep, so neither sends effects for an estate while the other has effects out on it; the reconciler also runs no
+  effect for a record that changed while the record port was out. So the gateway is not re-asserted every sweep: two
+  loops cannot set it from different records. Across processes this rests on the lease (ADR-0165 D5d). A call given up
+  on after its time limit is outside the lock (see residual risks).
 - **Lost stop answer.** A `stop_intent` is stored before the machine is stopped. A later sweep finishes the stop if it is
   still due, or starts the machine again and alerts (`stop_unconfirmed_restarting`) if the estate was upgraded.
   Add-ons made dormant by the lost stop have no wake port: the alert asks for a check.
 - **Clock.** A new process does nothing until `Ports.trustedTime()` agrees with the wall clock within the skew tolerance
   (`clock_unverified`). The wall time of the last good sweep is stored, so an earlier clock is refused after a restart
-  too (`clock_backward`). Within a process the wall clock is checked against the boot clock; a skew refusal
+  too (`clock_backward`). That value gets an audit row on a process's first good sweep only, so later updates of it do
+  not move the store sequence. Within a process the wall clock is checked against the boot clock; a skew refusal
   (`clock_skew`) is not re-baselined and repeats until the two agree again. To recover, correct the host clock; a
   restart is accepted only if the corrected clock agrees with the time reference.
-- **Ports.** Each port call is bounded (30 s by default, a chosen value). A paid-state answer that is neither known
+- **Alerts.** A stop notice or ready assertion that keeps failing is asked for every sweep and alerted once (again
+  after a restart, or for a new stop). An estate made ready before `ready_asserted` was recorded is not asserted again.
+- **Ports.** Each port call, in both loops, is bounded (30 s by default, a chosen value). A paid-state answer that is neither known
   value stops nothing (`paid_state_unknown`); a paid-state read that fails or times out stops anyway (row 7).
 - **Residual risks.** A call given up on can still complete later: a late stop arriving after the machine was started
   again is not detected. A high-water mark stored from a wrong time needs operator correction.

@@ -25,7 +25,31 @@ export interface Ports {
 
 export interface Applied { record: EstateRecord; applied: boolean }
 
-export async function apply(d: Decision, ports: Ports, now: number): Promise<Applied> {
+// Stops whose unrecorded notice has been alerted, per store: the request is repeated every sweep, the alert is not.
+// In memory only, so a restart alerts once more.
+const noticeAlerts = new WeakMap<object, Set<string>>();
+export function noticeAlertsFor(store: object): Set<string> {
+  let seen = noticeAlerts.get(store);
+  if (!seen) noticeAlerts.set(store, (seen = new Set()));
+  return seen;
+}
+
+/** After a stop that was asked but never written, for a record that still says `running` (row 7): start the machine
+ *  and reopen the gateway. Throws unless all of it worked. */
+export async function restartRunning(ports: Ports): Promise<void> {
+  await ports.startMachine({ mode: "normal" });
+  await ports.remintSelfAgentTokens();
+  if (!(await ports.waitHealthy())) throw new Error("not healthy");
+  await ports.setGatewayAnswer({ answer: "open", reason: null });
+}
+
+/** Puts machine and gateway back in line with a stored stop. */
+export async function reassertStop(reason: StopReason | null, ports: Ports): Promise<void> {
+  await ports.stopMachine();
+  await ports.setGatewayAnswer({ answer: "stopped", reason });
+}
+
+export async function apply(d: Decision, ports: Ports, now: number, alerted: Set<string> = new Set()): Promise<Applied> {
   // Row 22: lease not held, no outside effect (and no write, no alert).
   if (!(await ports.leaseHeld())) return { record: d.prev, applied: false };
   for (const a of d.alerts) await ports.alert(a);
@@ -45,10 +69,13 @@ export async function apply(d: Decision, ports: Ports, now: number): Promise<App
           let accepted: NoticeAccepted | null = null;
           try { accepted = await ports.requestNotice(e.notice, record, { requestId, templateId }); } catch { accepted = null; }
           // Stamp and accepted record go in together, or neither (C4 correction 5). A new request id each time.
+          const outage = `${d.prev.estate_id}:stop:${record.stopped_at}`;
           if (accepted && acceptedMatches(accepted, requestId, templateId)) {
+            alerted.delete(outage);
             record = { ...record, notice_stop_sent_at: now, notice_stop_accepted: accepted, notice_stop_request_id: requestId };
-          } else {
-            await ports.alert(`stop notice not recorded for ${d.prev.estate_id}: requested again next sweep`);
+          } else if (!alerted.has(outage)) {
+            alerted.add(outage);
+            await ports.alert(`stop notice not recorded for ${d.prev.estate_id}: requested again every sweep`);
           }
           break;
         }

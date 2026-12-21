@@ -9,10 +9,11 @@ import {
   type Ports,
 } from "../../worker-service/src/expiry";
 import {
-  apply, decide, estateIds, gatewayAnswer, loadEstate, noticeRecorded, putEstate, TEMPLATE_SANDBOX_EXPIRED,
-  type EstateRecord, type NoticeAccepted,
+  apply, decide, estateIds, gatewayAnswer, loadEstate, noticeRecorded, putEstate, reconcileOnce, TEMPLATE_SANDBOX_EXPIRED,
+  type EstateRecord, type NoticeAccepted, type ReconcileDeps,
 } from "../../worker-service/src/lifetime/index.ts";
 import { start } from "../../worker-service/src/main";
+import { Serial } from "../../worker-service/src/serial";
 import { openStore } from "../../worker-service/src/store";
 import { tempDir } from "./helpers";
 import { fakePorts, fixture, fromFixture } from "./lifetime/helpers";
@@ -22,6 +23,7 @@ class FakePorts implements Ports {
   stops: Array<{ estate: string }> = [];
   starts: string[] = [];
   gateway: string[] = [];
+  gatewayReasons: Array<string | null> = [];
   notices: Array<{ template: string; request: string }> = [];
   stopNotices: Array<{ template: string | null }> = [];
   alerts: string[] = [];
@@ -34,6 +36,8 @@ class FakePorts implements Ports {
   paid: unknown = "not_upgraded";
   paidHook: (() => void) | null = null;
   noticeHook: (() => void) | null = null;
+  assertHook: (() => void) | null = null;
+  startHook: (() => void) | null = null;
   stopHook: (() => void) | null = null;
   leaseLive = true;
   stopGate: Promise<void> | null = null;
@@ -57,8 +61,11 @@ class FakePorts implements Ports {
         this.stopHook?.();
         if (this.answerLost) throw new Error("answer lost");
       },
-      startMachine: async () => { this.machine = "started"; this.starts.push(e.estate_id); },
-      setGatewayAnswer: async (a: { answer: string }) => { this.gateway.push(a.answer); },
+      startMachine: async () => { this.machine = "started"; this.starts.push(e.estate_id); this.startHook?.(); },
+      setGatewayAnswer: async (a: { answer: string; reason: string | null }) => {
+        this.gateway.push(a.answer);
+        this.gatewayReasons.push(a.reason);
+      },
       requestNotice: async (_n: "stop", _e: EstateRecord, r: { requestId: string; templateId: string | null }) => {
         if (this.noticeRefusal || this.stopNoticeRefused) throw new Error("refused");
         this.stopNotices.push({ template: r.templateId });
@@ -75,6 +82,7 @@ class FakePorts implements Ports {
   async assertReady(e: EstateRecord) {
     if (this.assertFails) throw new Error("billingd unreachable");
     this.asserted.push(e.estate_id);
+    this.assertHook?.();
     return { assertion_id: `a-${e.estate_id}`, accepted_at: "2027-01-01T00:00:00Z" };
   }
   async paidState(): Promise<"paid_upgrade" | "not_upgraded"> {
@@ -201,7 +209,7 @@ describe("rows 2, 2b, 3: the clock starts once, at ready, for a Sandbox only", (
   it("a failed ready assertion alerts and is retried by the next sweep, once", async () => {
     ports.assertFails = true;
     const got = await ready(provisioning(), 1_800_000_000);
-    expect(got.ready_asserted).toBeUndefined();
+    expect(got.ready_asserted).toBeNull();
     expect(ports.alerts).toContain("ready_assertion_failed");
     ports.assertFails = false;
     await sweepAt(1_800_000_060);
@@ -686,7 +694,7 @@ describe("guards and fail-closed edges", () => {
     expect(repo.get(id()).state).toBe("running");
   });
   it("no lease: the retried ready assertion is not sent", async () => {
-    repo.put(fixtureRecord("r-sandbox-running"));
+    repo.put({ ...fixtureRecord("r-sandbox-running"), ready_asserted: null });
     ports.leaseLive = false;
     await sweepAt(READY + 60);
     expect(ports.asserted).toHaveLength(0);
@@ -727,5 +735,242 @@ describe("guards and fail-closed edges", () => {
       WORKER_HEALTH_HOST: "127.0.0.1", WORKER_HEALTH_PORT: "0" };
     await expect(start({ ...env, WORKER_EXPIRY_SWEEPER: "on" }, () => {}, "22.23.5")).rejects.toMatchObject({ code: "open_value_unset" });
     await (await start(env, () => {}, "22.23.5")).close();
+  });
+});
+
+describe("the reconciler and the sweeper never act on one estate at the same time", () => {
+  const due = 1_802_592_000;
+  const unpaid = (rec: EstateRecord) => async () => ({ type: "record" as const, verified: true, sequence: 11, issued_at: due,
+    status: "unpaid", expires_at: null, organisation_id: rec.organisation_id });
+  const reconciler = (over: Partial<ReconcileDeps> = {}): ReconcileDeps => ({
+    enabled: true, db, nowS: () => due, lease: ports, alert: () => {}, ports: (e) => ports.effects(e), ...over,
+  });
+  const dueRecord = () => {
+    const rec = { ...fixtureRecord("r-sandbox-running"), ...asserted };
+    repo.put(rec);
+    clocks.set(due);
+    return rec;
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 10));
+
+
+  it("an unpaid record being applied at expiry: one stop mail, and the gateway agrees with the record", async () => {
+    const rec = { ...fixtureRecord("r-sandbox-running"), ...asserted };
+    repo.put(rec);
+    clocks.set(due);
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const inStop = new Promise<void>((r) => { entered = r; });
+    const reconciling = reconcileOnce({
+      enabled: true, db, nowS: () => due, lease: ports, alert: () => {},
+      recordFor: async () => ({ type: "record", verified: true, sequence: 11, issued_at: due, status: "unpaid",
+        expires_at: null, organisation_id: rec.organisation_id }),
+      ports: (e) => {
+        const effects = ports.effects(e);
+        return { ...effects, stopMachine: async () => { entered(); await gate; await effects.stopMachine(); } };
+      },
+    });
+    await inStop;
+    const sweeping = sweeper.sweep();
+    await new Promise((r) => setTimeout(r, 10));
+    release();
+    await Promise.all([reconciling, sweeping]);
+    const got = repo.get(rec.estate_id);
+    expect(got.state).toBe("stopped");
+    expect(ports.stopNotices).toHaveLength(1);
+    expect(ports.gatewayReasons.at(-1)).toBe(got.stop_reason);
+  });
+
+  it("an unpaid record arriving while the sweep's stop is out: the reconciler waits", async () => {
+    const rec = dueRecord();
+    let release!: () => void;
+    ports.stopGate = new Promise<void>((r) => { release = r; });
+    const sweeping = sweeper.sweep();
+    await tick();
+    const reconciling = reconcileOnce(reconciler({ recordFor: unpaid(rec) }));
+    await tick();
+    release();
+    await Promise.all([sweeping, reconciling]);
+    const got = repo.get(rec.estate_id);
+    expect([got.state, got.stop_reason]).toEqual(["stopped", "expired"]);
+    expect(ports.stopNotices).toHaveLength(1);
+    expect(ports.gatewayReasons.at(-1)).toBe("expired");
+  });
+
+  it("a record that changes while the record port is out runs no effect", async () => {
+    const rec = dueRecord();
+    const sweep = await reconcileOnce(reconciler({
+      recordFor: async () => { repo.put({ ...rec, display_name: "changed elsewhere" }); return unpaid(rec)(); },
+    }));
+    expect(sweep.estates).toEqual([{ estate_id: rec.estate_id, outcome: "changed" }]);
+    expect(ports.stops).toHaveLength(0);
+    expect(ports.gateway).toHaveLength(0);
+    expect(ports.stopNotices).toHaveLength(0);
+  });
+
+  it("a hung reconciler port does not hold the lock for ever", async () => {
+    const rec = dueRecord();
+    const serial = new Serial();
+    ports.stopGate = new Promise<void>(() => {});
+    const hung = reconcileOnce(reconciler({ recordFor: unpaid(rec), serial, portTimeoutMs: 10 }));
+    await tick();
+    const hungRecord = reconcileOnce(reconciler({ recordFor: () => new Promise(() => {}), serial, portTimeoutMs: 10 }));
+    await Promise.all([hung, hungRecord]);
+    ports.stopGate = null;
+    sweeper = new ExpirySweeper({ db, ports, serial, wall: { nowEpochS: () => clocks.wall }, boot: { nowS: () => clocks.boot },
+      config: { intervalS: 60, skewToleranceS: 5 } });
+    await sweeper.sweep();
+    expect(repo.get(rec.estate_id).state).toBe("stopped");
+  });
+
+  it("a failed turn does not block the next one", async () => {
+    const serial = new Serial();
+    await expect(serial.run(async () => { throw new Error("x"); })).rejects.toThrow("x");
+    await expect(serial.run(async () => 1)).resolves.toBe(1);
+  });
+});
+
+describe("the ready assertion", () => {
+  const READY = 1_800_000_000;
+  const id = () => provisioning().estate_id;
+  const owed = () => repo.put({ ...fixtureRecord("r-sandbox-running"), ready_asserted: null });
+
+  it("lease lost while billingd answers: not written (row 22)", async () => {
+    owed();
+    ports.assertHook = () => { ports.leaseLive = false; };
+    await sweepAt(READY + 60);
+    expect(ports.asserted).toHaveLength(1);
+    expect(repo.get(id()).ready_asserted).toBeNull();
+    expect(ports.alerts).toContain("ready_assertion_failed");
+  });
+  it("a change made while billingd answers is kept, and the assertion is still written", async () => {
+    owed();
+    ports.assertHook = () => repo.put({ ...repo.get(id()), display_name: "renamed" });
+    await sweepAt(READY + 60);
+    expect(repo.get(id())).toMatchObject({ display_name: "renamed", ready_asserted: { assertion_id: `a-${id()}` } });
+    expect(ports.alerts).toEqual([]);
+  });
+  it("an estate made ready before the field existed is not asserted again", async () => {
+    repo.put(fixtureRecord("r-sandbox-running"));
+    expect("ready_asserted" in repo.get(id())).toBe(false);
+    await sweepAt(READY + 60);
+    expect(ports.asserted).toHaveLength(0);
+  });
+  it("a lasting failure alerts once, and again only after it has succeeded in between", async () => {
+    owed();
+    ports.assertFails = true;
+    for (let i = 1; i <= 3; i++) await sweepAt(READY + 60 * i);
+    expect(ports.alerts.filter((a) => a === "ready_assertion_failed")).toHaveLength(1);
+    ports.assertFails = false;
+    await sweepAt(READY + 240);
+    owed();
+    ports.assertFails = true;
+    await sweepAt(READY + 300);
+    expect(ports.alerts.filter((a) => a === "ready_assertion_failed")).toHaveLength(2);
+  });
+});
+
+describe("settling a stop intent when the record has already moved on", () => {
+  const READY = 1_800_000_000;
+  const id = () => provisioning().estate_id;
+  const stoppedByAnother = (): EstateRecord => ({
+    ...repo.get(id()), state: "stopped", stop_reason: "failed_renewal", stopped_at: READY + 30 * DAY_S, stop_intent: null,
+  });
+
+  it("not running any more: the intent is cleared and nothing is started", async () => {
+    repo.put({ ...fixtureRecord("r-sandbox-running"), ...asserted, state: "stopped", stop_reason: "failed_renewal",
+      stopped_at: READY, stop_intent: { reason: "expired", at: READY } });
+    await sweepAt(READY + 60);
+    expect(repo.get(id()).stop_intent).toBeNull();
+    expect(ports.starts).toHaveLength(0);
+    expect(ports.stops).toHaveLength(0);
+  });
+  it("stopped by another writer while the machine was starting: machine and gateway follow the record", async () => {
+    await ready(provisioning(), READY);
+    clocks.set(READY);
+    await sweeper.sweep();
+    ports.answerLost = true;
+    await sweepAt(READY + 30 * DAY_S);
+    ports.answerLost = false;
+    ports.paid = "paid_upgrade";
+    ports.startHook = () => repo.put(stoppedByAnother());
+    await sweepAt(READY + 30 * DAY_S + 60);
+    expect(ports.starts).toHaveLength(1);
+    expect(ports.machine).toBe("stopped");
+    expect([ports.gateway.at(-1), ports.gatewayReasons.at(-1)]).toEqual(["stopped", "failed_renewal"]);
+    expect(repo.get(id()).state).toBe("stopped");
+  });
+});
+
+describe("audit rows and alerts do not grow with every sweep", () => {
+  const READY = 1_800_000_000;
+  const id = () => provisioning().estate_id;
+  const rows = () => db.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE kind = 'sweep_high_water'").get()?.n;
+  const mark = () => db.prepare("SELECT v FROM meta WHERE k = 'sweep_high_water'").get()?.v;
+
+  it("the high-water mark is audited on a process's first good sweep only, and stored on every one", async () => {
+    for (let i = 0; i < 3; i++) await sweepAt(READY + 60 * i);
+    expect([rows(), mark()]).toEqual([1, String(READY + 120)]);
+    sweeper = newSweeper();
+    await sweepAt(READY + 180);
+    expect(rows()).toBe(2);
+  });
+  it("a refused stop notice alerts once per stop, not once per sweep, across both loops", async () => {
+    repo.put({ ...fixtureRecord("r-sandbox-running"), ...asserted });
+    ports.stopNoticeRefused = true;
+    const alerts: string[] = [];
+    let asked = 0;
+    await sweepAt(READY + 30 * DAY_S);
+    const deps: ReconcileDeps = {
+      enabled: true, db, nowS: () => READY + 30 * DAY_S + 60, lease: ports, alert: () => {},
+      ports: (e) => {
+        const effects = ports.effects(e);
+        return { ...effects, alert: (m: string) => { alerts.push(m); }, requestNotice: async (...a) => { asked++; return effects.requestNotice(...a); } };
+      },
+    };
+    await reconcileOnce(deps);
+    await reconcileOnce(deps);
+    expect(asked).toBe(2);
+    expect(ports.alerts.filter((a) => a === "lifetime")).toHaveLength(1);
+    expect(alerts).toEqual([]);
+    // Recorded, then a new stop whose notice is refused: that one is alerted again.
+    ports.stopNoticeRefused = false;
+    await reconcileOnce(deps);
+    expect(noticeRecorded(repo.get(id()), "stop")).toBe(true);
+    ports.stopNoticeRefused = true;
+    repo.put({ ...repo.get(id()), stopped_at: READY + 40 * DAY_S, notice_stop_sent_at: null });
+    await reconcileOnce(deps);
+    await reconcileOnce(deps);
+    expect(alerts).toHaveLength(1);
+    // Another stop while that one is still unrecorded is its own outage.
+    repo.put({ ...repo.get(id()), stopped_at: READY + 50 * DAY_S });
+    await reconcileOnce(deps);
+    expect(alerts).toHaveLength(2);
+  });
+});
+
+describe("a hung billing or mail port fails that call only", () => {
+  const READY = 1_800_000_000;
+  const id = () => provisioning().estate_id;
+  const due = () => repo.put({ ...fixtureRecord("r-sandbox-running"), ...asserted });
+
+  it("paid-state read: taken as unavailable, so row 7 stops", async () => {
+    due();
+    sweeper = newSweeper(10);
+    ports.paidState = () => new Promise(() => {});
+    await sweepAt(READY + 30 * DAY_S);
+    expect(repo.get(id()).state).toBe("stopped");
+  });
+  it("export-window notice: not recorded, and the next sweep sends it", async () => {
+    due();
+    sweeper = newSweeper(10);
+    const send = ports.notice.bind(ports);
+    ports.notice = () => new Promise(() => {});
+    await sweepAt(READY + 22 * DAY_S);
+    expect(ports.alerts).toContain("notice_not_sent");
+    ports.notice = send;
+    await sweepAt(READY + 22 * DAY_S + 60);
+    expect(noticeRecorded(repo.get(id()), "export_window")).toBe(true);
   });
 });
