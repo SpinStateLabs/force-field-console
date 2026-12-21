@@ -63,3 +63,26 @@ export async function activeClaim(userId: string, _now: Date = new Date()): Prom
 
 /** First-claimant priority (coordinator ruling 2026-12-20, N2): who opened the first claim on the account. */
 export const claimSubjectKey = (userId: string) => "claim_subject/" + userId;
+
+/**
+ * Claims index (C-W2-21a follow-up): `claims-by-subject/<subject_hash>` -> { user_id }, so `pendingClaimOf` finds the
+ * account of a subject's claim by one read instead of a scan of `claims/`. Written right AFTER the marker is created
+ * (under the account's lock); removed with the marker (`deleteClaimMarker`). The row is only a HINT: a reader always
+ * checks it against the marker, and a missing, stale or mismatched row falls back to the scan (which rewrites the row),
+ * so a cut between marker and row, or marker data older than the index, does not hide a pending claim. Only a row that
+ * names a PENDING marker of this subject answers directly; a done marker, a missing one or another subject's falls through to the scan.
+ */
+export const claimIndexKey = (subjectHashHex: string) => "claims-by-subject/" + subjectHashHex;
+
+export async function writeClaimIndex(userId: string, subjectHashHex: string): Promise<void> {
+  await (await portalStore()).setJSON(claimIndexKey(subjectHashHex), { user_id: userId });
+}
+
+/** Delete an account's claim marker and, when it still names this account, the subject's index row. `subjectHashHex` undefined: the row is not addressable (unreadable marker) and is left (it is only a hint). */
+export async function deleteClaimMarker(userId: string, subjectHashHex?: string): Promise<void> {
+  const store = await portalStore();
+  await store.delete(claimKey(userId));
+  if (!subjectHashHex) return;
+  const row = (await store.get(claimIndexKey(subjectHashHex), { type: "json" })) as { user_id?: string } | null;
+  if (row?.user_id === userId) await store.delete(claimIndexKey(subjectHashHex));
+}
