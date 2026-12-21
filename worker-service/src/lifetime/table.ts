@@ -8,7 +8,7 @@
 import type { EstateState, EventKind } from "./types.ts";
 
 export type GuardName = "none" | "no_dispute_and_not_replayed_expiry" | "sequence_above_window" | "export_allowed";
-export type ActionName = "stop" | "dispute" | "resume" | "end_window" | "mark_pending_stop" | "stop_at_ready" | "export_window";
+export type ActionName = "stop" | "dispute" | "resume" | "end_window" | "mark_pending_stop" | "stop_at_ready" | "export_window" | "start_job" | "end_window_idle";
 
 export interface Row {
   id: string;
@@ -32,6 +32,11 @@ export const ROWS: readonly Row[] = [
   { id: "10", from: NON_DESTROYED_BEFORE_DESTROY, events: ["dispute"], guard: "none", action: "dispute" },
   // Row 12 (owner ruling 2026-12-20): export-only start, from `stopped` only, on an explicit request.
   { id: "12", from: ["stopped"], events: ["export_request"], guard: "export_allowed", action: "export_window" },
+  // Rows 12a/12b: the two later steps of an export-only window. Their events come from the record's own window markers
+  // (decide.ts windowStep), not from an input. 12b is also the crash/restart convergence: any window found with a start
+  // marker (done or not) is ended with a machine stop.
+  { id: "12a", from: ["export-only"], events: ["window_start"], guard: "none", action: "start_job" },
+  { id: "12b", from: ["export-only"], events: ["window_end"], guard: "none", action: "end_window_idle" },
   { id: "13", from: ["stopped", "destroy-eligible", "awaiting-protected-act"], events: ["grant"],
     guard: "no_dispute_and_not_replayed_expiry", action: "resume" },
   { id: "2b", from: ["provisioning"], events: [...REMOVING, "dispute"], guard: "none", action: "mark_pending_stop" },

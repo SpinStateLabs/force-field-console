@@ -56,16 +56,26 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
     const now = deps.nowS();
     const d = decide(estate, input, now, { exportWindowLimit: deps.exportWindowLimit });
     const ports: Ports = { ...deps.ports(estate), leaseHeld: () => leaseHeld(deps.lease) };
-    const applied = await apply(d, ports, now);
+    // Row 12a (export-only job step): commit the start marker BEFORE any machine call, so a crash after this point is
+    // found as "started, not done" and converged by row 12b; a crash before it leaves the machine untouched.
+    let dd = d;
+    if (d.row === "12a") {
+      if (!leaseHeld(deps.lease)) { note("lease"); continue; }
+      try { writeTransition(deps.db, d, d.next, { event: "window_start" }, new Date(now * 1000)); } catch (err) {
+        deps.alert(`write failed for ${id}: ${(err as Error).message}; window not started`); note("write_failed"); continue;
+      }
+      dd = { ...d, prev: d.next };
+    }
+    const applied = await apply(dd, ports, now);
     // A failed effect persists nothing (by design, tested): the retry therefore depends on the record port returning the
     // same verified record again, which is higher than the stored watermark and so is decided afresh.
     if (!applied.applied) { note("not_applied"); continue; }
-    if (JSON.stringify(applied.record) === JSON.stringify(d.prev)) { note("no_change"); continue; }
+    if (JSON.stringify(applied.record) === JSON.stringify(dd.prev)) { note("no_change"); continue; }
     // The lease can lapse while effects ran: re-check before writing (fencing). Effects are idempotent; next sweep retries.
     if (!leaseHeld(deps.lease)) { deps.alert(`lease lost before writing ${id}: not persisted`); note("lease"); continue; }
     try {
-      writeTransition(deps.db, d, applied.record, {
-        event: classify(estate, input, now).kind,
+      writeTransition(deps.db, dd, applied.record, {
+        event: d.row === "12a" ? "window_job_done" : d.row === "12b" ? "window_end" : classify(estate, input, now).kind,
       }, new Date(now * 1000));
       note(d.row ? `row_${d.row}` : "recorded");
     } catch (err) {

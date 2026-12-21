@@ -54,6 +54,7 @@ function stopWrite(e: EstateRecord, reason: StopReason, now: number): EstateReco
     notice_t14_sent_at: null, notice_t1_sent_at: null, notice_stop_sent_at: null, // same write (T7)
     dispute_open: reason === "dispute", window_record_sequence: null, pending_stop_reason: null,
     export_windows_used: 0, // a new hold: the T5 count restarts
+    export_started_at: null, export_done_at: null,
   };
 }
 
@@ -104,13 +105,15 @@ export function decideEvent(e: EstateRecord, kind: EventKind, rec: RecordInForce
       if (e.state === "stopped" && e.stop_reason === "dispute" && e.dispute_open) return noChange(e); // one-shot: no re-clear
       const next: EstateRecord = wasStopped
         ? { ...e, state: "stopped", stop_reason: "dispute", dispute_open: true, destroy_after: null,
-            notice_t14_sent_at: null, notice_t1_sent_at: null, window_record_sequence: null }
+            notice_t14_sent_at: null, notice_t1_sent_at: null, window_record_sequence: null,
+            export_started_at: null, export_done_at: null }
         : stopWrite(e, "dispute", now);
       const effects = STOP_EFFECTS("dispute").filter((x) => !(wasStopped && x.kind === "stopMachine"));
       return { prev: e, next, effects, alerts: [], row: row.id };
     }
     case "end_window": // row 8a: hold clock and stamps untouched, no new stop notice
-      return { prev: e, next: { ...e, state: "stopped", stop_reason: reason, window_record_sequence: null },
+      return { prev: e, next: { ...e, state: "stopped", stop_reason: reason, window_record_sequence: null,
+        export_started_at: null, export_done_at: null },
         effects: STOP_EFFECTS(reason!), alerts: [], row: row.id };
     case "mark_pending_stop": // row 2b: no ready assertion, stop at completion
       // T12: a pending dispute is never replaced by a later non-dispute reason (only won/lost clears a dispute).
@@ -120,9 +123,16 @@ export function decideEvent(e: EstateRecord, kind: EventKind, rec: RecordInForce
       if (!e.pending_stop_reason) return noChange(e);
       return { prev: e, next: stopWrite(e, e.pending_stop_reason, now), effects: STOP_EFFECTS(e.pending_stop_reason), alerts: [], row: row.id };
     }
-    case "export_window": // row 12: window opens; apply() runs the job and ends it back to `stopped`
-      return { prev: e, effects: [{ kind: "startMachine", mode: "export-only" }, { kind: "runExportJob" }], alerts: [], row: row.id,
+    case "export_window": // row 12: window opens (state only)
+      // Write only: the machine is not touched until this state is committed (row 12a runs on a later step).
+      return { prev: e, effects: [], alerts: [], row: row.id,
         next: { ...e, state: "export-only", window_record_sequence: e.record!.sequence, export_windows_used: (e.export_windows_used ?? 0) + 1 } };
+    case "start_job": // row 12a: persisted marker first (reconcile writes it before the effects run)
+      return { prev: e, effects: [{ kind: "startMachine", mode: "export-only" }, { kind: "runExportJob" }], alerts: [], row: row.id,
+        next: { ...e, export_started_at: now } };
+    case "end_window_idle": // row 12b: stop again (idempotent); hold clock and stamps untouched; no notice, no gateway call
+      return { prev: e, effects: [{ kind: "stopMachine" }], alerts: [], row: row.id,
+        next: { ...e, state: "stopped", window_record_sequence: null, export_started_at: null, export_done_at: null } };
     case "resume": // row 13, T6: stop_reason kept until running (gateway text, failure restore)
       return { prev: e, effects: [
         { kind: "startMachine", mode: "normal" }, { kind: "remintSelfAgentTokens" }, { kind: "waitHealthy" },
@@ -132,7 +142,22 @@ export function decideEvent(e: EstateRecord, kind: EventKind, rec: RecordInForce
   }
 }
 
+/** An export-only estate that no record row moved: start the job (once, if safe) or end the window. A stop is always safe. */
+function windowStep(e: EstateRecord, now: number, ctx: Ctx, open: Decision): Decision {
+  const restored = ctx.storeRestored === true && ctx.freshPullDone !== true;
+  const mayStart = e.export_started_at == null && (PROFILES as readonly string[]).includes(e.profile) && !restored && !e.dispute_open;
+  const kind: EventKind = mayStart ? "window_start" : "window_end";
+  const d = decideEvent(open.next, kind, open.next.record, true, now, ctx);
+  return d.row === null ? open : { ...d, prev: open.prev, alerts: [...open.alerts, ...d.alerts] };
+}
+
 export function decide(estate: EstateRecord, input: Input, now: number, ctx: Ctx = {}): Decision {
+  const d = decideCore(estate, input, now, ctx);
+  // Rows 8a and 10 (record-driven) win; otherwise an open window always moves on: never left standing (T5, T15).
+  return estate.state === "export-only" && d.row === null && d.next.state === "export-only" ? windowStep(estate, now, ctx, d) : d;
+}
+
+function decideCore(estate: EstateRecord, input: Input, now: number, ctx: Ctx): Decision {
   // C4 section 1: unknown/missing profile is refused everywhere (defence-shield: OPEN-1).
   if (!(PROFILES as readonly string[]).includes(estate.profile)) return noChange(estate);
   // T2 restored store: refuse every record-driven transition until a fresh pull.

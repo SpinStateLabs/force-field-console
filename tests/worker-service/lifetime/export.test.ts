@@ -22,8 +22,8 @@ describe("row 12: export-only start, through the table", () => {
     const e = state === "stopped" ? stopped() : base({ state, stop_reason: state === "running" ? null : "failed_renewal",
       record: { sequence: 10, issued_at: 1, status: "past_due", expires_at: null } });
     const d = decide(e, REQ, NOW, CTX);
-    expect(d.row).toBe(state === "stopped" ? "12" : null);
-    if (state !== "stopped") { expect(d.next).toBe(e); expect(d.effects).toEqual([]); }
+    expect(d.row).toBe(state === "stopped" ? "12" : state === "export-only" ? "12a" : null); // an open window just moves on
+    if (state !== "stopped" && state !== "export-only") { expect(d.next).toBe(e); expect(d.effects).toEqual([]); }
   });
 
   it("accepts: state export-only, window sequence pinned, window counted, hold clock and stamps untouched", () => {
@@ -31,7 +31,7 @@ describe("row 12: export-only start, through the table", () => {
     const d = decide(e, REQ, NOW, CTX);
     expect(d.next).toMatchObject({ state: "export-only", stop_reason: "failed_renewal", window_record_sequence: 10, export_windows_used: 1,
       stopped_at: e.stopped_at, destroy_after: e.destroy_after, notice_t14_sent_at: 7, notice_t1_sent_at: 8, notice_stop_sent_at: e.notice_stop_sent_at });
-    expect(d.effects).toEqual([{ kind: "startMachine", mode: "export-only" }, { kind: "runExportJob" }]);
+    expect(d.effects).toEqual([]); // write only: no machine call until this state is committed
   });
 
   for (const r of ["expired", "failed_renewal", "reversed_payment", "capture_failed", "dispute_lost"] as StopReason[]) {
@@ -70,30 +70,48 @@ describe("row 12: export-only start, through the table", () => {
     expect(resumed.next.export_windows_used).toBe(0);
   });
 
-  describe("execution", () => {
-    it("starts export-only, runs the job, stops again; no re-mint, no gateway call, lands in stopped with clock untouched", async () => {
-      const e = stopped(); const p = fakePorts();
-      const r = await apply(decide(e, REQ, NOW, CTX), p, NOW);
-      expect(p.calls).toEqual(["leaseHeld", "startMachine:export-only", "exportJob", "stopMachine"]);
-      expect(p.calls.join()).not.toMatch(/remint|gateway|waitHealthy|addons|notice/);
-      expect(r.applied).toBe(true);
-      expect(r.record).toMatchObject({ state: "stopped", stop_reason: "failed_renewal", stopped_at: e.stopped_at, destroy_after: e.destroy_after,
-        notice_t14_sent_at: 7, notice_t1_sent_at: 8, window_record_sequence: null, export_windows_used: 1 });
+  describe("execution (rows 12a, 12b)", () => {
+    const open = (over: Partial<EstateRecord> = {}) => ({ ...decide(stopped(), REQ, NOW, CTX).next, ...over });
+    it("12a: starts export-only and runs the job; no re-mint, no gateway, no notice, no stop; marks done", async () => {
+      const e = open(); const d = decide(e, { type: "none" }, NOW, CTX); expect(d.row).toBe("12a");
+      expect(d.next.export_started_at).toBe(NOW);
+      const p = fakePorts();
+      const r = await apply(d, p, NOW + 5);
+      expect(p.calls).toEqual(["leaseHeld", "startMachine:export-only", "exportJob"]);
+      expect(r.record).toMatchObject({ state: "export-only", export_started_at: NOW, export_done_at: NOW + 5 });
     });
-    it("a failing job stops the machine again, alerts, still ends stopped, and the window still counts", async () => {
+    it("a failing job alerts and is still marked done", async () => {
       const p = fakePorts({ exportFails: true });
-      const r = await apply(decide(stopped(), REQ, NOW, CTX), p, NOW);
-      expect(p.calls).toEqual(["leaseHeld", "startMachine:export-only", "exportJob", "alert", "stopMachine"]);
-      expect(r.record).toMatchObject({ state: "stopped", export_windows_used: 1 });
+      const r = await apply(decide(open(), { type: "none" }, NOW, CTX), p, NOW);
+      expect(p.calls).toEqual(["leaseHeld", "startMachine:export-only", "exportJob", "alert"]);
+      expect(r.record.export_done_at).toBe(NOW);
     });
-    it("a machine that will not stop alerts (the window still ends in the record)", async () => {
+    it("12b: job done (or started with no done marker) ends the window: stopMachine only, clock and stamps untouched", async () => {
+      for (const over of [{ export_started_at: NOW, export_done_at: NOW + 1 }, { export_started_at: NOW }]) {
+        const e = open(over); const d = decide(e, { type: "none" }, NOW + 9, CTX); expect(d.row).toBe("12b");
+        const p = fakePorts(); const r = await apply(d, p, NOW + 9);
+        expect(p.calls).toEqual(["leaseHeld", "stopMachine"]);
+        expect(r.record).toMatchObject({ state: "stopped", stop_reason: "failed_renewal", stopped_at: e.stopped_at, destroy_after: e.destroy_after,
+          notice_t14_sent_at: 7, notice_t1_sent_at: 8, window_record_sequence: null, export_started_at: null, export_done_at: null });
+      }
+    });
+    it("12b with an unset stamp requests no notice", () => {
+      const d = decide(open({ export_started_at: NOW, notice_stop_sent_at: null }), { type: "none" }, NOW, CTX);
+      expect(d.effects).toEqual([{ kind: "stopMachine" }]);
+    });
+    it("12b: a machine that will not stop persists nothing and alerts every sweep", async () => {
+      const e = open({ export_started_at: NOW, export_done_at: NOW });
       const p = fakePorts({ stopFails: true });
-      const r = await apply(decide(stopped(), REQ, NOW, CTX), p, NOW);
-      expect(p.calls.filter((c) => c === "alert").length).toBe(1); expect(r.record.state).toBe("stopped");
+      const r = await apply(decide(e, { type: "none" }, NOW, CTX), p, NOW);
+      expect(r.applied).toBe(false); expect(r.record.state).toBe("export-only"); expect(p.calls).toContain("alert");
+    });
+    it("a window with an unknown profile or an unfresh restored store is ended, never started", () => {
+      expect(decide(open({ profile: "defence-shield" }), { type: "none" }, NOW, CTX).row).toBe("12b");
+      expect(decide(open(), { type: "none" }, NOW, { ...CTX, storeRestored: true }).row).toBe("12b");
     });
     it("lease not held: no port call", async () => {
       const p = fakePorts({ lease: false });
-      await apply(decide(stopped(), REQ, NOW, CTX), p, NOW);
+      await apply(decide(open(), { type: "none" }, NOW, CTX), p, NOW);
       expect(p.calls).toEqual(["leaseHeld"]);
     });
   });
@@ -101,8 +119,8 @@ describe("row 12: export-only start, through the table", () => {
   describe("rows 8a and 10 now fire during a window", () => {
     const window = () => decide(stopped(), REQ, NOW, CTX).next; // state export-only, window_record_sequence 10
     it("row 8a: a removing record above the pinned sequence ends the window; the record in force at the open never does", () => {
-      expect(decide(window(), rec("unpaid", { sequence: 10 }), NOW).row).toBeNull(); // stale
-      expect(decide(window(), { type: "none" }, NOW).row).toBeNull(); // replay of the stopping record
+      expect(decide(window(), rec("unpaid", { sequence: 10 }), NOW).row).not.toBe("8a"); // stale
+      expect(decide(window(), { type: "none" }, NOW).row).not.toBe("8a"); // replay of the stopping record
       const d = decide(window(), rec("unpaid", { sequence: 11 }), NOW);
       expect(d.row).toBe("8a"); expect(d.next).toMatchObject({ state: "stopped", stopped_at: NOW - 1000, window_record_sequence: null });
     });
@@ -159,17 +177,101 @@ describe("sweeper replay and export through reconcileOnce", () => {
     expect(s.estates[0]!.outcome).toBe("no_change"); expect(loadEstate(db, e.estate_id)!.state).toBe("running");
   });
 
-  it("export request via the sweeper: needs the configured limit; window runs and ends stopped; gateway never opened", async () => {
+  const ops = (p: { calls: string[] }) => p.calls.filter((c) => c !== "leaseHeld");
+
+  it("export request via the sweeper, three sweeps: accept (write only), job, end; limit unset refuses", async () => {
     const e = stopped(); putEstate(db, e, new Date(NOW * 1000));
     const p0 = fakePorts();
     expect((await reconcileOnce(deps(p0, REQ))).estates[0]!.outcome).toBe("no_change"); // limit unset
-    expect(p0.calls.filter((c) => c !== "leaseHeld")).toEqual([]);
+    expect(ops(p0)).toEqual([]);
+    const lim = { exportWindowLimit: 1 };
+    const a = fakePorts();
+    expect((await reconcileOnce(deps(a, REQ, lim))).estates[0]!.outcome).toBe("row_12");
+    expect(ops(a)).toEqual([]); // persisted, no machine call yet
+    expect(loadEstate(db, e.estate_id)).toMatchObject({ state: "export-only", window_record_sequence: 10, export_windows_used: 1 });
+    const b = fakePorts();
+    expect((await reconcileOnce(deps(b, { type: "none" }, lim))).estates[0]!.outcome).toBe("row_12a");
+    expect(ops(b)).toEqual(["startMachine:export-only", "exportJob"]);
+    expect(loadEstate(db, e.estate_id)).toMatchObject({ state: "export-only", export_started_at: NOW, export_done_at: NOW });
+    const c = fakePorts();
+    expect((await reconcileOnce(deps(c, { type: "none" }, lim))).estates[0]!.outcome).toBe("row_12b");
+    expect(ops(c)).toEqual(["stopMachine"]);
+    expect(loadEstate(db, e.estate_id)).toMatchObject({ state: "stopped", export_windows_used: 1, export_started_at: null, window_record_sequence: null,
+      stopped_at: e.stopped_at, destroy_after: e.destroy_after });
+    const d = fakePorts();
+    await reconcileOnce(deps(d, REQ, lim)); // limit reached
+    expect(ops(d)).toEqual([]);
+    expect([a, b, c, d].some((x) => x.calls.some((y) => /remint|gateway|notice/.test(y)))).toBe(false);
+  });
+
+  it("persist-before-start: if the start marker cannot be written, no machine call is made", async () => {
+    putEstate(db, decide(stopped(), REQ, NOW, CTX).next, new Date(NOW * 1000));
+    db.exec("CREATE TRIGGER boom BEFORE INSERT ON audit_log WHEN NEW.kind = 'lifetime_transition' BEGIN SELECT RAISE(ABORT, 'boom'); END");
     const p = fakePorts();
-    expect((await reconcileOnce(deps(p, REQ, { exportWindowLimit: 1 }))).estates[0]!.outcome).toBe("row_12");
-    expect(p.calls.filter((c) => c !== "leaseHeld")).toEqual(["startMachine:export-only", "exportJob", "stopMachine"]);
-    expect(loadEstate(db, e.estate_id)).toMatchObject({ state: "stopped", export_windows_used: 1 });
-    const p2 = fakePorts();
-    await reconcileOnce(deps(p2, REQ, { exportWindowLimit: 1 })); // limit reached
-    expect(p2.calls.filter((c) => c !== "leaseHeld")).toEqual([]);
+    expect((await reconcileOnce(deps(p, { type: "none" }))).estates[0]!.outcome).toBe("write_failed");
+    expect(ops(p)).toEqual([]);
+    db.exec("DROP TRIGGER boom");
+  });
+
+  it("crash after the start marker (job started, no done marker): the next sweep converges to stopped with a machine stop", async () => {
+    const e = stopped(); putEstate(db, e, new Date(NOW * 1000));
+    await reconcileOnce(deps(fakePorts(), REQ, { exportWindowLimit: 1 }));
+    // the job step: marker commits, then the done write crashes
+    db.exec("CREATE TRIGGER boom BEFORE INSERT ON audit_log WHEN NEW.kind = 'lifetime_transition' AND NEW.body LIKE '%window_job_done%' BEGIN SELECT RAISE(ABORT, 'boom'); END");
+    const crashed = fakePorts();
+    const body = (await reconcileOnce(deps(crashed, { type: "none" }))).estates[0]!.outcome;
+    db.exec("DROP TRIGGER boom");
+    const mid = loadEstate(db, e.estate_id)!;
+    expect(body).toBe("write_failed");
+    expect(crashed.calls.filter((c) => c !== "leaseHeld")).toEqual(["startMachine:export-only", "exportJob"]); // machine was started
+    expect(mid).toMatchObject({ state: "export-only", export_started_at: NOW }); expect(mid.export_done_at ?? null).toBeNull(); // started, not done
+    // simulate restart: only the stop may run, the gateway stays closed
+    const after = fakePorts();
+    for (let i = 0; i < 3; i++) await reconcileOnce(deps(after, { type: "none" }));
+    expect(loadEstate(db, e.estate_id)).toMatchObject({ state: "stopped", export_started_at: null, window_record_sequence: null });
+    expect(ops(after).filter((c) => c === "stopMachine").length).toBeGreaterThanOrEqual(1);
+    expect(after.calls.join()).not.toMatch(/remint|gateway|notice|startMachine:normal/);
+  });
+
+  it("a crash found after the machine started but before the done write is ended by 12b even with no new record", async () => {
+    const e = stopped({ state: "export-only", window_record_sequence: 10, export_windows_used: 1, export_started_at: NOW - 50 });
+    putEstate(db, e, new Date(NOW * 1000));
+    const p = fakePorts();
+    expect((await reconcileOnce(deps(p, { type: "none" }))).estates[0]!.outcome).toBe("row_12b");
+    expect(ops(p)).toEqual(["stopMachine"]);
+    expect(loadEstate(db, e.estate_id)!.state).toBe("stopped");
+  });
+
+  it("an unstartable window (job never started) found at sweep start is stopped, not started, when the profile is unknown", async () => {
+    const e = stopped({ state: "export-only", window_record_sequence: 10, profile: "defence-shield" });
+    putEstate(db, e, new Date(NOW * 1000));
+    const p = fakePorts(); await reconcileOnce(deps(p, { type: "none" }));
+    expect(ops(p)).toEqual(["stopMachine"]);
+  });
+
+  it("re-stop is retried: a failing stopMachine persists nothing, alerts, and the next sweep ends the window", async () => {
+    const e = stopped({ state: "export-only", window_record_sequence: 10, export_started_at: NOW - 5, export_done_at: NOW - 4 });
+    putEstate(db, e, new Date(NOW * 1000));
+    const alerts: string[] = [];
+    const bad = fakePorts({ stopFails: true });
+    for (let i = 0; i < 2; i++) {
+      expect((await reconcileOnce(deps(bad, { type: "none" }, { alert: (m: string) => alerts.push(m) }))).estates[0]!.outcome).toBe("not_applied");
+      expect(loadEstate(db, e.estate_id)!.state).toBe("export-only");
+    }
+    expect(bad.calls.filter((c) => c === "alert").length).toBe(2);
+    const good = fakePorts();
+    expect((await reconcileOnce(deps(good, { type: "none" }))).estates[0]!.outcome).toBe("row_12b");
+    expect(loadEstate(db, e.estate_id)!.state).toBe("stopped");
+  });
+
+  it("rows 8a and 10 end a live window at once with a stop and no job", async () => {
+    for (const [st, row] of [["hold", "row_10"], ["unpaid", "row_8a"]] as const) {
+      const e = stopped({ state: "export-only", window_record_sequence: 10, export_started_at: NOW - 5 });
+      db.exec("DELETE FROM estate_lifetime"); putEstate(db, e, new Date(NOW * 1000));
+      const p = fakePorts();
+      expect((await reconcileOnce(deps(p, rec(st, { sequence: 11, organisation_id: e.organisation_id })))).estates[0]!.outcome).toBe(row);
+      expect(ops(p)).toContain("stopMachine"); expect(p.calls.join()).not.toMatch(/exportJob|startMachine|remint|gateway:open/);
+      expect(loadEstate(db, e.estate_id)).toMatchObject({ state: "stopped", export_started_at: null, window_record_sequence: null });
+    }
   });
 });

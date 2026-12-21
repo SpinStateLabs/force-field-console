@@ -25,7 +25,7 @@ export async function apply(d: Decision, ports: Ports, now: number): Promise<App
   if (!(await ports.leaseHeld())) return { record: d.prev, applied: false };
   for (const a of d.alerts) await ports.alert(a);
   if (d.row === "13") return resume(d, ports);
-  if (d.row === "12") return exportWindow(d, ports);
+  if (d.row === "12a") return exportJob(d, ports, now);
 
   let record = d.next;
   try {
@@ -69,16 +69,14 @@ async function resume(d: Decision, ports: Ports): Promise<Applied> {
     destroy_hold: d.prev.destroy_hold ?? { reason: "resume failed", set_by: "worker", until: null } }, applied: true };
 }
 
-// Row 12 (T5): start in export-only (no token re-mint, gateway untouched so it keeps "stopped, reason"), run the job,
-// stop again. The window always ends back in `stopped` with the hold clock and stamps untouched; the window is counted
-// (export_windows_used, set by decide) whether or not the job succeeded. A failure stops the machine again and alerts.
-async function exportWindow(d: Decision, ports: Ports): Promise<Applied> {
+// Row 12a (T5): the job step of an export-only window. The caller has already persisted `export_started_at`
+// (reconcile.ts does, before calling this). Start in export-only (no token re-mint, gateway untouched so it keeps
+// "stopped, reason"), run the job, mark it done. Success or failure, the marker is set; a failure alerts. The machine
+// is stopped by row 12b on the next sweep, never here, so a crash anywhere in this step converges the same way.
+async function exportJob(d: Decision, ports: Ports, now: number): Promise<Applied> {
   try {
     await ports.startMachine({ mode: "export-only" });
     await ports.runExportJob();
-  } catch (err) { await ports.alert(`export window failed for ${d.prev.estate_id}: ${(err as Error).message}`); }
-  try { await ports.stopMachine(); } catch (err) {
-    await ports.alert(`export window for ${d.prev.estate_id}: machine could not be stopped again: ${(err as Error).message}`);
-  }
-  return { record: { ...d.next, state: "stopped", window_record_sequence: null }, applied: true };
+  } catch (err) { await ports.alert(`export window job failed for ${d.prev.estate_id}: ${(err as Error).message}`); }
+  return { record: { ...d.next, export_done_at: now }, applied: true };
 }

@@ -20,6 +20,7 @@ const SCENARIOS: Record<string, Input> = {
 const PRE_DESTROY: EstateState[] = ["running", "stopped", "export-only", "resuming", "destroy-eligible", "awaiting-protected-act"];
 // Independent hand-written expectation of T3 (rows in scope); null = refuse, no change.
 function expected(state: EstateState, s: string): string | null {
+  if (state === "export-only" && !["none", "past_due", "canceled", "hold"].includes(s)) return "12a"; // no record row: the window moves on (12a)
   if (s === "none") s = "past_due"; // level-triggered replay of the stored past_due record
   if (s === "canceled") s = "past_due"; // owner ruling on C4 OPEN-2: known non-pay stops like a failed renewal
   if (s === "past_due") return ({ running: "8", "export-only": "8a", resuming: "8b", provisioning: "2b" } as Record<string, string>)[state] ?? null;
@@ -108,8 +109,8 @@ describe("rules", () => {
     expect(d.row).toBe("8a");
     expect(d.next).toMatchObject({ state: "stopped", destroy_after: e.destroy_after, stopped_at: e.stopped_at, notice_stop_sent_at: e.notice_stop_sent_at });
     expect(d.effects.some((x) => x.kind === "requestNotice")).toBe(false);
-    expect(decide({ ...e, window_record_sequence: null }, rec("past_due"), NOW).row).toBeNull(); // unknown window: fail closed
-    expect(decide({ ...e, window_record_sequence: 11 }, rec("past_due"), NOW).row).toBeNull();
+    expect(decide({ ...e, window_record_sequence: null }, rec("past_due"), NOW).row).not.toBe("8a"); // unknown window: fail closed
+    expect(decide({ ...e, window_record_sequence: 11 }, rec("past_due"), NOW).row).not.toBe("8a"); // the stopping record never ends a window
   });
   it("row 8b: resume aborted by removing record, new clock", () => {
     const d = decide(stoppedBase("resuming"), rec("past_due"), NOW);
