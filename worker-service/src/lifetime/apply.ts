@@ -11,6 +11,7 @@ export interface Ports {
   startMachine(opts: { mode: "normal" | "export-only" }): Promise<void>;
   remintSelfAgentTokens(): Promise<void>; // F7: tokens lapse at 30 days
   waitHealthy(): Promise<boolean>;
+  runExportJob(): Promise<void>; // stub here; the bundle is C-W4-28. Only outbound traffic allowed in an export-only window (T5)
   addonsDormant(): Promise<void>;
   setGatewayAnswer(a: { answer: "stopped" | "open"; reason: StopReason | null }): Promise<void>;
   requestNotice(notice: "stop", estate: EstateRecord): Promise<boolean>; // true = mail sender accepted
@@ -24,6 +25,7 @@ export async function apply(d: Decision, ports: Ports, now: number): Promise<App
   if (!(await ports.leaseHeld())) return { record: d.prev, applied: false };
   for (const a of d.alerts) await ports.alert(a);
   if (d.row === "13") return resume(d, ports);
+  if (d.row === "12") return exportWindow(d, ports);
 
   let record = d.next;
   try {
@@ -65,4 +67,18 @@ async function resume(d: Decision, ports: Ports): Promise<Applied> {
   // From destroy-eligible or awaiting-protected-act too: the state goes to `stopped` (row 13 failure answer, T6).
   return { record: { ...d.prev, state: "stopped",
     destroy_hold: d.prev.destroy_hold ?? { reason: "resume failed", set_by: "worker", until: null } }, applied: true };
+}
+
+// Row 12 (T5): start in export-only (no token re-mint, gateway untouched so it keeps "stopped, reason"), run the job,
+// stop again. The window always ends back in `stopped` with the hold clock and stamps untouched; the window is counted
+// (export_windows_used, set by decide) whether or not the job succeeded. A failure stops the machine again and alerts.
+async function exportWindow(d: Decision, ports: Ports): Promise<Applied> {
+  try {
+    await ports.startMachine({ mode: "export-only" });
+    await ports.runExportJob();
+  } catch (err) { await ports.alert(`export window failed for ${d.prev.estate_id}: ${(err as Error).message}`); }
+  try { await ports.stopMachine(); } catch (err) {
+    await ports.alert(`export window for ${d.prev.estate_id}: machine could not be stopped again: ${(err as Error).message}`);
+  }
+  return { record: { ...d.next, state: "stopped", window_record_sequence: null }, applied: true };
 }

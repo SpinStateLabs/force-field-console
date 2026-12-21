@@ -23,7 +23,7 @@ export function rec(status: string, over: Partial<Extract<Input, { type: "record
 }
 
 export interface Fake extends Ports { calls: string[]; notices: number }
-export function fakePorts(o: { lease?: boolean; healthy?: boolean; stopFails?: boolean; noticeOk?: boolean } = {}): Fake {
+export function fakePorts(o: { lease?: boolean; healthy?: boolean; stopFails?: boolean; exportFails?: boolean; noticeOk?: boolean } = {}): Fake {
   const calls: string[] = [];
   const f: Fake = {
     calls, notices: 0,
@@ -31,6 +31,7 @@ export function fakePorts(o: { lease?: boolean; healthy?: boolean; stopFails?: b
     stopMachine: async () => { calls.push("stopMachine"); if (o.stopFails) throw new Error("fly down"); },
     startMachine: async (x) => { calls.push(`startMachine:${x.mode}`); },
     remintSelfAgentTokens: async () => { calls.push("remint"); },
+    runExportJob: async () => { calls.push("exportJob"); if (o.exportFails) throw new Error("export down"); },
     waitHealthy: async () => { calls.push("waitHealthy"); return o.healthy ?? true; },
     addonsDormant: async () => { calls.push("addonsDormant"); },
     setGatewayAnswer: async (a) => { calls.push(`gateway:${a.answer}:${a.reason}`); },

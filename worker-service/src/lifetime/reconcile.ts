@@ -19,6 +19,8 @@ export interface ReconcileDeps {
   nowS(): number;
   /** The verified record for an estate (C-W3-17 / C-W4-51). Default: none. A throw means no change for that estate. */
   recordFor?(estate: EstateRecord): Promise<Input>;
+  /** ADR-0170 T5 per-hold export-window limit, a [placeholder] with no value in source. Unset refuses every export start. */
+  exportWindowLimit?: number;
   ports(estate: EstateRecord): Omit<Ports, "leaseHeld">;
   alert(message: string): void;
 }
@@ -45,10 +47,18 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
     try { input = deps.recordFor ? await deps.recordFor(estate) : { type: "none" }; } catch {
       deps.alert(`record port failed for ${id}: no change`); note("no_record"); continue;
     }
+    // T2 level-triggered: a pull that returns the record already in force is not "stale", it is a sweep with nothing new.
+    // Re-apply the stored record ({type:"none"}) so a failed stop or a refused notice is retried. NOTE (kept by design):
+    // a granting record whose resume failed is NOT stored (apply() returns the state before it), so the same grant is
+    // only retried while the recordFor port keeps returning it; a pull that returns nothing new would not retry it.
+    if (input.type === "record" && estate.record && input.sequence === estate.record.sequence &&
+        input.issued_at === estate.record.issued_at && input.status === estate.record.status) input = { type: "none" };
     const now = deps.nowS();
-    const d = decide(estate, input, now);
+    const d = decide(estate, input, now, { exportWindowLimit: deps.exportWindowLimit });
     const ports: Ports = { ...deps.ports(estate), leaseHeld: () => leaseHeld(deps.lease) };
     const applied = await apply(d, ports, now);
+    // A failed effect persists nothing (by design, tested): the retry therefore depends on the record port returning the
+    // same verified record again, which is higher than the stored watermark and so is decided afresh.
     if (!applied.applied) { note("not_applied"); continue; }
     if (JSON.stringify(applied.record) === JSON.stringify(d.prev)) { note("no_change"); continue; }
     // The lease can lapse while effects ran: re-check before writing (fencing). Effects are idempotent; next sweep retries.
