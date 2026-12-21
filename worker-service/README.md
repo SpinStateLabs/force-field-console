@@ -106,7 +106,8 @@ compressed clock) is met only as a rehearsal against fakes here; the live walk i
   restart is accepted only if the corrected clock agrees with the time reference.
 - **Alerts.** A stop notice or ready assertion that keeps failing is asked for every sweep and alerted once (again
   after a restart, or for a new stop). An estate made ready before `ready_asserted` was recorded is not asserted again.
-- **Ports.** Each port call, in both loops, is bounded (30 s by default, a chosen value). A paid-state answer that is neither known
+- **Ports.** Each port call, in both loops, is bounded (30 s by default; the export job 1 h; both chosen values). The
+  sweeper waits while an export job runs, and refuses further sweeps (`sweep_overlap`) until it has had its turn. A paid-state answer that is neither known
   value stops nothing (`paid_state_unknown`); a paid-state read that fails or times out stops anyway (row 7).
 - **Residual risks.** A call given up on can still complete later: a late stop arriving after the machine was started
   again is not detected. A high-water mark stored from a wrong time needs operator correction.

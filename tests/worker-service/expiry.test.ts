@@ -824,6 +824,18 @@ describe("the reconciler and the sweeper never act on one estate at the same tim
     expect(repo.get(rec.estate_id).state).toBe("stopped");
   });
 
+  it("the export job is not held to the short port limit", async () => {
+    repo.put({ ...fixtureRecord("r-individual-stopped-failed-renewal"), state: "export-only", window_record_sequence: 10 });
+    const alerts: string[] = [];
+    let finished = false;
+    await reconcileOnce(reconciler({
+      portTimeoutMs: 10,
+      ports: (e) => ({ ...ports.effects(e), alert: (m: string) => { alerts.push(m); },
+        runExportJob: async () => { await new Promise((r) => setTimeout(r, 40)); finished = true; } }),
+    }));
+    expect([finished, alerts]).toEqual([true, []]);
+  });
+
   it("a failed turn does not block the next one", async () => {
     const serial = new Serial();
     await expect(serial.run(async () => { throw new Error("x"); })).rejects.toThrow("x");
