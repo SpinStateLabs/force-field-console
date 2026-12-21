@@ -112,10 +112,25 @@ export async function revokeSession(sid: string): Promise<void> {
   if (rec) await store.delete(indexKey(rec.user_id, sid));
 }
 
+/**
+ * Set the account's session floor to max(stored floor, now): the floor never moves backwards (a later call with an
+ * earlier `now`, or a skewed clock, must not revive a session). A stored value that is absent or unreadable counts as
+ * no floor. A store error throws (callers treat that as a failed revocation: fail closed). Read-then-write, not a
+ * compare-and-set: every claim-path caller holds the account's lock, so two raises of one account do not interleave;
+ * an unlocked caller racing another could still lower the floor by the gap between the read and the write.
+ */
+async function raiseFloor(userId: string, now: Date): Promise<void> {
+  const store = await portalStore();
+  const cur = (await store.get(floorKey(userId), { type: "json" })) as { valid_after?: string } | null;
+  const stored = new Date(cur?.valid_after ?? NaN).getTime();
+  if (Number.isFinite(stored) && stored >= now.getTime()) return; // already at or past `now`: never lower it
+  await store.setJSON(floorKey(userId), { valid_after: now.toISOString() });
+}
+
 /** End every session of an account: raise the floor, then delete the records. Returns how many were deleted. */
 export async function revokeAllSessions(userId: string, now: Date = new Date()): Promise<number> {
   const store = await portalStore();
-  await store.setJSON(floorKey(userId), { valid_after: now.toISOString() });
+  await raiseFloor(userId, now);
   const { blobs } = await store.list({ prefix: "sessions-by-user/" + userId + "/" });
   for (const b of blobs) {
     const h = b.key.slice(b.key.lastIndexOf("/") + 1);
