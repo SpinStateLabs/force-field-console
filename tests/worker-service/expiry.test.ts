@@ -9,7 +9,7 @@ import {
   type Ports,
 } from "../../worker-service/src/expiry";
 import {
-  alertedFor, apply, decide, estateIds, gatewayAnswer, loadEstate, noticeRecorded, putEstate, reconcileOnce, TEMPLATE_SANDBOX_EXPIRED,
+  alertedFor, apply, decide, estateIds, reassertStop, restartRunning, gatewayAnswer, loadEstate, noticeRecorded, putEstate, reconcileOnce, TEMPLATE_SANDBOX_EXPIRED,
   type EstateRecord, type NoticeAccepted, type ReconcileDeps,
 } from "../../worker-service/src/lifetime/index.ts";
 import { start } from "../../worker-service/src/main";
@@ -1109,5 +1109,18 @@ describe("alert de-duplication keys are cleared", () => {
     alertedFor(db).add(`${provisioning().estate_id}:stop:5`).add("est-other:stop:5");
     await sweepAt(at + 60);
     expect([...alertedFor(db)]).toEqual(["est-other:stop:5"]);
+  });
+});
+
+describe("the restart functions set the gateway themselves, not only the end-of-sweep re-send", () => {
+  const portsFor = () => ({ ...ports.effects(fixtureRecord("r-sandbox-running")), leaseHeld: () => true });
+
+  it("restartRunning starts the machine and then opens the gateway", async () => {
+    await restartRunning(portsFor());
+    expect([ports.starts.length, ports.gateway]).toEqual([1, ["open"]]);
+  });
+  it("reassertStop stops the machine and answers stopped with the reason", async () => {
+    await reassertStop("dispute", portsFor());
+    expect([ports.stops.length, ports.gateway, ports.gatewayReasons]).toEqual([1, ["stopped"], ["dispute"]]);
   });
 });
