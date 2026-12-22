@@ -245,6 +245,16 @@ describe("a verified record raises the stored sequence even when it is refused (
     r.feed.set(ORG, wire({ sequence: 10, issued_at: NOW - 150 }));
     expect(await r.send(upgrade())).toEqual({ outcome: "refused", code: "record_stale" });
   });
+  it("another body at the held sequence is refused on every pull, never swapped in", async () => {
+    const r = rig();
+    await r.send(upgrade()); // sequence 5
+    r.feed.set(ORG, wire({ sequence: 9, status: "canceled", expires_at: null })); // removing record held at 9
+    expect((await r.send(upgrade())).outcome).toBe("refused");
+    r.feed.set(ORG, wire({ sequence: 9, issued_at: NOW - 50 })); // a paying body at the same sequence
+    expect(await r.send(upgrade())).toEqual({ outcome: "refused", code: "record_stale" });
+    expect(await r.send(upgrade())).toEqual({ outcome: "refused", code: "record_stale" });
+    expect(r.accepted).toHaveLength(1);
+  });
   it.each([
     ["a forged record", wire({ sequence: 9 }, stranger.privateKey)],
     ["another audience", wire({ sequence: 9, audience: "console" })],
