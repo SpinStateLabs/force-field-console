@@ -256,7 +256,7 @@ describe("entitlement", () => {
   it.each([
     ["another organisation", { organisation_id: "org-0002" }],
     ["another mode", { mode: "test" }],
-    ["a product that is not pinned", { product: "cost-optimizer" }],
+    ["a product that is not pinned", { product: "other-product" }],
   ])("mismatch: %s", async (_n, over) => {
     await refused("record_mismatch", upgrade(), {}, withWire(wire(over)));
   });
