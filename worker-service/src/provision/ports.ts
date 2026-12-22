@@ -2,6 +2,8 @@
 // tests use fakes, so nothing in this module can reach Fly, the Console or an estate.
 
 import type { Job, VerifiedRecord } from "../intake/intake.ts";
+import type { Ports as LifetimePorts } from "../lifetime/apply.ts";
+import type { EstateRecord } from "../lifetime/types.ts";
 import type { MachineConfig } from "./steps.ts";
 
 export interface FlyPort {
@@ -13,12 +15,20 @@ export interface FlyPort {
   listVolumes(app: string): Promise<{ id: string; name: string }[]>;
   createVolume(app: string, name: string, sizeGb: number): Promise<{ id: string }>;
   setSecrets(app: string, secrets: Record<string, string>): Promise<void>;
-  listMachines(app: string): Promise<{ id: string; name?: string; config?: MachineConfig }[]>;
+  listMachines(app: string): Promise<{ id: string; name?: string; state?: string; config?: MachineConfig }[]>;
   createMachine(app: string, name: string, config: MachineConfig): Promise<{ id: string }>;
-  updateMachine(app: string, id: string, config: MachineConfig): Promise<unknown>;
+  /** `skipLaunch`: write the config without starting a stopped machine. */
+  updateMachine(app: string, id: string, config: MachineConfig, opts?: { skipLaunch?: boolean }): Promise<unknown>;
   stopMachine(app: string, id: string): Promise<void>;
+  /** True once the machine reports the state; false when the time is up. */
+  waitMachine(app: string, id: string, state: "stopped", timeoutS: number): Promise<boolean>;
   exec(app: string, id: string, command: string[], timeoutS: number): Promise<{ exit_code: number; stdout: string; stderr: string }>;
 }
+
+/** The effects of an estate stop (ADR-0170 T3) that are not Fly calls: the same three the lifetime executor asks its
+ *  ports for. The machine stop itself is quiesce.ts. */
+export type StopEffectsPort = (estate: EstateRecord) =>
+  Pick<LifetimePorts, "addonsDormant" | "setGatewayAnswer" | "requestNotice">;
 
 /** The two values a provision job needs that neither the job (C5 section 1) nor the record (C1) carries. Null or a
  *  missing port refuses. */

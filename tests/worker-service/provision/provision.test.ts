@@ -453,8 +453,161 @@ describe("drivers, adoption and limits", () => {
     t.w.fly.before = () => {};
     await resume(t.w.deps(t.r.db));
     expect(loadEstate(t.r.db, EST)).toMatchObject({ state: "stopped", stop_reason: "failed_renewal" });
-    expect(t.w.fly.machines.get(APP)![0]!.stopped).toBe(true);
+    expect(t.w.fly.machines.get(APP)![0]!.state).toBe("stopped");
     expect(t.r.auditRows().filter((x) => x.kind === "provision_job")).toHaveLength(1);
+  });
+});
+
+describe("a stop owed at ready (T3 row 2b) takes the lifetime stop", () => {
+  const HOURS = 3_600_000;
+  /** One step taken, then a removing record is noted on the lifetime record. */
+  async function owed(reason: "failed_renewal" | "dispute" = "failed_renewal") {
+    const t = world({ budgetMs: 1 });
+    await t.send("provision");
+    putEstate(t.r.db, { ...loadEstate(t.r.db, EST)!, pending_stop_reason: reason }, new Date(t.w.ms));
+    t.w.ms += 26_000;
+    const go = () => resume(t.w.deps(t.r.db));
+    const machine = () => t.w.fly.machines.get(APP)![0]!;
+    const autostart = () => (machine().config.services ?? []).map((s: any) => s.autostart);
+    const open = () => expect(loadEstate(t.r.db, EST)!.state).toBe("provisioning");
+    const jobs = () => t.r.auditRows().filter((x) => x.kind === "provision_job");
+    return { t, go, machine, autostart, open, jobs };
+  }
+
+  it("stops the machine durably, makes add-ons dormant, sets the gateway answer and asks for the notice", async () => {
+    const s = await owed();
+    await s.go();
+    expect(s.machine().state).toBe("stopped");
+    expect(s.autostart()).toEqual([false]);
+    s.t.w.fly.wake(APP);
+    expect(s.machine().state).toBe("stopped");
+    expect(s.t.w.stopped).toEqual([
+      ["addonsDormant", EST], ["gatewayAnswer", { answer: "stopped", reason: "failed_renewal" }], ["notice", "stop"],
+    ]);
+    expect(loadEstate(s.t.r.db, EST)).toMatchObject({
+      state: "stopped", stop_reason: "failed_renewal", notice_stop_sent_at: expect.any(Number),
+    });
+    expect(s.jobs()).toHaveLength(1);
+  });
+
+  it("a machine already stopped gets autostart off without being launched", async () => {
+    const s = await owed();
+    await s.go();
+    // As found after a crash between the stop and the record write, with the autostart write lost.
+    for (const c of s.machine().config.services!) c.autostart = true;
+    putEstate(s.t.r.db, { ...loadEstate(s.t.r.db, EST)!, state: "provisioning", pending_stop_reason: "failed_renewal" }, new Date(s.t.w.ms));
+    const n = s.t.w.fly.calls.length;
+    await s.go();
+    const calls = s.t.w.fly.calls.slice(n);
+    expect(calls.find((c) => c.m === "updateMachine")!.args[3]).toEqual({ skipLaunch: true });
+    expect(calls.map((c) => c.m)).not.toContain("stopMachine");
+    expect([s.machine().state, s.autostart()]).toEqual(["stopped", [false]]);
+  });
+
+  it.each([
+    ["autostart is still on at read-back", (s: any) => { s.t.w.fly.after = (m: string) => {
+      if (m === "updateMachine") for (const c of s.machine().config.services) c.autostart = true; }; }],
+    ["the wait for stopped times out", (s: any) => { const w = s.t.w.fly.waitMachine.bind(s.t.w.fly);
+      s.t.w.fly.waitMachine = async (...a: any[]) => { await (w as any)(...a); return false; }; }],
+    ["a second read shows it running again", (s: any) => { let reads: number | null = null; s.t.w.fly.before = (m: string) => {
+      // Reads after the wait are the read-back: it agrees once, then the machine is up again.
+      if (m === "waitMachine") reads = 0;
+      if (m === "listMachines" && reads !== null && ++reads === 2) s.machine().state = "started"; }; }],
+    ["the machine cannot be read", (s: any) => { s.t.w.fly.listMachines = async () => []; }],
+    ["a stop effect fails", (s: any) => { s.t.w.onStopEffect = (n: string) => { if (n === "gatewayAnswer") throw new Error("down"); }; }],
+  ])("not recorded as done when %s", async (_n, break_) => {
+    const s = await owed();
+    break_(s);
+    await s.go();
+    s.open();
+    expect(s.jobs()).toEqual([]);
+    expect(s.t.w.alerts.some((a) => a.startsWith(`effect failed for ${EST}`))).toBe(true);
+  });
+
+  it("without the stop-effects port the machine is still stopped and nothing is recorded", async () => {
+    const s = await owed();
+    await resume(s.t.w.deps(s.t.r.db, { stopEffects: undefined }));
+    expect([s.machine().state, s.autostart()]).toEqual(["stopped", [false]]);
+    s.open();
+  });
+
+  it("a dispute recorded while the stop is in flight is not overwritten", async () => {
+    const s = await owed();
+    s.t.w.fly.before = (m) => {
+      if (m !== "stopMachine") return;
+      const e = loadEstate(s.t.r.db, EST)!;
+      putEstate(s.t.r.db, { ...e, pending_stop_reason: "dispute",
+        record: { sequence: 6, issued_at: NOW, status: "hold", expires_at: null } }, new Date(s.t.w.ms));
+    };
+    await s.go();
+    expect(loadEstate(s.t.r.db, EST)).toMatchObject({ state: "provisioning", pending_stop_reason: "dispute", record: { sequence: 6 } });
+    expect(s.jobs()).toEqual([]);
+    s.t.w.fly.before = () => {};
+    await s.go();
+    expect(loadEstate(s.t.r.db, EST)).toMatchObject({
+      state: "stopped", stop_reason: "dispute", dispute_open: true, destroy_after: null, record: { sequence: 6 },
+    });
+  });
+
+  it("the lease lost during the stop: nothing is recorded until it is back", async () => {
+    const s = await owed();
+    s.t.w.onStopEffect = (n) => { if (n === "notice") s.t.w.leased = false; };
+    await s.go();
+    s.open();
+    s.t.w.leased = true;
+    s.t.w.onStopEffect = () => {};
+    s.t.w.ms += HOURS;
+    await s.go();
+    expect(loadEstate(s.t.r.db, EST)!.state).toBe("stopped");
+  });
+});
+
+describe("accept records the job; resume drives it", () => {
+  it("accept makes no step call, and resume then completes the estate", async () => {
+    const t = world();
+    const p = await t.send("provision", {}, { drive: false });
+    expect(p.res).toEqual({ outcome: "accepted" });
+    expect([t.w.fly.calls, t.w.gets]).toEqual([[], []]);
+    expect(t.estate()).toMatchObject({ status: "provisioning", step: "create_app" });
+    expect(loadEstate(t.r.db, EST)!.state).toBe("provisioning");
+    expect(jobTrace(t.r.db, p.jobId)!.outcome).toBeNull();
+    expect(t.w.posts).toHaveLength(1);
+    expect(await t.resume()).toEqual([{ estate_id: EST, outcome: "done" }]);
+    expect(t.estate()!.status).toBe("ready");
+    expect(t.jobRows(p.jobId)).toEqual([expect.objectContaining({ outcome: "ready" })]);
+  });
+});
+
+describe("the job is closed only at a terminal end", () => {
+  const HOUR = 3_600_000;
+  async function failing() {
+    const t = world({ paid: async () => true });
+    let broken = true;
+    t.w.fly.before = (m) => { if (broken && m === "createApp") throw new Error("down"); };
+    const p = await t.send("provision");
+    expect(t.estate()!.status).toBe("error");
+    await t.resume();
+    expect(t.jobRows(p.jobId)).toEqual([]);
+    expect(jobTrace(t.r.db, p.jobId)!.outcome).toBeNull();
+    return { t, p, repair: () => { broken = false; } };
+  }
+
+  it("a successful automatic retry: one row, ready", async () => {
+    const { t, p, repair } = await failing();
+    repair();
+    t.w.ms += HOUR;
+    await t.resume();
+    expect(t.jobRows(p.jobId)).toEqual([expect.objectContaining({ outcome: "ready", code: null })]);
+    expect(jobTrace(t.r.db, p.jobId)!.outcome).toBe("ready");
+  });
+
+  it("retries exhausted: one row, error", async () => {
+    const { t, p } = await failing();
+    for (const hours of [1, 2]) { t.w.ms += hours * HOUR; await t.resume(); expect(t.jobRows(p.jobId)).toEqual([]); }
+    t.w.ms += 4 * HOUR;
+    await t.resume();
+    await t.resume();
+    expect(t.jobRows(p.jobId)).toEqual([expect.objectContaining({ outcome: "error", code: "step_failed" })]);
   });
 });
 

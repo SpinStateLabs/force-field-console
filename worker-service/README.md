@@ -122,28 +122,31 @@ start.
 The Console's 13-step machine (`src/lib/estates.ts`, `src/lib/worker.ts`, the machine config of `src/lib/fly.ts`) now
 also exists in `src/provision/`, on the worker store (schema version 4, additive). The steps are unchanged. The
 Console's copy is neither changed nor deleted (C-W4-21); `tests/worker-service/provision/parity.test.ts` fails when the
-step list, limits, self-agents, in-machine scripts, machine config or the order of Fly calls drift apart.
+step list, limits, self-agents, in-machine scripts, machine config, app name, durable stop or the order and arguments of
+the Fly calls drift apart.
 
 It runs only behind the intake seam (C5 section 4): `provisioningSeam(deps)` is a `JobSeam`. `deps.enabled` must be
 exactly true, which follows `WORKER_PROVISIONING` being exactly `on`. Off, a handed-over job is refused
-(`provisioning_off`) and nothing is written or called. `resume(deps)` carries unfinished estates on from their
-persisted step (after a restart, and on each tick). Nothing calls either from `main.ts`.
+(`provisioning_off`) and nothing is written or called. An accepted `provision` is recorded, projected and returned:
+the seam runs no step, so it does not hold up the serial intake poll (C5 section 3). `resume(deps)` is the drive entry:
+it carries every unfinished estate on from its persisted step (a new job, after a restart, on each tick), each bounded
+by the loop budget, so the worker loop runs it beside the intake poll. Nothing calls either from `main.ts`.
 
 | # | Step | Source (`src/lib/estates.ts`) | Worker (`src/provision/machine.ts`) | Outside calls |
 |---|---|---|---|---|
-| 1 | `create_app` | :601 | :170 | create app on its own network |
-| 2 | `allocate_ips` | :606 | :176 | list, allocate shared v4 and v6 |
-| 3 | `create_volume` | :616 | :186 | list, create `ff_data` 1 GB |
-| 4 | `set_base_secrets` | :625 | :195 | set `FIELD_SHARED_SECRET` |
-| 5 | `create_machine` | :630 | :200 | list, create (boot posture) |
-| 6 | `wait_boot` | :645 | :220 | three health GETs |
-| 7 | `bootstrap` | :662 | :230 | exec |
-| 8 | `provision_sentinel` | :676 | :243 | exec, set secret |
-| 9 | `provision_gateway` | :677 | :244 | exec, set secret |
-| 10 | `provision_crosswalk` | :678 | :245 | exec, set secret |
-| 11 | `arm` | :692 | :256 | update machine |
-| 12 | `wait_armed` | :698 | :262 | three health GETs |
-| 13 | `done` | :575 | :122 | none |
+| 1 | `create_app` | :601 | :175 | create app on its own network |
+| 2 | `allocate_ips` | :606 | :181 | list, allocate shared v4 and v6 |
+| 3 | `create_volume` | :616 | :191 | list, create `ff_data` 1 GB |
+| 4 | `set_base_secrets` | :625 | :200 | set `FIELD_SHARED_SECRET` |
+| 5 | `create_machine` | :630 | :205 | list, create (boot posture) |
+| 6 | `wait_boot` | :645 | :225 | three health GETs |
+| 7 | `bootstrap` | :662 | :235 | exec |
+| 8 | `provision_sentinel` | :676 | :248 | exec, set secret |
+| 9 | `provision_gateway` | :677 | :249 | exec, set secret |
+| 10 | `provision_crosswalk` | :678 | :250 | exec, set secret |
+| 11 | `arm` | :692 | :261 | update machine |
+| 12 | `wait_armed` | :698 | :267 | three health GETs |
+| 13 | `done` | :575 | :127 | none |
 
 - **Persisted and resumable:** one `provision_estates` row per estate, saved around every step. The 25 s step lease,
   6 attempts, 90 polls, three automatic retries (1 h, 2 h, 4 h) and 12 min loop budget are the source's. A save from a
@@ -156,8 +159,13 @@ persisted step (after a restart, and on each tick). Nothing calls either from `m
   `profile=<sandbox|individual>`, `org=<organisation id>`. An existing machine without those tags is not adopted.
 - **One estate per organisation.** The app name keeps the source derivation, over the organisation id (host naming:
   C-W4-19). The lifetime record (C-W4-53) is created as `provisioning` and set `running` at ready; a Sandbox gets
-  `expires_at` = `ready_at` + 30 days; a stop recorded while provisioning is applied then (T3 row 2b).
+  `expires_at` = `ready_at` + 30 days.
   `purchase_key` is `org:<id>`, a stand-in: no purchase key reaches the worker (C-W4-18).
+- **Stop owed at ready (T3 row 2b):** decided and executed by the lifetime modules (`decide`, `apply`), so it has the
+  effects of any stop: machine stop, add-ons dormant, gateway answer `stopped`, stop notice. The machine stop
+  (`src/provision/quiesce.ts`, as the Console's `quiesceMachine`) turns proxy autostart off, stops, waits and reads
+  back twice. The other effects go through `StopEffectsPort`. Any failure, a lost lease, or a lifetime record written
+  meanwhile leaves the record unmoved (never `running`, never overwritten); the next `resume` decides it again.
 
 ### Jobs and refusals
 
@@ -179,7 +187,8 @@ stop provisioning. The projection is never authority.
 
 ### Trace and audit
 
-Each job handed over gets one `provision_job` audit row (ids, outcome, code, number of calls, cost) and a trace
+Each job handed over gets one `provision_job` audit row (ids, outcome, code, number of calls, cost), written at its
+end (for `provision`: ready, or a failure that no automatic retry will pick up), and a trace
 (`jobTrace`): inputs (ids; record sequence, status, product, plan), every call (name, app and ids, secret names; no
 values, arguments, output or error text), cost and outcome. Cost is always `not computable`: no exact figure has a
 source here. Calls of a later automatic retry are added to the trace of the job that created the estate. State changes
@@ -194,6 +203,7 @@ and projection posts have their own audit rows.
 | region, memory | `WORKER_FLY_REGION`, `WORKER_FLY_ESTATE_MEMORY_MB` | the source defaults `yyz`, 2048 |
 | profile and grantor of a new estate | `EstateInputsPort`: neither the job (C5 section 1) nor the record (C1) carries them | `profile_unset` |
 | estate shared secret | `SecretPort` (C-W4-20 gives each estate a sealed random one) | required port |
+| dormant add-ons, gateway answer, stop notice | `StopEffectsPort` | a stop owed at ready stops the machine but is not recorded; alert |
 
 ### Not built
 

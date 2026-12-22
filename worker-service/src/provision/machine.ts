@@ -6,10 +6,12 @@
 import { appendAudit } from "../audit";
 import type { DatabaseSync } from "../db";
 import { storedEpoch } from "../lease";
+import { apply, type Ports } from "../lifetime/apply.ts";
 import { decide } from "../lifetime/decide.ts";
 import { loadEstate, putEstate, writeTransition } from "../lifetime/persist.ts";
 import type { EstateRecord } from "../lifetime/types.ts";
-import type { EstateInputsPort, FlyPort, ProjectionPort, SecretPort } from "./ports.ts";
+import type { EstateInputsPort, FlyPort, ProjectionPort, SecretPort, StopEffectsPort } from "./ports.ts";
+import { quiesce } from "./quiesce.ts";
 import {
   closeJob, loadProvisioning, provisioningIds, saveProvisioning, traceCall, StaleWrite, type Loaded, type Provisioning,
 } from "./persist.ts";
@@ -34,6 +36,8 @@ export interface MachineDeps {
   secrets: SecretPort;
   projection: ProjectionPort;
   inputs?: EstateInputsPort;
+  /** Needed for a stop owed at ready. Unset: the machine is still stopped, the lifetime record is not moved. */
+  stopEffects?: StopEffectsPort;
   /** Does the organisation's record still grant? Gates the automatic retry, as the source tick does. Unset: none. */
   paid?(organisationId: string): Promise<boolean>;
   nowMs(): number;
@@ -87,8 +91,9 @@ function tracedFly(deps: MachineDeps, jobId: string): FlyPort {
     setSecrets: (app, s) => call("setSecrets", `${app} ${Object.keys(s).join(",")}`, () => f.setSecrets(app, s)),
     listMachines: (app) => call("listMachines", app, () => f.listMachines(app)),
     createMachine: (app, name, c) => call("createMachine", `${app} ${name}`, () => f.createMachine(app, name, c)),
-    updateMachine: (app, id, c) => call("updateMachine", `${app} ${id}`, () => f.updateMachine(app, id, c)),
+    updateMachine: (app, id, c, o) => call("updateMachine", `${app} ${id}`, () => f.updateMachine(app, id, c, o)),
     stopMachine: (app, id) => call("stopMachine", `${app} ${id}`, () => f.stopMachine(app, id)),
+    waitMachine: (app, id, state, t) => call("waitMachine", `${app} ${id} ${state}`, () => f.waitMachine(app, id, state, t)),
     exec: (app, id, cmd, t) => call("exec", `${app} ${id}`, () => f.exec(app, id, cmd, t)),
   };
 }
@@ -331,29 +336,55 @@ export async function project(deps: MachineDeps, estateId: string): Promise<bool
   }
 }
 
+/** T3 row 2b, completion: a removing record arrived while provisioning. The stop goes through the lifetime decision
+ *  and executor (the same effects as any stop), and is recorded only if the record is still the one decided on. False:
+ *  not recorded; it is decided afresh on the next resume. */
+async function stopAtReady(deps: MachineDeps, e: Provisioning, loaded: EstateRecord, completed: EstateRecord,
+                           readyAt: number): Promise<boolean> {
+  const d = decide(completed, { type: "provisioned" }, readyAt);
+  const effects = () => {
+    if (!deps.stopEffects) throw new Error("no stop-effects port");
+    return deps.stopEffects(completed);
+  };
+  const notAStop = async (): Promise<never> => { throw new Error("not a stop effect"); };
+  const ports: Ports = {
+    leaseHeld: () => leaseHeld(deps.lease),
+    stopMachine: () => quiesce(tracedFly(deps, e.job_id), e.app, e.machine_id!, deps.sleep),
+    addonsDormant: async () => effects().addonsDormant(),
+    setGatewayAnswer: async (a) => effects().setGatewayAnswer(a),
+    requestNotice: async (notice, estate) => effects().requestNotice(notice, estate),
+    alert: deps.alert,
+    startMachine: notAStop, remintSelfAgentTokens: notAStop, waitHealthy: notAStop, runExportJob: notAStop,
+  };
+  const applied = await apply(d, ports, Math.floor(deps.nowMs() / 1000));
+  // The lease can lapse while the effects run (fencing).
+  if (!applied.applied || !leaseHeld(deps.lease)) return false;
+  try {
+    // Compared with the record as loaded, so one written while the effects ran is never overwritten.
+    writeTransition(deps.db, { ...d, prev: loaded }, applied.record, { event: "provisioned" }, new Date(deps.nowMs()));
+  } catch {
+    deps.alert(`stop at ready not recorded for ${e.estate_id}; decided again on the next resume`);
+    return false;
+  }
+  return true;
+}
+
 /** Finish what a ready or failed estate still owes: the lifetime record and the open job. Safe to repeat. */
 async function settle(deps: MachineDeps, estateId: string): Promise<void> {
   const e = loadProvisioning(deps.db, estateId)?.e;
   if (!e || !leaseHeld(deps.lease)) return;
   const now = new Date(deps.nowMs());
-  if (e.status === "error") closeJob(deps.db, e.job_id, "error", /^([a-z_]+):/.exec(e.error ?? "")?.[1] ?? "step_failed", now);
+  // The job's one audit row is written at its end: a failure that an automatic retry can still undo leaves it open.
+  if (e.status === "error" && !(e.provision_retry?.next_retry_at && deps.paid)) {
+    closeJob(deps.db, e.job_id, "error", /^([a-z_]+):/.exec(e.error ?? "")?.[1] ?? "step_failed", now);
+  }
   if (e.status !== "ready") return;
   const life = loadEstate(deps.db, estateId);
   if (life?.state === "provisioning") {
     const readyAt = Math.floor(Date.parse(e.ready_at ?? now.toISOString()) / 1000);
     const completed: EstateRecord = { ...life, ready_at: readyAt, expires_at: e.profile === "sandbox" ? readyAt + SANDBOX_SECONDS : null };
-    if (completed.pending_stop_reason) { // T3 row 2b: a removing record arrived while provisioning
-      const d = decide(completed, { type: "provisioned" }, readyAt);
-      try { await tracedFly(deps, e.job_id).stopMachine(e.app, e.machine_id!); } catch {
-        deps.alert(`pending stop not applied for ${estateId}; retried on the next resume`);
-        return;
-      }
-      if (!leaseHeld(deps.lease)) return;
-      putEstate(deps.db, completed, now);
-      writeTransition(deps.db, { ...d, prev: completed }, d.next, { event: "provisioned" }, now);
-    } else {
-      putEstate(deps.db, { ...completed, state: "running" }, now);
-    }
+    if (!completed.pending_stop_reason) putEstate(deps.db, { ...completed, state: "running" }, now);
+    else if (!(await stopAtReady(deps, e, life, completed, readyAt))) return;
   }
   closeJob(deps.db, e.job_id, "ready", null, now);
 }
@@ -393,7 +424,9 @@ async function autoRetry(deps: MachineDeps, estateId: string): Promise<void> {
   saveProvisioning(deps.db, loaded, now);
 }
 
-/** After a restart, and on each tick: carry on every unfinished estate from its persisted step. */
+/** After a restart, and on each tick: carry on every unfinished estate from its persisted step. This is the only drive
+ *  entry: the seam records a job and returns. Each estate is bounded by `budgetMs`, so the worker loop runs it beside
+ *  the intake poll, not inside it. */
 export async function resume(deps: MachineDeps): Promise<{ estate_id: string; outcome: AdvanceOutcome }[]> {
   if (deps.enabled !== true || !deps.config || !leaseHeld(deps.lease)) return [];
   const out: { estate_id: string; outcome: AdvanceOutcome }[] = [];

@@ -1,7 +1,7 @@
 // Fakes for the provisioning machine (C-W4-52). No network: Fly, the estate's health routes, the Console projection,
 // the writer lease and the clock are all in memory. Every value is a [fixture].
 import { pollOnce } from "../../../worker-service/src/intake/intake.ts";
-import { resume, type MachineDeps } from "../../../worker-service/src/provision/machine.ts";
+import { drive, resume, type MachineDeps } from "../../../worker-service/src/provision/machine.ts";
 import { provisioningSeam } from "../../../worker-service/src/provision/seam.ts";
 import type { FlyPort, Projection } from "../../../worker-service/src/provision/ports.ts";
 import type { MachineConfig } from "../../../worker-service/src/provision/steps.ts";
@@ -25,7 +25,7 @@ export class FakeFly implements FlyPort {
   apps = new Map<string, string>(); // name -> network
   ips = new Map<string, { address: string; type: string }[]>();
   volumes = new Map<string, { id: string; name: string }[]>();
-  machines = new Map<string, { id: string; name: string; config: MachineConfig; stopped?: boolean }[]>();
+  machines = new Map<string, { id: string; name: string; config: MachineConfig; state?: string }[]>();
   secrets = new Map<string, Record<string, string>>();
   /** Runs before the effect, and after it: throw to fail, never resolve to crash. */
   before: (m: string, args: any[]) => Promise<void> | void = () => {};
@@ -71,18 +71,30 @@ export class FakeFly implements FlyPort {
   listMachines(app: string) { return this.run("listMachines", [app], () => structuredClone(this.machines.get(app) ?? [])); }
   createMachine(app: string, name: string, config: MachineConfig) {
     return this.run("createMachine", [app, name, config], () => {
-      const m = { id: `m_${(this.machines.get(app)?.length ?? 0) + 1}`, name, config: structuredClone(config) };
+      const m = { id: `m_${(this.machines.get(app)?.length ?? 0) + 1}`, name, state: "started", config: structuredClone(config) };
       this.machines.set(app, [...(this.machines.get(app) ?? []), m]);
       return { id: m.id };
     });
   }
-  updateMachine(app: string, id: string, config: MachineConfig) {
-    return this.run("updateMachine", [app, id, config], () => {
-      this.machines.get(app)!.find((m) => m.id === id)!.config = structuredClone(config);
+  private one(app: string, id: string) { return this.machines.get(app)!.find((m) => m.id === id)!; }
+  updateMachine(app: string, id: string, config: MachineConfig, opts?: { skipLaunch?: boolean }) {
+    return this.run("updateMachine", opts ? [app, id, config, opts] : [app, id, config], () => {
+      const m = this.one(app, id);
+      m.config = structuredClone(config);
+      if (!opts?.skipLaunch) m.state = "started"; // a config write launches the machine
     });
   }
   stopMachine(app: string, id: string) {
-    return this.run("stopMachine", [app, id], () => { this.machines.get(app)!.find((m) => m.id === id)!.stopped = true; });
+    return this.run("stopMachine", [app, id], () => { this.one(app, id).state = "stopped"; });
+  }
+  waitMachine(app: string, id: string, state: "stopped", timeoutS: number) {
+    return this.run("waitMachine", [app, id, state, timeoutS], () => this.one(app, id).state === state);
+  }
+  /** An inbound request: the proxy starts a stopped machine when a service has autostart on. */
+  wake(app: string) {
+    for (const m of this.machines.get(app) ?? []) {
+      if ((m.config.services ?? []).some((s: any) => s.autostart !== false)) m.state = "started";
+    }
   }
   exec(app: string, id: string, cmd: string[], timeoutS: number) {
     return this.run("exec", [app, id, cmd, timeoutS], () => this.execResult(cmd));
@@ -102,6 +114,10 @@ export class World {
   armedUp = true;
   fingerprint = "fs";
   healthHang: ((url: string) => Promise<void>) | null = null;
+  /** The stop effects outside Fly (dormant add-ons, gateway answer, stop notice), as they were asked for. */
+  stopped: any[] = [];
+  onStopEffect: (name: string) => void = () => {};
+  private effect(name: string, detail: unknown) { this.onStopEffect(name); this.stopped.push([name, detail]); }
 
   fetch = async (url: string): Promise<Response> => {
     this.gets.push(url);
@@ -125,6 +141,11 @@ export class World {
       secrets: { estateSecret: () => SECRET },
       projection: { post: async (p) => { this.posts.push(structuredClone(p)); } },
       inputs: { for: () => (this.profile === null ? null : { profile: this.profile as string, grantor: this.grantor as string }) },
+      stopEffects: (estate) => ({
+        addonsDormant: async () => { this.effect("addonsDormant", estate.estate_id); },
+        setGatewayAnswer: async (a) => { this.effect("gatewayAnswer", a); },
+        requestNotice: async (n) => { this.effect("notice", n); return true; },
+      }),
       nowMs: () => this.ms, sleep: async (ms) => { this.ms += ms; }, alert: (m) => { this.alerts.push(m); },
       ...over,
     };
@@ -140,9 +161,11 @@ export function world(over: Partial<MachineDeps> = {}, setup?: (w: World) => voi
   const deps = w.deps(r.db, over);
   const seam = provisioningSeam(deps);
   r.deps.seam = seam;
-  const send = async (type: string, extra: Record<string, unknown> = {}) => {
+  // Intake only records an accepted provision; unless `drive` is off it is then driven, as the worker loop would.
+  const send = async (type: string, extra: Record<string, unknown> = {}, opts: { drive?: boolean } = {}) => {
     const c = claims(type, { organisation_id: ORG2, ...(type === "provision" ? {} : { estate_id: EST }), ...extra });
     const res = await r.send(jws(c));
+    if (opts.drive !== false && type === "provision" && res.outcome === "accepted") await drive(deps, EST);
     return { res, jobId: String(c.job_id) };
   };
   const estate = () => loadProvisioning(r.db, EST)?.e;

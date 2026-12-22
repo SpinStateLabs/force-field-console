@@ -1,6 +1,6 @@
 // The C5 section 4 seam (JobSeam, C-W4-51): a job here has passed intake's checks. Only `provision` and `status` are
-// built. A refusal writes the job's trace and audit row and throws SeamRefusal; while the flag is off nothing at all
-// is written or called.
+// built. An accepted `provision` is only recorded here; machine.ts resume() runs its steps. A refusal writes the job's
+// trace and audit row and throws SeamRefusal; while the flag is off nothing at all is written or called.
 
 import { loadEstate, estateIds, putEstate } from "../lifetime/persist.ts";
 import type { EstateRecord } from "../lifetime/types.ts";
@@ -9,7 +9,7 @@ import {
   closeJob, hasJob, hasOrganisation, inTx, insertProvisioning, loadProvisioning, openJob, type Provisioning,
 } from "./persist.ts";
 import { DEFAULT_ROSTER, newAppName, newEstateId } from "./steps.ts";
-import { drive, leaseHeld, project, type MachineDeps } from "./machine.ts";
+import { leaseHeld, project, type MachineDeps } from "./machine.ts";
 
 /** `team` and `enterprise` are C-W4-56's. */
 export const ENABLED_PROFILES: readonly string[] = ["sandbox", "individual"];
@@ -82,7 +82,7 @@ export function provisioningSeam(deps: MachineDeps): JobSeam {
       insertProvisioning(deps.db, e, at);
     });
     await project(deps, estateId);
-    await drive(deps, estateId);
+    // Not driven here: that takes minutes and the intake poll is serial (C5 section 3). resume() carries it on.
   }
 
   async function status(job: Job, record: VerifiedRecord | null): Promise<void> {
