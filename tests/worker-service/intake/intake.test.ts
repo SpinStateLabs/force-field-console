@@ -131,6 +131,19 @@ describe("replay", () => {
     await r.send(jws(c, stranger.privateKey));
     expect(await r.send(jws(c))).toEqual({ outcome: "accepted" });
   });
+  it("keeps a nonce until its expiry plus the maximum lifetime", async () => {
+    let now = NOW;
+    const r = rig({ nowS: () => now });
+    await r.send(jws(claims("status", { nonce: "kept-nonce-0000000", exp: NOW + 50 })));
+    const held = () => r.db.prepare("SELECT count(*) AS n FROM intake_nonces WHERE nonce = 'kept-nonce-0000000'").get()?.n;
+    const other = () => r.send(jws(claims("status", { iat: now, exp: now + 50 })));
+    now = NOW + 50 + 300; // exp + maximum lifetime (the fixture config's 300)
+    await other();
+    expect(held()).toBe(1);
+    now += 1;
+    await other();
+    expect(held()).toBe(0);
+  });
   it("purges only nonces long past expiry", async () => {
     let now = NOW;
     const r = rig({ nowS: () => now });
@@ -142,6 +155,95 @@ describe("replay", () => {
     now = NOW + 1000;
     await r.send(jws(claims("status", { iat: now, exp: now + 50 })));
     expect(r.db.prepare("SELECT count(*) AS n FROM intake_nonces").get()?.n).toBe(1);
+  });
+});
+
+describe("payload and user_id (C5 section 1)", () => {
+  it.each(["provision", "status", "upgrade", "resume"])("a payload on %s is refused and never reaches the seam", async (type) => {
+    for (const payload of ["x", ""]) await refused("job_fields_invalid", jws(claims(type, { payload })));
+  });
+  it.each(["usr-", "u-1", "0001", "usr-A", "usr-a:b", "usr--a", "usr-a-", `usr-${"a".repeat(125)}`])("user_id %j is refused", async (user_id) => {
+    await refused("job_malformed", jws(claims("set-customer-key", { user_id })), { config: config({ proofAuthMaxAgeS: 60 }), proof: { verify: async () => null } });
+  });
+  it.each(["usr-a", "usr-test0001", "usr-a.b_c-d", `usr-${"a".repeat(124)}`])("user_id %j is accepted", async (user_id) => {
+    const r = rig({ config: config({ proofAuthMaxAgeS: 60 }), proof: { verify: async () => null } });
+    expect(await r.send(jws(claims("set-customer-key", { user_id })))).toEqual({ outcome: "accepted" });
+  });
+});
+
+describe("a verified record raises the stored sequence even when it is refused (ADR-0161 E11)", () => {
+  const upgrade = () => jws(claims("upgrade"));
+  const older = { sequence: 5 };
+  it.each([
+    ["trialing with an expiry", { status: "trialing" }, "record_unpaid"],
+    ["past_due with an expiry", { status: "past_due" }, "record_unpaid"],
+    ["canceled with an expiry", { status: "canceled" }, "record_unverifiable"],
+    ["active without an expiry", { expires_at: null }, "record_unverifiable"],
+    ["already expired", { issued_at: NOW - 50, expires_at: NOW }, "record_stale"],
+    ["grant window too long", { expires_at: NOW + 4000 }, "record_unverifiable"],
+    ["expiry after the term", { term: { start: NOW - 1000, end: NOW + 10 } }, "record_unverifiable"],
+    ["issued in the future", { issued_at: NOW + 500, expires_at: NOW + 900 }, "record_unverifiable"],
+    ["removing, with an older issue time", { status: "canceled", expires_at: null, issued_at: NOW - 200 }, "record_stale"],
+  ])("%s, then an older active record is stale, after a restart too", async (_n, over, code) => {
+    const a = rig();
+    a.feed.set(ORG, wire({ sequence: 4 }));
+    expect(await a.send(upgrade())).toEqual({ outcome: "accepted" });
+    a.feed.set(ORG, wire({ sequence: 9, ...over }));
+    expect(await a.send(upgrade())).toEqual({ outcome: "refused", code });
+    a.db.close();
+    const b = rig({}, a.path);
+    b.feed.set(ORG, wire(older));
+    expect(await b.send(upgrade())).toEqual({ outcome: "refused", code: "record_stale" });
+    expect(b.accepted).toHaveLength(0);
+  });
+  it("a refused record pulled again is still refused", async () => {
+    for (const over of [{ status: "trialing" }, { status: "canceled", expires_at: null, issued_at: NOW - 200 }, { issued_at: NOW - 200 }]) {
+      const r = rig();
+      await r.send(upgrade());
+      r.feed.set(ORG, wire({ sequence: 9, ...over }));
+      await r.send(upgrade());
+      expect((await r.send(upgrade())).outcome).toBe("refused");
+      expect(r.accepted).toHaveLength(1);
+    }
+  });
+  it("an older record never lowers the stored sequence, however often it is pulled", async () => {
+    const r = rig();
+    r.feed.set(ORG, wire({ sequence: 9 }));
+    await r.send(upgrade());
+    for (const over of [older, { ...older, status: "trialing" }, older]) {
+      r.feed.set(ORG, wire(over));
+      expect((await r.send(upgrade())).outcome).toBe("refused");
+    }
+    expect(r.db.prepare("SELECT sequence FROM intake_records").get()?.sequence).toBe(9);
+    expect(r.accepted).toHaveLength(1);
+  });
+  it("a record issued in the future does not raise the issue-time floor", async () => {
+    const r = rig();
+    r.feed.set(ORG, wire({ sequence: 9, issued_at: NOW + 5000, expires_at: NOW + 5900 }));
+    await r.send(upgrade());
+    r.feed.set(ORG, wire({ sequence: 10 }));
+    expect(await r.send(upgrade())).toEqual({ outcome: "accepted" });
+  });
+  it("an older-issued removing record does not lower the issue-time floor", async () => {
+    const r = rig();
+    await r.send(upgrade()); // sequence 5, issued NOW - 100
+    r.feed.set(ORG, wire({ sequence: 9, status: "canceled", expires_at: null, issued_at: NOW - 200 }));
+    await r.send(upgrade());
+    r.feed.set(ORG, wire({ sequence: 10, issued_at: NOW - 150 }));
+    expect(await r.send(upgrade())).toEqual({ outcome: "refused", code: "record_stale" });
+  });
+  it.each([
+    ["a forged record", wire({ sequence: 9 }, stranger.privateKey)],
+    ["another audience", wire({ sequence: 9, audience: "console" })],
+    ["another organisation", wire({ sequence: 9, organisation_id: "org-0002" })],
+    ["another mode", wire({ sequence: 9, mode: "test" })],
+    ["another product", wire({ sequence: 9, product: "other-product" })],
+  ])("%s does not raise it", async (_n, w) => {
+    const r = rig();
+    r.feed.set(ORG, w);
+    await r.send(upgrade());
+    r.feed.set(ORG, wire(older));
+    expect(await r.send(upgrade())).toEqual({ outcome: "accepted" });
   });
 });
 

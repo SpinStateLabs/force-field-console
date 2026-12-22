@@ -76,7 +76,7 @@ function useNonce(db: DatabaseSync, c: Claims, nowS: number, maxLifetimeS: numbe
 function checkFieldsAndBinding(db: DatabaseSync, job: Job): void {
   const forUser = job.type === "set-customer-key";
   if ((job.type === "provision") !== (job.estate_id === null) || forUser !== (job.user_id !== null) ||
-      (forUser && !job.payload) || (!forUser && job.proof !== undefined)) throw new Refuse("job_fields_invalid");
+      (forUser ? !job.payload : job.payload !== undefined || job.proof !== undefined)) throw new Refuse("job_fields_invalid");
   if (job.estate_id === null) return;
   let owner: string | undefined;
   try { owner = loadEstate(db, job.estate_id)?.organisation_id; } catch { owner = undefined; }
@@ -100,7 +100,22 @@ const BY_C1: Record<string, RefusalCode> = {
   issue_time_older: "record_stale",
 };
 
-/** Check 7. Pull, verify (C1), remember the newest record seen, and require a paid one. */
+/** Raise the stored sequence to an authentic record's, with its audit row; never lower it, nor the issue time. A
+ *  record issued in the future raises the sequence only, so it cannot set an issue-time floor nothing can reach. */
+function remember(db: DatabaseSync, organisationId: string, audience: string, record: Checked,
+                  held: StoredRecord | null, latestIssueS: number, nowS: number): void {
+  const { sequence, issued_at, status } = record.body;
+  if (held && sequence <= held.sequence) return;
+  const floor = Math.max(held?.issued_at ?? 0, issued_at > latestIssueS ? 0 : issued_at);
+  inTx(db, () => {
+    db.prepare("INSERT OR REPLACE INTO intake_records (organisation_id, audience, sequence, issued_at, body_sha256) VALUES (?, ?, ?, ?, ?)")
+      .run(organisationId, audience, sequence, floor, record.bodySha256);
+    appendAudit(db, "entitlement_seen", { organisation_id: organisationId, sequence, status,
+      body_sha256: record.bodySha256 }, new Date(nowS * 1000));
+  });
+}
+
+/** Check 7. Pull, verify (C1), remember the newest authentic record seen, and require a paid one. */
 async function paidRecord(deps: IntakeDeps, job: Job, nowS: number): Promise<Checked> {
   const { audience, pins } = deps.config;
   if (audience === null) throw new Refuse("audience_unset");
@@ -112,6 +127,8 @@ async function paidRecord(deps: IntakeDeps, job: Job, nowS: number): Promise<Che
     .get(job.organisation_id, audience);
   const store: StoredRecord | null = row ? { sequence: Number(row.sequence), issued_at: Number(row.issued_at),
     body_sha256: String(row.body_sha256), restored: false } : null;
+  const seen = (r: Checked) =>
+    remember(deps.db, job.organisation_id, audience, r, store, nowS + pins.skewS, nowS);
   let record: Checked;
   try {
     record = verifyRecord(wire, {
@@ -123,19 +140,17 @@ async function paidRecord(deps: IntakeDeps, job: Job, nowS: number): Promise<Che
     if (!(err instanceof RecordError)) throw new Refuse("record_unverifiable");
     // The same record pulled again (same sequence, same body, re-verified just now) is the record in force.
     if (err.code === "equal_sequence" && err.verified) record = err.verified;
-    // A trialing or past_due record issued as a grant: not paid here (GR1).
-    else if (err.code === "grant_rule" && (err.status === "trialing" || err.status === "past_due")) throw new Refuse("record_unpaid", err.code);
-    else throw new Refuse(BY_C1[err.code] ?? "record_unverifiable", err.code);
+    else {
+      // Recorded BEFORE the refusal, so an older granting record cannot come back (ADR-0161 E11). One exception: a
+      // granting record with an older issue time, which a second pull would otherwise accept as the one held.
+      if (err.authentic && !(err.code === "issue_time_older" && err.authentic.grants)) seen(err.authentic);
+      // A trialing or past_due record issued as a grant: not paid here (GR1).
+      if (err.code === "grant_rule" && (err.status === "trialing" || err.status === "past_due")) throw new Refuse("record_unpaid", err.code);
+      throw new Refuse(BY_C1[err.code] ?? "record_unverifiable", err.code);
+    }
   }
-  // Remember it BEFORE the paid decision, so a removing record also blocks an older granting one (ADR-0161 E11).
-  if (!store || record.body.sequence > store.sequence) {
-    inTx(deps.db, () => {
-      deps.db.prepare("INSERT OR REPLACE INTO intake_records (organisation_id, audience, sequence, issued_at, body_sha256) VALUES (?, ?, ?, ?, ?)")
-        .run(job.organisation_id, audience, record.body.sequence, record.body.issued_at, record.bodySha256);
-      appendAudit(deps.db, "entitlement_seen", { organisation_id: job.organisation_id, sequence: record.body.sequence,
-        status: record.body.status, body_sha256: record.bodySha256 }, new Date(nowS * 1000));
-    });
-  }
+  // Also before the paid decision, so a removing record blocks an older granting one.
+  seen(record);
   if (!record.grants) throw new Refuse("record_unpaid");
   return record;
 }

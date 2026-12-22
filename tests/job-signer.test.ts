@@ -51,6 +51,11 @@ describe("Console job signer", () => {
     ["set-customer-key without proof", { type: "set-customer-key", userId: "usr-1", payload: "c" }],
     ["set-customer-key without payload", { type: "set-customer-key", userId: "usr-1", proof: "p" }],
     ["a bad organisation id", { organisationId: "acme" }],
+    ["a payload on provision", { type: "provision", estateId: null, payload: "x" }],
+    ["a payload on status", { type: "status", payload: "x" }], ["an empty payload on upgrade", { payload: "" }],
+    ["a payload on resume", { type: "resume", payload: "x" }],
+    ...["usr-", "u-1", "usr-A", "usr-a:b", "usr-a-", `usr-${"a".repeat(125)}`].map((userId): [string, Partial<JobRequest>] =>
+      [`user_id ${userId.slice(0, 12)}`, { type: "set-customer-key", userId, payload: "c", proof: "p" }]),
   ])("refuses %s", (_n, over) => {
     expect(() => sign({ ...base, ...over } as JobRequest)).toThrow(JobSignRefused);
   });

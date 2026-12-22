@@ -50,7 +50,10 @@ export function signJob(req: JobRequest, signer: JobSigner, nowS: number): strin
   const userId = req.userId ?? null;
   if ((req.type === "provision") !== (req.estateId === null)) refuse("estate_id is null exactly for provision");
   if (forUser !== (userId !== null)) refuse("user_id is set exactly for set-customer-key");
-  if (forUser ? !req.payload || !req.proof : req.proof !== undefined) refuse("set-customer-key, and only it, carries a proof and needs a payload");
+  if (userId !== null && !(userId.length <= 128 && /^usr-[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(userId))) refuse("bad user id");
+  if (forUser ? !req.payload || !req.proof : req.payload !== undefined || req.proof !== undefined) {
+    refuse("set-customer-key, and only it, carries a payload and a proof");
+  }
   if (!Number.isSafeInteger(req.lifetimeS) || req.lifetimeS <= 0 || req.lifetimeS > signer.maxLifetimeS) refuse("bad lifetime");
   const claims = {
     job_id: randomUUID(), type: req.type, aud: "ff-estate-worker", organisation_id: req.organisationId, user_id: userId,

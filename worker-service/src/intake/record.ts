@@ -58,6 +58,9 @@ export interface VerifyContext {
 export interface VerifiedRecord { body: RecordBody; bodySha256: string; grants: boolean }
 
 export class RecordError extends Error {
+  /** Set on every refusal that follows the signature, audience, organisation, mode and product checks: the body is
+   *  authentic and this consumer's, so its sequence counts even though the record is refused (ADR-0161 E11). */
+  authentic?: VerifiedRecord;
   /** `verified` is set only for `equal_sequence`: every earlier check passed and the body is the one already held. */
   constructor(readonly code: string, readonly status?: string, readonly verified?: VerifiedRecord) { super(code); }
 }
@@ -165,6 +168,19 @@ export function verifyRecord(wire: Uint8Array, ctx: VerifyContext): VerifiedReco
   const grants = body.status === "active" || body.status === "comp" ||
     (body.status === "trialing" && policy.trialProducts.has(body.product)) ||
     (body.status === "past_due" && policy.standalone);
+  const verified = { body, bodySha256: createHash("sha256").update(canonical(body)).digest("hex"), grants };
+  try {
+    checkGrantAndReplay(verified, ctx);
+  } catch (err) {
+    if (err instanceof RecordError) err.authentic = verified;
+    throw err;
+  }
+  return verified;
+}
+
+/** The checks of C1 section 3 that run on an authentic record: grant rule, times, then replay. */
+function checkGrantAndReplay(verified: VerifiedRecord, ctx: VerifyContext): void {
+  const { body, grants } = verified;
   const expires = body.expires_at;
   if (grants ? expires === null || expires <= body.issued_at : expires !== null) throw new RecordError("grant_rule", body.status);
   if (body.issued_at > ctx.nowS + ctx.skewS) refuse("issued_in_future");
@@ -173,7 +189,6 @@ export function verifyRecord(wire: Uint8Array, ctx: VerifyContext): VerifiedReco
     if (body.term.end !== null && (expires as number) > body.term.end) refuse("expires_after_term");
     if (ctx.nowS >= (expires as number)) refuse("expired");
   }
-  const verified = { body, bodySha256: createHash("sha256").update(canonical(body)).digest("hex"), grants };
   const held = ctx.store;
   if (held) {
     if (held.restored && !ctx.freshPull) refuse("store_restored");
@@ -184,5 +199,4 @@ export function verifyRecord(wire: Uint8Array, ctx: VerifyContext): VerifiedReco
     }
     if (body.issued_at < held.issued_at) refuse("issue_time_older");
   }
-  return verified;
 }
