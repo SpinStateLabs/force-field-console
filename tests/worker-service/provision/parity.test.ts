@@ -32,7 +32,7 @@ describe("parity with the Console source", () => {
     }
   });
 
-  const ENV = { FLY_API_TOKEN: "t", FLY_ORG_SLUG: "o", FLY_ESTATE_IMAGE: "i", ESTATE_SECRET_MASTER: "m-0123456789" };
+  const ENV = { FLY_API_TOKEN: "t", FLY_ORG_SLUG: "o", FLY_ESTATE_IMAGE: "i", ESTATE_SECRET_MASTER: "m" };
   afterEach(() => { for (const k of Object.keys(ENV)) delete process.env[k]; });
 
   it("the same Fly calls in the same order for one provision", async () => {
