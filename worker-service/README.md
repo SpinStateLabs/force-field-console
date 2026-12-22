@@ -1,7 +1,7 @@
 # ff-estate-worker (C-W4-17, slices 1 and 2a: files only)
 
 The worker that will own the customer-estate records of truth (ADR-0165 D3-D6). This slice is the skeleton only:
-no job intake, no Fly call, no business logic (the job intake modules of C-W4-51, below, are not wired into it). It has no runtime dependencies: the store uses Node's built-in
+no job intake, no Fly call, no business logic (the modules of C-W4-51 and C-W4-52, below, are not wired into it). It has no runtime dependencies: the store uses Node's built-in
 `node:sqlite`, which is experimental in Node 22. The worker runs only on the pinned Node version (`NODE_PIN` in
 `src/db.ts`, `engines` in `package.json`) and refuses to start if `node:sqlite` or a function it calls is missing.
 The image must pin the same version. Alternative, to be re-decided before the live rehearsal: `better-sqlite3`.
@@ -17,6 +17,7 @@ The image must pin the same version. Alternative, to be re-decided before the li
 | `src/clock.ts` | lease clock from `/proc/uptime` (counts kernel suspend: general knowledge, MEDIUM, C-W4-16 (n) checks it); injectable; no wall clock, no cross-machine comparison | D5d "Clocks" |
 | `src/lease.ts` | lease manager over a `Receiver` interface and the backup target's epoch fence: counts min(`WORKER_LEASE_S`, `lease_granted_s`) from the send time; `epochs/<epoch+1>` check before each renewal; `guardAct`, `guardDestructive`; stop and alert on a superseded epoch; start refusal when behind; restore only by an explicit job; re-seed from the backup store | D5d; failures (d)-(f), (h), (i), (l), (m) |
 | `src/intake/` | job intake modules (C-W4-51, section below); default off, not wired into `main.ts` | D4a, section 5 item 1 |
+| `src/provision/` | the moved 13-step provisioning machine (C-W4-52, section below); default off, not wired into `main.ts` | D4a, D5a, D5d |
 | `src/main.ts` | process skeleton (the lease manager is not wired into it yet: no receiver to talk to until slice 2b) | - |
 | `fly.toml` | no service block, one volume, the health check under `[checks]` | D4a, D5d "Suspend" |
 
@@ -111,10 +112,98 @@ start.
   Console; the `FF-Worker-Request` header (C5 section 3).
 - Real key generation and distribution of the public key set; pins files.
 - The D4b proof verifier and the fresh membership resolve, so `set-customer-key` is refused.
-- The machine behind the seam (C-W4-52), the loop that calls `pollOnce`, and its wiring into `main.ts`.
+- The loop that calls `pollOnce` and its wiring into `main.ts` (the machine behind the seam: C-W4-52, below).
 - The C1 vectors are not vendored here: `tests/worker-service/intake/record-vectors.test.ts` pins the `vector_version` 5
   `index.json` and is skipped unless the files are in `worker-service/contracts/c1-vectors/` or `FF_C1_VECTORS_DIR`
   names them. No vector names a worker audience yet, so the item's gate stays open.
+
+## C-W4-52: the provisioning machine (built on fakes; default off)
+
+The Console's 13-step machine (`src/lib/estates.ts`, `src/lib/worker.ts`, the machine config of `src/lib/fly.ts`) now
+also exists in `src/provision/`, on the worker store (schema version 4, additive). The steps are unchanged. The
+Console's copy is neither changed nor deleted (C-W4-21); `tests/worker-service/provision/parity.test.ts` fails when the
+step list, limits, self-agents, in-machine scripts, machine config or the order of Fly calls drift apart.
+
+It runs only behind the intake seam (C5 section 4): `provisioningSeam(deps)` is a `JobSeam`. `deps.enabled` must be
+exactly true, which follows `WORKER_PROVISIONING` being exactly `on`. Off, a handed-over job is refused
+(`provisioning_off`) and nothing is written or called. `resume(deps)` carries unfinished estates on from their
+persisted step (after a restart, and on each tick). Nothing calls either from `main.ts`.
+
+| # | Step | Source (`src/lib/estates.ts`) | Worker (`src/provision/machine.ts`) | Outside calls |
+|---|---|---|---|---|
+| 1 | `create_app` | :601 | :170 | create app on its own network |
+| 2 | `allocate_ips` | :606 | :176 | list, allocate shared v4 and v6 |
+| 3 | `create_volume` | :616 | :186 | list, create `ff_data` 1 GB |
+| 4 | `set_base_secrets` | :625 | :195 | set `FIELD_SHARED_SECRET` |
+| 5 | `create_machine` | :630 | :200 | list, create (boot posture) |
+| 6 | `wait_boot` | :645 | :220 | three health GETs |
+| 7 | `bootstrap` | :662 | :230 | exec |
+| 8 | `provision_sentinel` | :676 | :243 | exec, set secret |
+| 9 | `provision_gateway` | :677 | :244 | exec, set secret |
+| 10 | `provision_crosswalk` | :678 | :245 | exec, set secret |
+| 11 | `arm` | :692 | :256 | update machine |
+| 12 | `wait_armed` | :698 | :262 | three health GETs |
+| 13 | `done` | :575 | :122 | none |
+
+- **Persisted and resumable:** one `provision_estates` row per estate, saved around every step. The 25 s step lease,
+  6 attempts, 90 polls, three automatic retries (1 h, 2 h, 4 h) and 12 min loop budget are the source's. A save from a
+  stale copy is refused. The automatic retry runs only when `paid(organisation)` answers true; without that port there
+  is none.
+- **Writer lease (D5d; ADR-0170 row 22):** checked before every Fly call, health request and projection post. A lost
+  lease is not an attempt.
+- **App and machine:** each app is created on a private network named as the app, and the step fails
+  (`network_mismatch`) if the app is on another. Machine metadata is exactly `ff-portal=estate`,
+  `profile=<sandbox|individual>`, `org=<organisation id>`. An existing machine without those tags is not adopted.
+- **One estate per organisation.** The app name keeps the source derivation, over the organisation id (host naming:
+  C-W4-19). The lifetime record (C-W4-53) is created as `provisioning` and set `running` at ready; a Sandbox gets
+  `expires_at` = `ready_at` + 30 days; a stop recorded while provisioning is applied then (T3 row 2b).
+  `purchase_key` is `org:<id>`, a stand-in: no purchase key reaches the worker (C-W4-18).
+
+### Jobs and refusals
+
+`provision` and `status` only. Refused, before any Fly call, with `job_type_not_built` (`set-customer-key`, `upgrade`,
+`resume`), `record_missing`, `record_mismatch`, `fly_unconfigured`, `profile_unset`, `profile_not_enabled` (`team`,
+`enterprise`: C-W4-56), `profile_unknown`, `grantor_unset`, `estate_exists`, `lease_lost`, `estate_unknown`,
+`estate_not_bound`. Intake records a refused hand-off as `job_handoff_failed`; the code is in the job's own row.
+
+### Status projection
+
+`ProjectionPort.post({epoch, seq, estate})`, after each step that changed something and for each `status` job. `epoch`
+and `seq` are the D5d pair of C5 section 3; each post writes one audit row, so `seq` rises. `estate` holds
+`organisation_id`, `estate_id`, `profile`, `app`, `region`, `status`, `step`, `steps`, `attempts`, `error`, `url`,
+`fingerprints`, `public_keys`, `self_agents`, `posture`, `image`, `created_at`, `updated_at`, `ready_at`, `log` (last
+20). C5 names no field list: these are the Console's `publicEstate` fields that the worker holds. Left out because the
+worker does not hold or check them: `grantor`, `roster`, `worker_active`, `health`, `anthropic_key_set_at`,
+`upgrade_failed_image`, `suspended_at`, `suspend_pending`, `resume_pending`. A failed post is an alert and does not
+stop provisioning. The projection is never authority.
+
+### Trace and audit
+
+Each job handed over gets one `provision_job` audit row (ids, outcome, code, number of calls, cost) and a trace
+(`jobTrace`): inputs (ids; record sequence, status, product, plan), every call (name, app and ids, secret names; no
+values, arguments, output or error text), cost and outcome. Cost is always `not computable`: no exact figure has a
+source here. Calls of a later automatic retry are added to the trace of the job that created the estate. State changes
+and projection posts have their own audit rows.
+
+### Open values and ports (each fails closed)
+
+| Value | From | Unset means |
+|---|---|---|
+| on/off | `WORKER_PROVISIONING` | off |
+| Fly organisation, estate image | `WORKER_FLY_ORG_SLUG`, `WORKER_FLY_ESTATE_IMAGE` | `fly_unconfigured` |
+| region, memory | `WORKER_FLY_REGION`, `WORKER_FLY_ESTATE_MEMORY_MB` | the source defaults `yyz`, 2048 |
+| profile and grantor of a new estate | `EstateInputsPort`: neither the job (C5 section 1) nor the record (C1) carries them | `profile_unset` |
+| estate shared secret | `SecretPort` (C-W4-20 gives each estate a sealed random one) | required port |
+
+### Not built
+
+- The live Fly adapter (and its token), the health fetch wiring, and any adapter for the ports above.
+- The Console's projection receiver and reader, and the `FF-Worker-Request` signing.
+- Removing an estate: there is no destroy job type and none of the 13 steps removes anything. Destruction is the
+  worker's own scheduled act (ADR-0170; C-W4-38).
+- Retry by an operator, image upgrade, token renewal, health checks, suspend and resume, key placement, roster edits.
+- Deletion of the Console's copy (C-W4-21).
+- The item's gate: one end-to-end provision in the customer organisation.
 
 ## Owed (not in this slice)
 

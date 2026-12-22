@@ -37,9 +37,9 @@ describe("lifetime persistence and reconcileOnce (C-W4-53 slice 2)", () => {
     const p = join(t.dir, "old.sqlite");
     const o = openStore(p); o.exec("DROP TABLE estate_lifetime; UPDATE meta SET v='1' WHERE k='schema_version'"); o.close();
     const u = openStore(p);
-    expect(u.prepare("SELECT v FROM meta WHERE k='schema_version'").get()?.v).toBe("3");
+    expect(u.prepare("SELECT v FROM meta WHERE k='schema_version'").get()?.v).toBe("4");
     expect(estateIds(u)).toEqual([]);
-    u.exec("UPDATE meta SET v='4' WHERE k='schema_version'"); u.close();
+    u.exec("UPDATE meta SET v='5' WHERE k='schema_version'"); u.close();
     expect(() => openStore(p)).toThrow(/refusing/);
   });
 
