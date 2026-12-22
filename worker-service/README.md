@@ -1,7 +1,7 @@
 # ff-estate-worker (C-W4-17, slices 1 and 2a: files only)
 
 The worker that will own the customer-estate records of truth (ADR-0165 D3-D6). This slice is the skeleton only:
-no job intake, no Fly call, no business logic. It has no runtime dependencies: the store uses Node's built-in
+no job intake, no Fly call, no business logic (the job intake modules of C-W4-51, below, are not wired into it). It has no runtime dependencies: the store uses Node's built-in
 `node:sqlite`, which is experimental in Node 22. The worker runs only on the pinned Node version (`NODE_PIN` in
 `src/db.ts`, `engines` in `package.json`) and refuses to start if `node:sqlite` or a function it calls is missing.
 The image must pin the same version. Alternative, to be re-decided before the live rehearsal: `better-sqlite3`.
@@ -16,6 +16,7 @@ The image must pin the same version. Alternative, to be re-decided before the li
 | `src/constants.ts` | `WORKER_LEASE_S` read only from the protocol-constants file at `WORKER_PROTOCOL_CONSTANTS_PATH` (X2 open value, X3 refused if also in the environment or the file's `constants_version` is not the pinned `[fixture]` one); `DESTRUCTIVE_ACK_S` from the environment (X2); start check `DESTRUCTIVE_ACK_S < WORKER_LEASE_S` | D5d "Lease length" |
 | `src/clock.ts` | lease clock from `/proc/uptime` (counts kernel suspend: general knowledge, MEDIUM, C-W4-16 (n) checks it); injectable; no wall clock, no cross-machine comparison | D5d "Clocks" |
 | `src/lease.ts` | lease manager over a `Receiver` interface and the backup target's epoch fence: counts min(`WORKER_LEASE_S`, `lease_granted_s`) from the send time; `epochs/<epoch+1>` check before each renewal; `guardAct`, `guardDestructive`; stop and alert on a superseded epoch; start refusal when behind; restore only by an explicit job; re-seed from the backup store | D5d; failures (d)-(f), (h), (i), (l), (m) |
+| `src/intake/` | job intake modules (C-W4-51, section below); default off, not wired into `main.ts` | D4a, section 5 item 1 |
 | `src/main.ts` | process skeleton (the lease manager is not wired into it yet: no receiver to talk to until slice 2b) | - |
 | `fly.toml` | no service block, one volume, the health check under `[checks]` | D4a, D5d "Suspend" |
 
@@ -24,6 +25,88 @@ changed store gets a new (epoch, sequence) key. Cutting rows off the end of the 
 D5d receiver, which records the highest sequence it has accepted, is what detects it (receiver: slice 2b).
 
 Tests: `tests/worker-service/` (run by the repository's `npx vitest run`). `tests/worker-service/receiver-ref.ts` is an in-memory reference receiver for those tests only (D5d "Clocks", "Acts"); it is not the Console implementation and a test fails if anything under `src/` imports it.
+
+## C-W4-51: job intake (built on fakes; default off)
+
+The worker takes no inbound traffic. It takes the next job from a queue the Console writes, checks it, and hands only a
+job that passed every check to the C-W4-52 seam (`JobSeam.accept(job, record)`, C5 section 4). A job is a hint: nothing
+in it grants anything. Sources: ADR-0165 D4a, D4b and section 5 item 1; ADR-0161 E3, E11, GR1; contracts C1 and C5.
+
+- **Job types:** `provision`, `status`, `set-customer-key`, `upgrade`, `resume`. There is no `destroy` type and no route.
+  `handoff` and `gateway-credential` (D4a) are later items and are refused as unknown.
+- **Job:** compact JWS, header exactly `{alg: "EdDSA", typ, kid}`, claims exactly the C5 section 1 fields. Every segment
+  must be canonical unpadded base64url. Signed by the Console signer (`src/lib/job-signer.ts`; nothing calls it yet).
+- **On:** `pollOnce` does nothing unless `enabled` is true, which follows `WORKER_JOB_INTAKE` being exactly `on`
+  (`intakeEnabled`). It takes nothing without the lease and checks the lease again before the handoff.
+- **Order:** signature (known key, purpose `ff-estate-job`, current or next) → `aud` → time → nonce → type → fields and
+  estate binding (the worker's own `estate_lifetime` record) → proof (`set-customer-key`) → entitlement record
+  (`provision`, `upgrade`, `resume`).
+- **Nonce:** the nonce and `job_id` are persisted (schema version 3) once checks 1-3 pass, and kept until the job's
+  `exp` plus at least one maximum lifetime. A job refused by a later check has used its nonce: the Console signs a new one.
+- **Entitlement:** pulled per job through `FeedPort` as the worker's own audience and verified as C1 section 3. Only an
+  unexpired `active` or `comp` record pays. The newest sequence and issue time seen per organisation are persisted,
+  including for a record that does not pay, so an older granting record cannot come back.
+- **Audit:** a `job_received` row with the nonce, an `entitlement_seen` row with a new record, then `job_accepted`,
+  `job_refused` or `job_handoff_failed`. Rows carry ids, codes and digests only: never the payload, proof, nonce or
+  token. `set-customer-key` ciphertext is passed to the seam and not stored. A job is handed over at most once.
+
+### Refusal codes (C5 OPEN-2; the table in code is `src/intake/refusals.ts`)
+
+| Code | Check | When |
+|---|---|---|
+| `intake_unconfigured` | before | key set, `typ`, maximum lifetime or skew is unset or malformed |
+| `job_malformed` | before / 1 | not a canonical compact JWS, wrong header or `typ`, or claims that are not the closed set |
+| `job_unknown_key` | 1 | `kid` not in the public key set |
+| `job_wrong_purpose` | 1 | the key's purpose is not `ff-estate-job` |
+| `job_key_retired` | 1 | the key is neither current nor next |
+| `job_bad_signature` | 1 | signature does not verify |
+| `job_wrong_audience` | 2 | `aud` is not `ff-estate-worker` |
+| `job_lifetime_too_long` | 3 | `exp - iat` above the maximum |
+| `job_not_yet_valid` | 3 | `iat` after now plus the skew |
+| `job_expired` | 3 | now is at or after `exp` (no skew) |
+| `job_replayed` | 4 | the nonce or the `job_id` was used |
+| `job_unknown_type` | 5 | not one of the five types |
+| `job_fields_invalid` | 5 | `estate_id`, `user_id`, `payload` or `proof` does not fit the type |
+| `estate_not_bound` | 5 | the worker holds no such estate for this organisation |
+| `proof_missing` | 6 | `set-customer-key` without `proof` |
+| `proof_max_age_unset` | 6 | `JOB_PROOF_AUTH_MAX_AGE_S` unset (ADR-0165 section 5 item 7) |
+| `proof_unverifiable` | 6 | no proof verifier |
+| `proof_refused` | 6 | the verifier refused or failed |
+| `audience_unset` | 7 | the worker's audience is unset |
+| `entitlement_unconfigured` | 7 | pins unset, or for another audience |
+| `feed_unavailable` | 7 | the pull failed |
+| `record_absent` | 7 | no record |
+| `record_unverifiable` | 7 | any other C1 code (the code is in the audit row) |
+| `record_wrong_audience` | 7 | C1 `wrong_audience` |
+| `record_mismatch` | 7 | C1 `wrong_organisation`, `wrong_mode`, `wrong_product` |
+| `record_stale` | 7 | C1 `expired`, `lower_sequence`, `equal_sequence_different_body`, `issue_time_older` |
+| `record_unpaid` | 7 | the record does not grant (`trialing` and `past_due` never do) |
+| `lease_lost` | after | the lease lapsed during the checks |
+
+### Open values (each fails closed)
+
+| Value | Read from | Unset means |
+|---|---|---|
+| public key set (`kid`, `purpose`, `state`, `x`) | `WORKER_JOB_KEYS_PATH` | every job refused |
+| job `typ` (C5 OPEN-1) | `WORKER_JOB_TYP`; signer `FF_ESTATE_JOB_TYP` | every job refused; signer refuses |
+| `JOB_MAX_LIFETIME_S` | `WORKER_JOB_MAX_LIFETIME_S`; signer `FF_ESTATE_JOB_MAX_LIFETIME_S` | same |
+| `IAT_SKEW_S` | `WORKER_JOB_IAT_SKEW_S` (positive integer) | every job refused |
+| worker audience (C1 OPEN-2, C5 OPEN-4) | `WORKER_ENTITLEMENT_AUDIENCE` | every entitlement check refused |
+| entitlement pins (`audience`, `schema_version`, `mode`, `max_grant_window_s`, `skew_s`, `keys.active`, `keys.standby`, `products`) | `WORKER_ENTITLEMENT_PINS_PATH` | every entitlement check refused |
+| `JOB_PROOF_AUTH_MAX_AGE_S` | not read (a release constant) | `set-customer-key` refused |
+| signing key and `kid` | `FF_ESTATE_JOB_SIGNING_KEY` (base64 PKCS8), `FF_ESTATE_JOB_KID` | signer refuses |
+
+### Not built
+
+- The live entitlement feed join and the worker's pull credential (C-W4-31); tests use a stub feed.
+- The queue adapter and the Console route or store that writes it; job results and the status projection to the
+  Console; the `FF-Worker-Request` header (C5 section 3).
+- Real key generation and distribution of the public key set; pins files.
+- The D4b proof verifier and the fresh membership resolve, so `set-customer-key` is refused.
+- The machine behind the seam (C-W4-52), the loop that calls `pollOnce`, and its wiring into `main.ts`.
+- The C1 vectors are not vendored here: `tests/worker-service/intake/record-vectors.test.ts` pins the `vector_version` 5
+  `index.json` and is skipped unless the files are in `worker-service/contracts/c1-vectors/` or `FF_C1_VECTORS_DIR`
+  names them. No vector names a worker audience yet, so the item's gate stays open.
 
 ## Owed (not in this slice)
 
