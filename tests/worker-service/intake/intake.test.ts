@@ -224,6 +224,19 @@ describe("a verified record raises the stored sequence even when it is refused (
     r.feed.set(ORG, wire({ sequence: 10 }));
     expect(await r.send(upgrade())).toEqual({ outcome: "accepted" });
   });
+  it.each([["paying", {}], ["removing", { status: "canceled", expires_at: null }]])(
+    "a future-dated %s record raises the issue-time floor once it is taken as current", async (_n, over) => {
+      let now = NOW;
+      const r = rig({ nowS: () => now });
+      const send = () => r.send(jws(claims("upgrade", { iat: now - 10, exp: now + 50 })));
+      expect(await send()).toEqual({ outcome: "accepted" }); // sequence 5, issued NOW - 100
+      r.feed.set(ORG, wire({ sequence: 9, issued_at: NOW + 500, expires_at: NOW + 1400, ...over }));
+      expect((await send()).outcome).toBe("refused"); // issued in the future: stored, floor unchanged
+      now = NOW + 600;
+      await send(); // the same record, now current
+      r.feed.set(ORG, wire({ sequence: 10, issued_at: NOW + 100, expires_at: NOW + 1000 }));
+      expect(await send()).toEqual({ outcome: "refused", code: "record_stale" });
+    });
   it("an older-issued removing record does not lower the issue-time floor", async () => {
     const r = rig();
     await r.send(upgrade()); // sequence 5, issued NOW - 100
@@ -244,6 +257,18 @@ describe("a verified record raises the stored sequence even when it is refused (
     await r.send(upgrade());
     r.feed.set(ORG, wire(older));
     expect(await r.send(upgrade())).toEqual({ outcome: "accepted" });
+  });
+});
+
+describe("organisation_id grammar", () => {
+  it.each(["org-ABC:..", "org-A", "org-aB", "org-a.", "org-a-", "org-a_", "org-.a", "org-a:b", "org-", `org-${"a".repeat(125)}`])(
+    "%j is refused", async (organisation_id) => {
+      await refused("job_malformed", jws(claims("provision", { organisation_id })));
+    });
+  it.each(["org-a", "org-0001", "org-test0001", "org-a.b_c-d", `org-${"a".repeat(124)}`])("%j is accepted", async (organisation_id) => {
+    const r = rig();
+    r.feed.set(organisation_id, wire({ organisation_id }));
+    expect(await r.send(jws(claims("provision", { organisation_id })))).toEqual({ outcome: "accepted" });
   });
 });
 

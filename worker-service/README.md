@@ -35,8 +35,8 @@ in it grants anything. Sources: ADR-0165 D4a, D4b and section 5 item 1; ADR-0161
 - **Job types:** `provision`, `status`, `set-customer-key`, `upgrade`, `resume`. There is no `destroy` type and no route.
   `handoff` and `gateway-credential` (D4a) are later items and are refused as unknown.
 - **Job:** compact JWS, header exactly `{alg: "EdDSA", typ, kid}`, claims exactly the C5 section 1 fields. Every segment
-  must be canonical unpadded base64url. `payload` and `proof` are allowed on `set-customer-key` only; `user_id` follows
-  the handoff protocol's `usr-` grammar, at most 128 characters. Signed by the Console signer (`src/lib/job-signer.ts`; nothing calls it yet).
+  must be canonical unpadded base64url. `payload` and `proof` are allowed on `set-customer-key` only; `organisation_id`
+  and `user_id` follow the handoff protocol's `org-` and `usr-` grammar, at most 128 characters. Signed by the Console signer (`src/lib/job-signer.ts`; nothing calls it yet).
 - **On:** `pollOnce` does nothing unless `enabled` is true, which follows `WORKER_JOB_INTAKE` being exactly `on`
   (`intakeEnabled`). It takes nothing without the lease and checks the lease again before the handoff.
 - **Order:** signature (known key, purpose `ff-estate-job`, current or next) → `aud` → time → nonce → type → fields and
@@ -48,7 +48,7 @@ in it grants anything. Sources: ADR-0165 D4a, D4b and section 5 item 1; ADR-0161
   unexpired `active` or `comp` record pays. The newest sequence seen per organisation is persisted, with the newest
   issue time: once a record's signature, audience, organisation, mode and product check out, a higher sequence is
   stored even if the record is then refused (grant rule, times, unpaid), so an older granting record cannot come back.
-  Two limits: a record issued in the future raises the sequence but not the issue time, and a granting record refused
+  Two limits: a record issued in the future raises the sequence, and the issue time only when it is pulled again as current, and a granting record refused
   for an older issue time is not stored (a second pull would accept it as the one held).
 - **Audit:** a `job_received` row (`job_id`) in the same transaction as the nonce, an `entitlement_seen` row with a new record, then `job_accepted`,
   `job_refused` or `job_handoff_failed`. Rows carry ids, codes and digests only: never the payload, proof, nonce or

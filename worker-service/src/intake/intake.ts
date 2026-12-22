@@ -101,12 +101,15 @@ const BY_C1: Record<string, RefusalCode> = {
 };
 
 /** Raise the stored sequence to an authentic record's, with its audit row; never lower it, nor the issue time. A
- *  record issued in the future raises the sequence only, so it cannot set an issue-time floor nothing can reach. */
+ *  record issued in the future raises the sequence only, so it cannot set an issue-time floor nothing can reach; the
+ *  same record pulled once its issue time has arrived raises the floor then. */
 function remember(db: DatabaseSync, organisationId: string, audience: string, record: Checked,
                   held: StoredRecord | null, latestIssueS: number, nowS: number): void {
   const { sequence, issued_at, status } = record.body;
-  if (held && sequence <= held.sequence) return;
   const floor = Math.max(held?.issued_at ?? 0, issued_at > latestIssueS ? 0 : issued_at);
+  const raisesFloor = held !== null && sequence === held.sequence && record.bodySha256 === held.body_sha256 &&
+    floor > held.issued_at;
+  if (held && sequence <= held.sequence && !raisesFloor) return;
   inTx(db, () => {
     db.prepare("INSERT OR REPLACE INTO intake_records (organisation_id, audience, sequence, issued_at, body_sha256) VALUES (?, ?, ?, ?, ?)")
       .run(organisationId, audience, sequence, floor, record.bodySha256);

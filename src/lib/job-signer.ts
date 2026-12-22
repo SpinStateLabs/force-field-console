@@ -45,7 +45,8 @@ const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url")
 /** The signed job. A fresh job_id and nonce every time. */
 export function signJob(req: JobRequest, signer: JobSigner, nowS: number): string {
   if (!(JOB_TYPES as readonly string[]).includes(req.type)) refuse("unknown job type");
-  if (!/^org-[A-Za-z0-9._:-]{1,124}$/.test(req.organisationId)) refuse("bad organisation id");
+  const org = req.organisationId; // the grammar of the handoff protocol section 2, as the worker checks it
+  if (!(org.length <= 128 && /^org-[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(org))) refuse("bad organisation id");
   const forUser = req.type === "set-customer-key";
   const userId = req.userId ?? null;
   if ((req.type === "provision") !== (req.estateId === null)) refuse("estate_id is null exactly for provision");

@@ -51,6 +51,8 @@ describe("Console job signer", () => {
     ["set-customer-key without proof", { type: "set-customer-key", userId: "usr-1", payload: "c" }],
     ["set-customer-key without payload", { type: "set-customer-key", userId: "usr-1", proof: "p" }],
     ["a bad organisation id", { organisationId: "acme" }],
+    ...["org-ABC:..", "org-A", "org-aB", "org-a.", "org-a-", "org-a_", "org-.a", "org-a:b", "org-", `org-${"a".repeat(125)}`].map(
+      (organisationId): [string, Partial<JobRequest>] => [`organisation ${organisationId.slice(0, 14)}`, { organisationId }]),
     ["a payload on provision", { type: "provision", estateId: null, payload: "x" }],
     ["a payload on status", { type: "status", payload: "x" }], ["an empty payload on upgrade", { payload: "" }],
     ["a payload on resume", { type: "resume", payload: "x" }],
@@ -58,6 +60,10 @@ describe("Console job signer", () => {
       [`user_id ${userId.slice(0, 12)}`, { type: "set-customer-key", userId, payload: "c", proof: "p" }]),
   ])("refuses %s", (_n, over) => {
     expect(() => sign({ ...base, ...over } as JobRequest)).toThrow(JobSignRefused);
+  });
+
+  it.each(["org-a", "org-test0001", "org-a.b_c-d", `org-${"a".repeat(124)}`])("signs for %s", (organisationId) => {
+    expect(verify(sign({ ...base, organisationId })).ok).toBe(true);
   });
 
   it("carries the payload bytes unchanged", () => {

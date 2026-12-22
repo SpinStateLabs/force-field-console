@@ -30,8 +30,8 @@ export type Verified = { ok: true; claims: Claims } | { ok: false; code: Refusal
 
 const MAX_TOKEN_CHARS = 65_536;
 const ID = /^[A-Za-z0-9._-]{1,128}$/;
-const ORG = /^org-[A-Za-z0-9._:-]{1,124}$/;
 // The id grammar of the handoff protocol section 2, at most 128 characters (C5 section 1; contract C2 section 1).
+const ORG = /^org-[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/;
 const USER = /^usr-[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/;
 
 /** Bytes of one unpadded base64url segment, only if it is the one canonical spelling of those bytes. */
@@ -56,7 +56,7 @@ function claimsOf(o: Record<string, unknown>): Claims | null {
   const id = (v: unknown) => typeof v === "string" && ID.test(v);
   const optionalText = (k: string) => !Object.hasOwn(o, k) || typeof o[k] === "string";
   const ok = id(o.job_id) && id(o.nonce) && typeof o.type === "string" && typeof o.aud === "string" &&
-    typeof o.organisation_id === "string" && ORG.test(o.organisation_id) &&
+    id(o.organisation_id) && ORG.test(o.organisation_id as string) &&
     (o.user_id === null || (id(o.user_id) && USER.test(o.user_id as string))) && (o.estate_id === null || id(o.estate_id)) &&
     Number.isSafeInteger(o.iat) && Number.isSafeInteger(o.exp) && (o.exp as number) > (o.iat as number) &&
     optionalText("payload") && optionalText("proof");
