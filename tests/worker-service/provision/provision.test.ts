@@ -513,7 +513,8 @@ describe("a stop owed at ready (T3 row 2b) takes the lifetime stop", () => {
       // Reads after the wait are the read-back: it agrees once, then the machine is up again.
       if (m === "waitMachine") reads = 0;
       if (m === "listMachines" && reads !== null && ++reads === 2) s.machine().state = "started"; }; }],
-    ["the machine cannot be read", (s: any) => { s.t.w.fly.listMachines = async () => []; }],
+    // The wait is answered "stopped", so only the unreadable machine can refuse.
+    ["the machine is not listed", (s: any) => { s.t.w.fly.listMachines = async () => []; s.t.w.fly.waitMachine = async () => true; }],
     ["a stop effect fails", (s: any) => { s.t.w.onStopEffect = (n: string) => { if (n === "gatewayAnswer") throw new Error("down"); }; }],
   ])("not recorded as done when %s", async (_n, break_) => {
     const s = await owed();
