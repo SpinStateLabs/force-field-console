@@ -8,6 +8,7 @@ import {
   type Signer,
 } from "./elig-helpers";
 import { EligibilityError, checkWorkerDeployPolicy } from "../../worker-service/src/eligibility";
+import { GENESIS, rowHash } from "../../worker-service/src/audit";
 
 let t: ReturnType<typeof tempDir>;
 let vol: Volume;
@@ -368,6 +369,20 @@ describe("ADR-0182 D2 pin (A8): (key epoch, seq), floor, withdrawn set", () => {
     expect(await openCode(start.gate)).toBe("elig-pin-audit-unreadable");
   });
 
+  it("elig-pin-audit-unreadable: a malformed elig_withdrawn_seen body under an intact hash chain refuses start", async () => {
+    await opened([index(payload({ withdrawn_digests: [d(9)] }), [k1])]);
+    vol.db.exec("DROP TRIGGER audit_log_no_update");
+    vol.db.prepare("UPDATE audit_log SET body = '{\"digests\":[\"not-a-digest\"]}' WHERE kind = 'elig_withdrawn_seen'").run();
+    let prev = GENESIS; // re-chain every row so only the body is wrong
+    for (const r of vol.db.prepare("SELECT seq, at, kind, body FROM audit_log ORDER BY seq").all()) {
+      const h = rowHash(prev, Number(r.seq), String(r.at), String(r.kind), String(r.body));
+      vol.db.prepare("UPDATE audit_log SET prev_hash = ?, hash = ? WHERE seq = ?").run(prev, h, Number(r.seq));
+      prev = h;
+    }
+    const start = gateOn(vol, [k1], { source: new MemSource([index(payload({ withdrawn_digests: [d(9)] }), [k1])]) });
+    expect(await openCode(start.gate)).toBe("elig-pin-audit-unreadable");
+  });
+
   it("elig-pin-audit-unreadable: a broken hash chain refuses start even when every row body still parses", async () => {
     await opened([index(payload({ seq: 5 }), [k1])]);
     vol.db.exec("DROP TRIGGER audit_log_no_update");
@@ -662,6 +677,12 @@ describe("gate lifecycle", () => {
     expect(dec).toMatchObject({ ok: false, code: "elig-internal-error" });
     expect(auditRows("elig_decision").at(-1)).toMatchObject({ code: "elig-internal-error" });
     expect(await r.gate.selectTarget("e1")).toMatchObject({ ok: false, code: "elig-internal-error" });
+  });
+
+  it("a pass whose audit row cannot be written is refused", async () => {
+    const { gate } = await opened([index(payload(), [k1])]);
+    vol.db.exec("CREATE TRIGGER no_decision BEFORE INSERT ON audit_log WHEN NEW.kind = 'elig_decision' BEGIN SELECT RAISE(ABORT, 'audit down'); END;");
+    expect(await gate.decide(prov())).toMatchObject({ ok: false, code: "elig-internal-error" });
   });
 
   it("issued_at and expires must be UTC times written with Z; anything else refuses the index", async () => {
