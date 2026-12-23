@@ -111,8 +111,9 @@ export function flyLifetimePorts(deps: FlyPortsDeps): (estate: EstateRecord) => 
 
     return {
       stopMachine: async () => {
-        const { app, id, fly } = target();
-        await quiesce(fly, app, id, deps.sleep);
+        const t = target();
+        await read(t); // as the start side: never write to a machine that is not this estate's (volume, tags)
+        await quiesce(t.fly, t.app, t.id, deps.sleep);
       },
 
       // `normal` puts back the public services with proxy autostart OFF, as the Console leaves a resumed estate

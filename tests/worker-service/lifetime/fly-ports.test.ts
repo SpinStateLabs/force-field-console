@@ -261,6 +261,22 @@ describe("resume", () => {
     expect(r.machine().state).toBe("stopped");
   });
 
+  it.each([
+    ["tagged for another organisation", (m: any) => { m.config.metadata.org = "org-9"; }],
+    ["tagged for another profile", (m: any) => { m.config.metadata.profile = "enterprise"; }],
+    ["not an estate machine", (m: any) => { delete m.config.metadata["ff-portal"]; }],
+    ["mounting another volume", (m: any) => { m.config.mounts[0].volume = "vol_other"; }],
+  ])("a stop of a machine %s is refused: no write, no stop, still running", async (_name, change) => {
+    const r = await rig();
+    change(r.machine());
+    const before = structuredClone(r.machine());
+    r.record("unpaid");
+    expect(await r.sweep()).toBe("not_applied");
+    expect(r.w.fly.names().filter((n) => n !== "listMachines")).toEqual([]);
+    expect(r.machine()).toEqual(before);
+    expect(r.life().state).toBe("running");
+  });
+
   it.each([["organisation_id", "org-9"], ["machine_id", null]])("a provisioning row with %s = %s gets no Fly call", async (k, v) => {
     const r = await rig();
     const l = loadProvisioning(r.t.r.db, EST)!;
