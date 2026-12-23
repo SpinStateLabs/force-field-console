@@ -131,6 +131,13 @@ describe("ADR-0166 D6 worker tests", () => {
     expect(r.gate.pinned()).toMatchObject({ floor: 2, seq: 1 });
   });
 
+  it("elig-state-not-eligible: an entry that is canary or held is refused", async () => {
+    const p = payload({ entries: [entry(), entry({ digest: d(2), release_seq: 2, state: "canary" }), entry({ digest: d(3), release_seq: 3, state: "held" })] });
+    const { gate } = await opened([index(p, [k1])]);
+    expect((await gate.decide(prov(d(2)))).code).toBe("elig-state-not-eligible");
+    expect((await gate.decide(prov(d(3)))).code).toBe("elig-state-not-eligible");
+  });
+
   it("elig-withdrawn: an entry whose state is withdrawn is refused", async () => {
     const { gate } = await opened([index(payload({ entries: [entry(), entry({ digest: d(2), release_seq: 2, state: "withdrawn", withdrawn_ref: "w1" })] }), [k1])]);
     expect((await gate.decide(prov(d(2)))).code).toBe("elig-withdrawn");
@@ -216,6 +223,8 @@ describe("ADR-0182 D4 trust policy", () => {
       policy([k1], { reattest_c0: undefined }),
       policy([k1], { reattest_c0: 7 }),
       policy([k1], { revoked_key_ids: ["k1"] }), // a revoked key-id is never active or signing_key_id
+      policy([k2], { signing_key_id: "k1" }, [k1]),
+      policy([k1, k2], { signing_key_id: "k9" }),
       policy([k1], { surprise: true }),
     ];
     for (const p of bad) {
@@ -344,6 +353,14 @@ describe("ADR-0182 D2 pin (A8): (key epoch, seq), floor, withdrawn set", () => {
     const restore = gateOn(vol, [k1], { source: new MemSource([index(payload({ seq: 5 }), [k1])]) });
     expect(await openCode(restore.gate)).toBe("elig-pin-audit-unreadable");
     expect(() => readFileSync(vol.pinPath)).toThrow();
+  });
+
+  it("elig-pin-audit-unreadable: a broken hash chain refuses start even when every row body still parses", async () => {
+    await opened([index(payload({ seq: 5 }), [k1])]);
+    vol.db.exec("DROP TRIGGER audit_log_no_update");
+    vol.db.prepare("UPDATE audit_log SET at = '2000-01-01T00:00:00.000Z' WHERE kind = 'elig_pin'").run();
+    const start = gateOn(vol, [k1], { source: new MemSource([index(payload({ seq: 5 }), [k1])]) });
+    expect(await openCode(start.gate)).toBe("elig-pin-audit-unreadable");
   });
 
   describe("elig-floor-lost: a lost pin is restored from the store only at or above the audit maximum, with an alert", () => {

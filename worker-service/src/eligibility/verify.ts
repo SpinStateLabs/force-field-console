@@ -57,9 +57,9 @@ export function verifyIndex(bytes: Uint8Array, policy: TrustPolicy): Result<Veri
   for (const s of sigs) {
     if (!isObject(s)) return refuse("elig-malformed", "a signature is not an object");
     for (const k of Object.keys(s)) if (!SIG_FIELDS.includes(k)) return refuse("elig-unknown-field", `signature field ${k}`);
-    if (typeof s.keyid !== "string" || s.keyid.length === 0) return refuse("elig-key-unknown", "a signature has no key-id");
-    const key = policy.keys.get(s.keyid);
-    if (!key) return refuse("elig-key-unknown", `key-id ${s.keyid} is not in the policy`);
+    // `keyid` selects one policy key; an absent or unknown key-id matches none, and no other key is tried.
+    const key = typeof s.keyid === "string" ? policy.keys.get(s.keyid) : undefined;
+    if (!key || typeof s.keyid !== "string") return refuse("elig-key-unknown", "a signature's key-id is absent or not in the policy");
     if (key.revoked) return refuse("elig-key-revoked", `key-id ${s.keyid} is revoked`);
     if (seen.has(s.keyid) || seenKeys.has(key.raw)) return refuse("elig-threshold", "signatures are not from distinct keys");
     seen.add(s.keyid);
