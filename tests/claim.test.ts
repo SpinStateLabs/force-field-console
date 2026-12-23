@@ -4,7 +4,7 @@ import { freshStore, csrfHeaders } from "./helpers";
 import { createUser, getUserById, type User } from "../src/lib/users";
 import { issueKey, revokeKey, lookupKey } from "../src/lib/keys";
 import { issueSession, sessionCookie, checkSession, csrfFor, revokeAllSessions, sessionKey } from "../src/lib/session";
-import { OutboxRevocationFeed, processLapsedClaim, completeClaim, resumeClaim, checkProof, proofKeyHash, getClaim, seatFor, claimKey, identityKey, type RevocationFeed } from "../src/lib/claim";
+import { OutboxRevocationFeed, processLapsedClaim, completeClaim, resumeClaim, checkProof, proofKeyHash, getClaim, seatFor, claimKey, identityKey, type RevocationFeed, type ClaimMarker } from "../src/lib/claim";
 import { claimPendingTtlS, subjectHash } from "../src/lib/claimstate";
 import { queueEstate } from "../src/lib/estates";
 import { withUserLock } from "../src/lib/locks";
@@ -255,7 +255,7 @@ describe("claim (I3 (b))", () => {
 
   const lapse = async (userId: string) => {
     const store = await portalStore();
-    const m = (await getClaim(userId))!;
+    const m = (await getClaim(userId)) as ClaimMarker;
     await store.setJSON(claimKey(userId), { ...m, expires_at: new Date(Date.now() - 1000).toISOString() });
     return m;
   };

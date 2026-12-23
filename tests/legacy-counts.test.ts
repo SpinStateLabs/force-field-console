@@ -27,8 +27,8 @@ describe("legacy counts (machine count before the change)", () => {
     const d = await createUser("d@example.test", "correct horse battery"); // claimed
     const store = await portalStore();
     await store.setJSON("released_estates/" + d.id + "/2026-01-01T00-00-00Z", { user_id: d.id }); // a released estate: its secret may outlive the record
-    await store.setJSON("claims/" + d.id, { status: "done" });
-    await store.setJSON("claims/" + a.id, { status: "pending" });
+    await store.setJSON("claims/" + d.id, { status: "done", subject_hash: "a".repeat(64) });
+    await store.setJSON("claims/" + a.id, { status: "pending", subject_hash: "b".repeat(64) });
 
     const writes: string[] = [];
     const readOnly = {
@@ -46,6 +46,7 @@ describe("legacy counts (machine count before the change)", () => {
       paid_without_live_key: 1,
       claimed_accounts: 1,
       pending_claims: 1,
+      unreadable_claims: 0,
     });
     expect(writes).toEqual([]);
     const text = JSON.stringify(counts);

@@ -171,6 +171,13 @@ netlify dev
   drop, operator reset); `pendingClaimOf` reads it, checks it against the marker, and on a missing, stale or mismatched
   row falls back to the scan of `claims/` and rewrites the row. The session floor is `max(stored floor, now)`: a revoke
   with an earlier `now` never lowers it.
+- Unreadable claim state (`claim_subject/<uid>` or `claims/<uid>` that is not JSON, not an object, or has a `subject_hash`
+  that is not 64 hex) fails closed: the record binds every claim (a lapse still goes ahead and leaves it); an unreadable
+  marker is an active claim (no password login, no legacy session, no claim, no lapse, no seat). Each read logs
+  `ALERT claim_state_unreadable` and writes a `claim_state_unreadable` outbox event, capped per key, blob bytes and account
+  (the `locked_event` limit; the log line is not capped). The person sees at most `key_unknown`. Nothing is deleted; repair
+  is the operator reset below (`--expect-subject-hash unreadable`). `scripts/legacy-counts.ts` counts unreadable markers in
+  `unreadable_claims`.
 - Refusal reason codes: `no_password_session`, `key_unknown`, `key_revoked`, `key_other_account`, `already_claimed`,
   `subject_shape_invalid`, `estate_secrets`, `too_many_attempts`, `revocation_feed_failed`,
   `open_value_unset`; each is logged by code, nothing else. An account with per-estate secrets derived for it (any
@@ -220,6 +227,9 @@ netlify dev
   then claim the account. Do not put a raw subject in `--reason`.
   By design (F7): the confirm re-reads the state under the lock and may clear a pending marker of the SAME subject that appeared after the
   dry run, so its plan can exceed the dry run's; the subject is unchanged, so nothing is stolen.
+  After resetting a damaged marker, check for other accounts whose record names the subject of the seat row(s) naming the reset
+  account (`identity/<hash>` -> `{ user_id }`); reset each one that should be released. Nothing does this by itself: while the
+  marker was unreadable such a record was written or kept binding, and the reset writes no `done` marker that would void it.
 - Owed (not built): the account plane's signed revocation feed (the outbox is a local stub); organisation and seat from the
   account plane.
 
