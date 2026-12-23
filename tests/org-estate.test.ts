@@ -131,7 +131,7 @@ const legacy = (userId: string, over: Record<string, unknown> = {}) => ({
   user_id: userId, app: "ff-est-0000000" + userId.slice(-1), status: "ready", ready_at: "2027-01-15T08:00:00.000Z", ...over,
 });
 const map = (org: string, over: Record<string, unknown> = {}): EstateMapping[string] => ({
-  organisation_id: org, estate_id: "est-1", profile: "individual", display_name: "Name", ...over,
+  organisation_id: org, estate_id: "est-" + org, profile: "individual", display_name: "Name", ...over,
 });
 async function seed(userId = "u1", over: Record<string, unknown> = {}) {
   await store.setJSON("users/" + userId, { id: userId });
@@ -169,6 +169,15 @@ describe("count", () => {
     expect(await countEstates(store)).toMatchObject({ migrated: 1, gate_met: true });
     await store.setJSON("org_estates/org-test0003", { ...individual(), profile: undefined });
     expect(await countEstates(store)).toMatchObject({ migrated: 0, org_records_invalid: 1, gate_met: false });
+  });
+});
+
+describe("count: audit rows", () => {
+  it("an audit row filed under another organisation's key does not count", async () => {
+    await seed("u1");
+    await createOrgEstate(individual());
+    await store.setJSON("org_estate_audit/org-other", { from_key: "estates/u1", organisation_id: "org-test0003" });
+    expect(await countEstates(store)).toMatchObject({ migrated: 0, not_migrated: 1, gate_met: false });
   });
 });
 
@@ -245,6 +254,51 @@ describe("migration", () => {
     expect(writes).toEqual([]);
   });
 
+  it("refuses both records mapped to one estate id", async () => {
+    await seed("u1");
+    await seed("u2");
+    const { kv, writes } = recording();
+    const r = await migrateEstates(kv, { u1: map("org-a", { estate_id: "est-1" }), u2: map("org-b", { estate_id: "est-1" }) }, { apply: true });
+    expect(r).toMatchObject({ migrated: 0, refused: { duplicate_estate: 2 } });
+    expect(writes).toEqual([]);
+    expect(await countEstates(store)).toMatchObject({ migrated: 0, gate_met: false });
+  });
+
+  it.each([["a valid", {}], ["an invalid", { profile: undefined }]])("refuses an estate id that %s record of another organisation holds", async (_n, over) => {
+    await seed("u1");
+    await store.setJSON("org_estates/org-test0003", { ...individual(), ...over });
+    const { kv, writes } = recording();
+    const r = await migrateEstates(kv, { u1: map("org-a", { estate_id: "est-test0003" }) }, { apply: true });
+    expect(r).toMatchObject({ migrated: 0, refused: { duplicate_estate: 1 } });
+    expect(writes).toEqual([]);
+  });
+
+  it("migrates nothing while a stored organisation record cannot be read", async () => {
+    await seed("u1");
+    store.setRaw("org_estates/org-z", "{nope");
+    const { kv, writes } = recording();
+    expect(await migrateEstates(kv, { u1: map("org-a") }, { apply: true })).toMatchObject({ migrated: 0, refused: { unreadable_org_record: 1 } });
+    expect(writes).toEqual([]);
+  });
+
+  it("running the same two records again changes nothing", async () => {
+    await seed("u1");
+    await seed("u2");
+    const mapping = { u1: map("org-a"), u2: map("org-b") };
+    expect(await migrateEstates(store, mapping, { apply: true })).toMatchObject({ migrated: 2, refused: {} });
+    const again = recording();
+    expect(await migrateEstates(again.kv, mapping, { apply: true })).toMatchObject({ migrated: 0, already_migrated: 2, refused: {} });
+    expect(again.writes).toEqual([]);
+  });
+
+  it("refuses an audit row whose organisation record is missing", async () => {
+    await seed("u1");
+    await store.setJSON("org_estate_audit/org-a", { from_key: "estates/u1", organisation_id: "org-a" });
+    const { kv, writes } = recording();
+    expect((await migrateEstates(kv, { u1: map("org-a") }, { apply: true })).refused).toEqual({ audit_conflict: 1 });
+    expect(writes).toEqual([]);
+  });
+
   it("refuses an organisation that already has a different record, or an audit row from another record", async () => {
     await seed();
     await createOrgEstate({ ...individual(), organisation_id: "org-a" });
@@ -273,6 +327,32 @@ describe("estate-records command line", () => {
     [[]], [["destroy"]], [["count", "--apply"]], [["count", "extra"]], [["migrate"]], [["migrate", "--mapping", "m", "--force"]],
   ])("refuses %j", async (argv) => {
     await expect(runEstateRecords(argv, io())).rejects.toBeInstanceOf(UsageError);
+  });
+
+  const entry = '{"organisation_id":"org-a","estate_id":"est-1","profile":"individual","display_name":"Secret Name"}';
+  it.each([
+    ["a repeated user id", `{"u1":${entry},"u1":${entry}}`],
+    ["a repeated user id spelled with an escape", `{"u1":${entry},"\\u00751":${entry}}`],
+    ["a repeated field", `{"u1":{"profile":"team","profile":"individual"}}`],
+  ])("refuses a mapping with %s, writing nothing and echoing nothing", async (_n, text) => {
+    await seed();
+    const err = await runEstateRecords(["migrate", "--mapping", "m", "--apply"], io("site", text)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(UsageError);
+    expect((err as Error).message).toBe("the mapping file repeats a key");
+    expect((await store.list({ prefix: "org_estate" })).blobs).toEqual([]);
+  });
+
+  it("accepts the same field name in different entries, and punctuation inside names", async () => {
+    await seed("u1");
+    await seed("u2");
+    const text = JSON.stringify({ u1: map("org-a", { display_name: 'a "u2": {,' }), u2: map("org-b") });
+    expect(await runEstateRecords(["migrate", "--mapping", "m"], io("site", text))).toMatchObject({ migrated: 2 });
+  });
+
+  it("a mapping that is not JSON gets a fixed message", async () => {
+    const err = await runEstateRecords(["migrate", "--mapping", "m"], io("site", '{"Secret Name": nope')).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(UsageError);
+    expect((err as Error).message).toBe("the mapping file is not valid JSON");
   });
 
   it("refuses the deploy-scoped store, and a mapping that is not an object", async () => {

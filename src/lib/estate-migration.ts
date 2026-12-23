@@ -128,12 +128,24 @@ export async function migrateEstates(
   const apply = opts.apply === true;
   const keys = (await kv.list({ prefix: LEGACY_ESTATES_PREFIX })).blobs.map((b) => b.key);
   const result: MigrationResult = { applied: apply, legacy_records: keys.length, migrated: 0, already_migrated: 0, refused: {} };
-  // One organisation, one estate: two legacy records mapped to one organisation are both refused.
+  // One organisation, one estate, one estate id (the worker files its records by estate id alone): legacy records that
+  // are mapped to the same organisation or the same estate id are all refused.
   const uses = new Map<string, number>();
+  const estateUses = new Map<string, number>();
   for (const key of keys) {
     const userId = key.slice(LEGACY_ESTATES_PREFIX.length);
-    const org = Object.hasOwn(mapping, userId) ? mapping[userId]?.organisation_id : undefined;
-    if (org) uses.set(org, (uses.get(org) ?? 0) + 1);
+    const m = Object.hasOwn(mapping, userId) ? mapping[userId] : undefined;
+    if (m?.organisation_id) uses.set(m.organisation_id, (uses.get(m.organisation_id) ?? 0) + 1);
+    if (m?.estate_id) estateUses.set(m.estate_id, (estateUses.get(m.estate_id) ?? 0) + 1);
+  }
+  // Estate ids already filed, with the organisation keys that hold them; an invalid record still holds its id. A record
+  // that cannot be read at all may hold any id, so then nothing is migrated.
+  const held = new Map<unknown, string[]>();
+  let unreadable = false;
+  for (const b of (await kv.list({ prefix: ORG_ESTATES_PREFIX })).blobs) {
+    const stored = await read(kv, b.key);
+    if (stored === undefined) unreadable = true;
+    else held.set(stored?.estate_id, [...(held.get(stored?.estate_id) ?? []), b.key.slice(ORG_ESTATES_PREFIX.length)]);
   }
   for (const key of keys) {
     try {
@@ -142,6 +154,10 @@ export async function migrateEstates(
       const record = convert(userId, legacy, mapping);
       const org = record.organisation_id;
       if ((uses.get(org) ?? 0) > 1) throw new OrgEstateRefused("duplicate_organisation");
+      if (unreadable) throw new OrgEstateRefused("unreadable_org_record");
+      if ((estateUses.get(record.estate_id) ?? 0) > 1 || held.get(record.estate_id)?.some((other) => other !== org)) {
+        throw new OrgEstateRefused("duplicate_estate");
+      }
       const existing = await getOrgEstate(org, kv);
       const audit = (await read(kv, auditKey(org))) as MigrationAudit | null | undefined;
       if (audit !== null && (audit?.from_key !== key || !existing)) throw new OrgEstateRefused("audit_conflict");

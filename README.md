@@ -235,6 +235,8 @@ from is not built (C-W2-11).
   and one audit row, and leaves the legacy record as it is. The mapping gives, per user id, `organisation_id`,
   `estate_id`, `profile` and `display_name`. A record with no mapping, or one that is not a settled `ready` estate, is
   refused. A migrated record is a copy taken at that moment: run `migrate` again to see whether the legacy one moved on.
+- The migrated `export.state`, `purchase_key` and `host` values are provisional: they follow the provisioning work that
+  is not merged yet, and the contract leaves `export.state` open.
 
 ## Deploy (Netlify)
 
