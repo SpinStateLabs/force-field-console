@@ -125,3 +125,33 @@ generated inside your estate at bootstrap and the private key never leaves it.
   operator action, never automatic.
 - The three platform self-agents inside your estate (sentinel, gateway, crosswalk) renew their own
   30-day tokens automatically after 25 days, with one brief restart.
+
+## Which calls the console forwards
+
+The console's gateway forwards only these calls, to your own ready dedicated estate; there is no shared route.
+
+- A malformed path (a `.` or `..` segment, a backslash, an encoded slash, backslash or dot, `@`, or a control
+  character) answers `400 bad_path`. This is checked before the list of calls below, so such a path never gets `404`.
+- An account with no ready estate is refused: `403 no_estate_record` or `403 estate_suspended`; `503` while an estate
+  is queued, being provisioned or has failed to provision.
+- If the address recorded for your estate cannot be verified, the answer is `502 estate_misconfigured` and nothing is
+  sent.
+- With a ready estate, any other path answers `404` and a listed path with another method answers `405`.
+- The query string of a listed call is forwarded with it.
+
+In the table, `<token_id>` is the `token_id` a mint answered and `<name>` is a preset name.
+
+| Method | Path (after `/api/v1`) |
+|---|---|
+| POST | `/registry/agents` |
+| GET | `/registry/agents` |
+| POST | `/delegation/tokens` |
+| POST | `/delegation/tokens/<token_id>/revoke` |
+| POST | `/sentinel/check` |
+| POST | `/gateway/v1/messages` |
+| GET | `/gateway/presets` |
+| GET | `/gateway/presets/<name>` |
+| GET | `/attest/pack` |
+| GET | `/attest/pack.html` |
+| GET | `/ledger/health` |
+| GET | `/lifecycle/findings` |
