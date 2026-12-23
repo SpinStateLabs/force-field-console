@@ -37,9 +37,9 @@ describe("lifetime persistence and reconcileOnce (C-W4-53 slice 2)", () => {
     const p = join(t.dir, "old.sqlite");
     const o = openStore(p); o.exec("DROP TABLE estate_lifetime; UPDATE meta SET v='1' WHERE k='schema_version'"); o.close();
     const u = openStore(p);
-    expect(u.prepare("SELECT v FROM meta WHERE k='schema_version'").get()?.v).toBe("2");
+    expect(u.prepare("SELECT v FROM meta WHERE k='schema_version'").get()?.v).toBe("4");
     expect(estateIds(u)).toEqual([]);
-    u.exec("UPDATE meta SET v='3' WHERE k='schema_version'"); u.close();
+    u.exec("UPDATE meta SET v='5' WHERE k='schema_version'"); u.close();
     expect(() => openStore(p)).toThrow(/refusing/);
   });
 
@@ -75,7 +75,7 @@ describe("lifetime persistence and reconcileOnce (C-W4-53 slice 2)", () => {
       rec("unpaid", { organisation_id: "someone-else" })]) {
       const r = rig({ input });
       await reconcileOnce(r.deps);
-      expect(r.ports.calls.filter((c) => c !== "leaseHeld")).toEqual([]);
+      expect(r.ports.calls.filter((c) => c !== "leaseHeld")).toEqual(["gateway:open:null"]) /* only the stored answer, re-sent */;
     }
     expect(JSON.stringify(stored())).toBe(before);
     expect(audit()).toEqual([]);
@@ -129,14 +129,14 @@ describe("lifetime persistence and reconcileOnce (C-W4-53 slice 2)", () => {
     await reconcileOnce(rig({ input: rec("unpaid") }).deps); // same record again: stale sequence
     expect(r.ports.notices).toBe(1);
     expect(again.ports.notices).toBe(0);
-    expect(again.ports.calls.filter((c) => c !== "leaseHeld")).toEqual([]);
+    expect(again.ports.calls.filter((c) => c !== "leaseHeld")).toEqual(["gateway:stopped:failed_renewal"]);
     expect(audit().length).toBe(seq);
   });
 
   it("a failed notice stays unstamped and is retried once, never twice", async () => {
     put();
     const r = rig({ input: rec("unpaid") });
-    r.deps.ports = () => ({ ...r.ports, requestNotice: async () => false });
+    r.deps.ports = () => ({ ...r.ports, requestNotice: async () => null });
     await reconcileOnce(r.deps);
     expect(stored()).toMatchObject({ state: "stopped", notice_stop_sent_at: null });
     const retry = rig();

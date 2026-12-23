@@ -5,6 +5,7 @@
 import { appendAudit, verifyAudit } from "./audit";
 import { checkRuntime } from "./db";
 import { sameKey } from "./backup";
+import { loadSweeperConfig, sweeperEnabled } from "./expiry";
 import { startHealth } from "./health";
 import { parseKey } from "./seal";
 import { openStore, storeSeq } from "./store";
@@ -18,6 +19,8 @@ export async function start(env: Record<string, string | undefined> = process.en
   const sealing = parseKey("WORKER_SEALING_KEY", env.WORKER_SEALING_KEY);
   const backupKey = parseKey("WORKER_BACKUP_KEY", env.WORKER_BACKUP_KEY);
   if (sameKey(sealing, backupKey)) throw new Error("WORKER_BACKUP_KEY must differ from WORKER_SEALING_KEY");
+  // C-W4-27: the sweeper is not started here (its ports are not built). Switched on, its open values must still be valid.
+  if (sweeperEnabled(env)) loadSweeperConfig(env);
   const path = env.WORKER_STORE_PATH;
   if (!path) throw new Error("WORKER_STORE_PATH is not set");
   const db = openStore(path);
