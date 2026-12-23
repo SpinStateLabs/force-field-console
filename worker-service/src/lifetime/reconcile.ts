@@ -39,10 +39,11 @@ function leaseHeld(l: LeaseGuard): boolean {
   try { l.guardAct(); return true; } catch { return false; }
 }
 
-/** Retry an owed durable stop. Answers the record with the debt cleared, or unchanged (alerted) when not confirmed. */
-async function confirmStop(deps: ReconcileDeps, owed: EstateRecord): Promise<EstateRecord> {
+/** Retry an owed durable stop. Answers the record with the debt cleared, or unchanged (alerted) when not confirmed.
+ *  Its port calls are bounded like every other: a stop that never answers must not hold the shared sweep lock. */
+async function confirmStop(deps: ReconcileDeps, owed: EstateRecord, timeoutMs: number): Promise<EstateRecord> {
   try {
-    const ports = deps.ports(owed);
+    const ports = boundPorts({ ...deps.ports(owed), leaseHeld: () => leaseHeld(deps.lease) }, timeoutMs);
     await ports.stopMachine();
     if (owed.stop_reason) await ports.setGatewayAnswer({ answer: "stopped", reason: owed.stop_reason });
     if (!leaseHeld(deps.lease)) throw new Error("lease lost");
@@ -70,7 +71,7 @@ async function sweepAll(deps: ReconcileDeps): Promise<Sweep> {
     let estate: EstateRecord | null;
     try { estate = loadEstate(deps.db, id); } catch (err) { deps.alert((err as Error).message); note("unreadable"); continue; }
     if (!estate) { note("gone"); continue; }
-    if (estate.stop_owed) estate = await confirmStop(deps, estate);
+    if (estate.stop_owed) estate = await confirmStop(deps, estate, timeoutMs);
     let input: Input;
     const loaded = estate;
     try {

@@ -52,10 +52,11 @@ async function rig(over: Partial<FlyPortsDeps> = {}) {
   let seq = 5;
   let input: Input = { type: "none" };
   let serial = new Serial(); // per process: a crashed sweep's lock dies with it (restart)
+  let portTimeoutMs: number | undefined;
   const sweep = async () => {
     const out = await reconcileOnce({
       enabled: true, db: t.r.db, lease: base.lease, nowS: () => Math.floor(w.ms / 1000), alert: base.alert,
-      recordFor: async () => input, ports: flyLifetimePorts(deps), serial,
+      recordFor: async () => input, ports: flyLifetimePorts(deps), serial, portTimeoutMs,
     });
     return out.estates.find((e) => e.estate_id === EST)!.outcome;
   };
@@ -83,7 +84,8 @@ async function rig(over: Partial<FlyPortsDeps> = {}) {
     t.r.db.prepare("SELECT body FROM provision_estates").all(),
   ]);
   return { t, w, deps, machine, sweep, record, stop, life, gateway, timeline, text, seen,
-    exportJobs: () => exportJobs, setInput: (i: Input) => { input = i; }, restart: () => { serial = new Serial(); } };
+    exportJobs: () => exportJobs, setInput: (i: Input) => { input = i; }, restart: () => { serial = new Serial(); },
+    timeout: (ms: number) => { portTimeoutMs = ms; } };
 }
 
 const noSecrets = (s: string) => {
@@ -420,6 +422,17 @@ describe("a stop is owed until confirmed", () => {
     await r.sweep();
     expect(r.machine().state).toBe("stopped");
     expect(r.life().stop_owed).toBeUndefined();
+  });
+
+  it("an owed stop that never answers is given up on within the port bound, and stays owed", async () => {
+    const r = await owing();
+    r.setInput({ type: "none" });
+    r.timeout(20);
+    r.w.fly.before = (m) => (m === "stopMachine" ? new Promise<void>(() => {}) : undefined);
+    r.w.alerts.length = 0;
+    await r.sweep(); // returns: the shared sweep lock is not held for ever (the expiry sweeper waits on it)
+    expect(r.w.alerts.join()).toContain("stop still owed");
+    expect(r.life()).toMatchObject({ state: "stopped", stop_owed: true });
   });
 
   it("nothing is started while the stop is owed: no resume, no export window", async () => {
