@@ -130,5 +130,23 @@ export async function getUserById(id: string): Promise<User | null> {
 /** Rewrite the user's blob record (keyed by email hash). */
 export async function saveUser(u: User): Promise<void> {
   const store = await portalStore();
-  await store.setJSON(emailKey(u.email), u);
+  const key = emailKey(u.email);
+  // A key's revoked flag only ever goes from false to true, and a key never leaves the list: a save made from a copy
+  // read earlier (a stale one) must not roll a revocation back or drop a key (C-W2-21a fix round F2, F4).
+  const cur = (await store.get(key, { type: "json" })) as User | null;
+  if (cur?.keys?.length) {
+    const have = new Map(u.keys.map((k) => [k.hash, k]));
+    for (const k of cur.keys) {
+      const mine = have.get(k.hash);
+      if (!mine) u.keys.push({ ...k });
+      else if (k.revoked) mine.revoked = true;
+    }
+  }
+  await store.setJSON(key, u);
+}
+
+/** The stored record for an address, without any password check (the login checks the claim marker first). */
+export async function getUserByEmail(email: string): Promise<User | null> {
+  const store = await portalStore();
+  return ((await store.get(emailKey(email), { type: "json" })) as User | null) ?? null;
 }

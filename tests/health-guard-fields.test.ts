@@ -3,12 +3,12 @@
 // the key) and test_mode_provisioning (the opt-in STRIPE_TEST_MODE_PROVISIONING is exactly "true"). The fields' presence
 // plus version 0.2.3 mark a deployment that carries the guard.
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import healthHandler, { PORTAL_VERSION } from "../netlify/functions/health.mts";
+import healthHandler, { PORTAL_VERSION, deployCommit } from "../netlify/functions/health.mts";
 import { freshStore } from "./helpers";
 
 const ctx = {} as any;
 const STRIPE_ENV = { STRIPE_SECRET_KEY: "sk_test_x", STRIPE_WEBHOOK_SECRET: "whsec_test", STRIPE_PRICE_OPERATOR: "price_op", STRIPE_PRICE_SOVEREIGN: "price_sov", STRIPE_PORTAL_CONFIGURATION: "bpc_test" };
-const KEYS = [...Object.keys(STRIPE_ENV), "STRIPE_TEST_MODE_PROVISIONING"];
+const KEYS = [...Object.keys(STRIPE_ENV), "STRIPE_TEST_MODE_PROVISIONING", "COMMIT_REF"];
 
 async function health() {
   const res = await healthHandler(new Request("http://portal.test/api/health"), ctx);
@@ -68,5 +68,34 @@ describe("health exposes the test-mode guard state", () => {
       process.env.STRIPE_TEST_MODE_PROVISIONING = v;
       expect((await health()).body.test_mode_provisioning).toBe(want);
     }
+  });
+});
+
+describe("health reports the deployed commit", () => {
+  const SHA = "9e61187a3c5d4b0f8e2a1c6d7b9f0a1b2c3d4e5f";
+
+  it("a hex COMMIT_REF is reported as is", async () => {
+    process.env.COMMIT_REF = SHA;
+    expect((await health()).body.commit).toBe(SHA);
+  });
+
+  it("unset COMMIT_REF reports unknown", async () => {
+    expect((await health()).body.commit).toBe("unknown");
+  });
+
+  it("anything that is not a hex SHA reports unknown and is never echoed", () => {
+    for (const bad of ["", "  ", "main", "refs/heads/main", "9E61187", "abc12", "g".repeat(10), SHA + "0", ["sk", "live", "abc1234"].join("_"), SHA + "\nx"]) {
+      expect(deployCommit(bad)).toBe("unknown");
+    }
+    expect(deployCommit(undefined)).toBe("unknown");
+    expect(deployCommit(null)).toBe("unknown");
+  });
+
+  it("the response carries no value but the SHA from the variable", async () => {
+    // Built at run time so no key-shaped literal sits in the source (the secret scan reads source text).
+    process.env.COMMIT_REF = ["sk", "live", "SECRETVALUE123"].join("_");
+    const { body, text } = await health();
+    expect(body.commit).toBe("unknown");
+    expect(text).not.toContain("SECRETVALUE123");
   });
 });

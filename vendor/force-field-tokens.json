@@ -1,0 +1,27 @@
+{
+  "version": "1.0",
+  "source": "Spin State Labs palette (aios-brand-reference.md); FORCE-FIELD-BRAND.md Rev 0.1",
+  "color": {
+    "spin-mint": "#1FDB91",
+    "labs-purple": "#8C5CF7",
+    "deep-space": "#04050C",
+    "muted-slate": "#5A6080",
+    "muted-slate-light": "#8892AA",
+    "light-ground": "#F0F4FF",
+    "print-mint": "#0F6E56",
+    "print-purple": "#534AB7",
+    "amber": "#F0A020",
+    "signal-red": "#FF3D5A"
+  },
+  "role": {
+    "ff-force": "spin-mint",
+    "ff-field": "labs-purple",
+    "ff-bg": "deep-space",
+    "ff-warning": "amber",
+    "ff-error": "signal-red"
+  },
+  "font": {
+    "sans": "IBM Plex Sans",
+    "mono": "IBM Plex Mono"
+  }
+}

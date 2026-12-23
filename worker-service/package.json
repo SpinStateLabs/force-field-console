@@ -1,0 +1,11 @@
+{
+  "name": "ff-estate-worker",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Force-Field estate worker (C-W4-17 skeleton): single-writer SQLite store, hash-chained audit log, sealed secrets, encrypted backup. No runtime dependencies.",
+  "dependencies": {},
+  "engines": {
+    "node": "22.23.5"
+  }
+}
