@@ -1,4 +1,4 @@
-// Rule: the estate signer statement is at most 200 characters (the console's own bound, src/lib/signer.ts) whatever the
+// Rule: the estate signer statement is at most 200 characters (the limit the estate's attestation step accepts; src/lib/signer.ts) whatever the
 // email. It names the email when the whole statement fits, otherwise a stable account reference; an email is never cut.
 // The grantor the console writes into an estate is safe identity text.
 import { describe, it, expect } from "vitest";
