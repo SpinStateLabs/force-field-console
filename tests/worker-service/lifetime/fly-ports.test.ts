@@ -185,6 +185,18 @@ describe("resume", () => {
     expect(r.w.fly.names()).not.toContain("exec");
   });
 
+  it.each([["unlisted", (r: any) => { r.w.fly.machines.set(APP, []); }],
+    ["destroyed", (r: any) => { r.machine().state = "destroyed"; }]])(
+    "an %s machine is not written to or started, and none is created", async (_name, change) => {
+      const r = await rig();
+      await r.stop();
+      change(r);
+      r.record("active");
+      await r.sweep();
+      expect(r.life().state).toBe("stopped");
+      expect(r.w.fly.names().filter((n) => n !== "listMachines")).toEqual([]);
+    });
+
   it("a mint that fails sets no secret for it", async () => {
     const r = await rig();
     await r.stop();
