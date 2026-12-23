@@ -10,7 +10,7 @@ import type { FlyPort, SecretPort, StopEffectsPort } from "../provision/ports.ts
 import { READBACK, WAIT_S, quiesce } from "../provision/quiesce.ts";
 import {
   HEALTH_FETCH_MS, MAX_POLLS, RENEW_PY, SELF_AGENTS, armedPosture, attestSigner, estateMachineConfig, estateMetadata,
-  estateOrigin, healthJson, lastJsonLine, type FetchLike, type FlyConfig, type MachineConfig,
+  estateOrigin, healthJson, lastJsonLine, signerAccountId, type FetchLike, type FlyConfig, type MachineConfig,
 } from "../provision/steps.ts";
 import type { Ports } from "./apply.ts";
 import { PORT_TIMEOUT_MS } from "./bounded.ts";
@@ -124,7 +124,7 @@ export function flyLifetimePorts(deps: FlyPortsDeps): (estate: EstateRecord) => 
         let services: MachineConfig["services"] = [];
         if (mode === "normal") {
           if (!deps.config) throw new Error("no Fly configuration");
-          services = estateMachineConfig(deps.config, t.e.volume_id!, "armed", attestSigner(t.e.grantor),
+          services = estateMachineConfig(deps.config, t.e.volume_id!, "armed", attestSigner(t.e.grantor, signerAccountId(t.e.estate_id)),
             { profile: t.e.profile, organisationId: t.e.organisation_id }).services!.map((s) => ({ ...s, autostart: false }));
         }
         const written = (c: MachineConfig) => mode === "normal"

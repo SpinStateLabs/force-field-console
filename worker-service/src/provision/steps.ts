@@ -48,9 +48,41 @@ export const newEstateId = (organisationId: string): string =>
 
 export const estateOrigin = (app: string): string => `https://${app}.fly.dev`;
 
-export function attestSigner(grantor: string): string {
-  return `Force-Field estate key for ${grantor} (provisioned by Spin State Labs — standing attestation)`;
+/** src/lib/signer.ts, ported unchanged: the signer statement is at most SIGNER_MAX characters (UTF-16 code units);
+ *  it names the grantor when that is safe identity text and the whole statement fits, else a stable account ref. */
+export const SIGNER_MAX = 200;
+export const IDENTITY_MAX = 254;
+const SIGNER_PREFIX = "Force-Field estate key for ";
+const SIGNER_SUFFIX = " (provisioned by Spin State Labs — standing attestation)";
+const UNSAFE_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+const LONE_SURROGATE = /\p{Cs}/u;
+export const SIGNER_EMAIL_MAX = SIGNER_MAX - SIGNER_PREFIX.length - SIGNER_SUFFIX.length;
+
+/** 1 to 254 characters; no control, format, line or paragraph separator character; no lone surrogate. */
+export function isSafeIdentityText(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (value.length === 0 || value.length > IDENTITY_MAX) return false;
+  if (LONE_SURROGATE.test(value)) return false;
+  return !UNSAFE_CHARS.test(value);
 }
+
+export function accountRef(accountId: string): string {
+  const hex = String(accountId).toLowerCase().replace(/[^0-9a-f]/g, "");
+  if (hex.length < 12) throw new Error("account id has fewer than 12 hex digits");
+  return "account " + hex.slice(0, 12);
+}
+
+/** src/lib/estates.ts attestSigner(grantor, userId) = estateSigner(grantor, userId). */
+export function attestSigner(grantor: string, accountId: string): string {
+  if (isSafeIdentityText(grantor)) {
+    const s = SIGNER_PREFIX + grantor + SIGNER_SUFFIX;
+    if (s.length <= SIGNER_MAX) return s;
+  }
+  return SIGNER_PREFIX + accountRef(accountId) + SIGNER_SUFFIX;
+}
+
+/** The worker holds no Console account id: the fallback reference is the estate id's hex part (derived, stable). */
+export const signerAccountId = (estateId: string): string => estateId.replace(/^est-/, "");
 
 export const ROSTER_LIB_PY = `
 import json, os, sys

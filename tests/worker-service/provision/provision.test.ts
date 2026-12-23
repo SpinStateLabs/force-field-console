@@ -4,7 +4,9 @@ import { openStore } from "../../../worker-service/src/store.ts";
 import { SeamRefusal } from "../../../worker-service/src/provision/seam.ts";
 import { advance, drive, provisioningEnabled, resume } from "../../../worker-service/src/provision/machine.ts";
 import { jobTrace, loadProvisioning, saveProvisioning, StaleWrite } from "../../../worker-service/src/provision/persist.ts";
-import { loadFlyConfig, MAX_ATTEMPTS, MAX_POLLS, STEPS, newAppName } from "../../../worker-service/src/provision/steps.ts";
+import {
+  attestSigner, loadFlyConfig, MAX_ATTEMPTS, MAX_POLLS, STEPS, newAppName, signerAccountId,
+} from "../../../worker-service/src/provision/steps.ts";
 import { loadEstate, putEstate } from "../../../worker-service/src/lifetime/persist.ts";
 import { ExpirySweeper, type Ports as ExpiryPorts } from "../../../worker-service/src/expiry.ts";
 import { fakePorts } from "../lifetime/helpers.ts";
@@ -116,6 +118,38 @@ describe("trace and audit", () => {
   });
 });
 
+describe("the signer statement (src/lib/signer.ts rule)", () => {
+  const armedSigner = (t: ReturnType<typeof world>) =>
+    t.w.fly.calls.filter((c) => c.m === "updateMachine").map((c) => c.args[2].env.FIELD_ATTEST_SIGNER);
+
+  it("a grantor too long for the statement provisions under the estate's account reference, at most 200 characters", async () => {
+    const t = world({}, (w) => { w.grantor = "a".repeat(150) + "@example.com"; });
+    await t.send("provision");
+    expect(t.estate()!.status).toBe("ready");
+    const s = armedSigner(t);
+    expect(s.length).toBeGreaterThan(0);
+    for (const x of s) {
+      expect(x).toBe(attestSigner("a".repeat(150) + "@example.com", signerAccountId(EST)));
+      expect(x).toBe(`Force-Field estate key for account ${EST.slice(4, 16)} (provisioned by Spin State Labs — standing attestation)`);
+      expect(x.length).toBeLessThanOrEqual(200);
+    }
+  });
+
+  it("a stored record whose grantor is not safe text runs no step: no Fly call, no machine", async () => {
+    const t = world();
+    await t.send("provision", {}, { drive: false });
+    const l = loadProvisioning(t.r.db, EST)!;
+    l.e.grantor = "a\u2028b";
+    saveProvisioning(t.r.db, l, new Date(t.w.ms));
+    t.w.fly.calls = [];
+    for (let i = 0; i < MAX_ATTEMPTS + 2; i++) { await advance(t.deps, EST); t.w.ms += 2 * 60_000; }
+    expect(t.w.fly.calls.filter((c) => !["listMachines", "stopMachine", "waitMachine", "updateMachine"].includes(c.m))).toEqual([]);
+    expect(t.w.fly.calls.filter((c) => c.m === "createMachine" || c.m === "createApp")).toEqual([]);
+    expect(t.w.fly.machines.size).toBe(0);
+    expect(t.estate()!.error ?? "").not.toContain("\u2028");
+  });
+});
+
 describe("refusals: no Fly call, one row, one trace", () => {
   async function refused(expected: string, over: Parameters<typeof world>[0], setup: Parameters<typeof world>[1],
                          j = job("provision"), rec: any = record(), before?: (t: ReturnType<typeof world>) => void) {
@@ -142,8 +176,11 @@ describe("refusals: no Fly call, one row, one trace", () => {
     await refused("profile_unset", { inputs: undefined }, undefined);
     await refused("profile_unset", { inputs: { for: () => { throw new Error("x"); } } }, undefined);
   });
-  it.each(["", "  ", "a\nb", 7])("no usable grantor: %j", async (g) => {
+  it.each(["", "  ", 7])("no usable grantor: %j", async (g) => {
     await refused("grantor_unset", {}, (w) => { w.grantor = g; });
+  });
+  it.each(["a\nb", "a\u2028b", "a\u200bb", "a\ud800b", "a\u0085b", "x".repeat(255)])("unsafe grantor text: %j", async (g) => {
+    await refused("grantor_unsafe", {}, (w) => { w.grantor = g; });
   });
   it("no record", async () => {
     await refused("record_missing", {}, undefined, job("provision"), null);

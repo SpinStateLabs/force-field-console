@@ -19,7 +19,7 @@ import {
 import {
   BOOTSTRAP_PY, LEASE_MS, MAX_ATTEMPTS, MAX_AUTO_PROVISION_RETRIES, MAX_LOG, MAX_POLLS, PROVISION_RETRY_BASE_MS,
   PROVISION_SH, SELF_AGENTS, SELF_OWNER, STEPS, WORKER_BUDGET_MS, armedPosture, attestSigner, estateMachineConfig,
-  estateMetadata, estateOrigin, healthJson, lastJsonLine, type FetchLike, type FlyConfig,
+  estateMetadata, estateOrigin, healthJson, isSafeIdentityText, lastJsonLine, signerAccountId, type FetchLike, type FlyConfig,
 } from "./steps.ts";
 
 /** ADR-0170 T4 / C4: a Sandbox expires 30 days after ready. */
@@ -158,7 +158,9 @@ async function runStep(deps: MachineDeps, loaded: Loaded, cfg: FlyConfig, now: D
   const e = loaded.e;
   const fly = tracedFly(deps, e.job_id);
   const origin = estateOrigin(e.app);
-  const signer = attestSigner(e.grantor);
+  // As the seam: a grantor that is not safe identity text is never written into an estate (no step runs).
+  if (!isSafeIdentityText(e.grantor)) throw new StepError("grantor_unsafe", "the grantor cannot be written into the estate");
+  const signer = attestSigner(e.grantor, signerAccountId(e.estate_id));
   const tags = { profile: e.profile, organisationId: e.organisation_id };
   const health = async <T>(detail: string, run: () => Promise<T>): Promise<T> => {
     guard(deps);

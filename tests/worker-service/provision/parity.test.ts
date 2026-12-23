@@ -4,6 +4,7 @@ import * as console_ from "../../../src/lib/estates";
 import * as consoleFly from "../../../src/lib/fly";
 import * as consoleWorker from "../../../src/lib/worker";
 import * as consoleRenewal from "../../../src/lib/renewal";
+import * as signer from "../../../src/lib/signer";
 import * as worker from "../../../worker-service/src/provision/steps.ts";
 import * as quiesce from "../../../worker-service/src/provision/quiesce.ts";
 import { createUser } from "../../../src/lib/users";
@@ -22,7 +23,26 @@ describe("parity with the Console source", () => {
       expect(worker[k], k).toEqual(console_[k]);
     }
     expect(worker.WORKER_BUDGET_MS).toBe(consoleWorker.WORKER_BUDGET_MS);
-    expect(worker.attestSigner("g")).toBe(console_.attestSigner("g"));
+  });
+
+  it("the signer statement and the identity-text rule, byte for byte", () => {
+    const id = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+    const grantors = ["g", "parity@example.com", "a".repeat(117) + "@x", "b".repeat(116) + "@x", "c".repeat(254),
+      "c".repeat(255), "", "a\nb", "a\u2028b", "a\u200bb", "a\ud800b", "zoë@example.com", "\u{1f600}@example.com"];
+    for (const g of grantors) {
+      expect(worker.attestSigner(g, id), JSON.stringify(g)).toBe(console_.attestSigner(g, id));
+      expect(worker.attestSigner(g, id).length).toBeLessThanOrEqual(signer.SIGNER_MAX);
+      expect(worker.isSafeIdentityText(g), JSON.stringify(g)).toBe(signer.isSafeIdentityText(g));
+    }
+    for (const v of [null, 7, undefined, {}]) expect(worker.isSafeIdentityText(v)).toBe(signer.isSafeIdentityText(v));
+    expect(worker.attestSigner("a".repeat(200), id)).toBe(console_.attestSigner("a".repeat(200), id));
+    expect(worker.attestSigner("a".repeat(200), id)).toContain("account 0f1e2d3c4b5a");
+    expect(() => worker.attestSigner("a\nb", "short")).toThrow();
+    expect(() => console_.attestSigner("a\nb", "short")).toThrow();
+    for (const k of ["SIGNER_MAX", "IDENTITY_MAX", "SIGNER_EMAIL_MAX"] as const) expect(worker[k], k).toBe(signer[k]);
+    for (const x of ["an-id", "0123456789abcdef0123", "X-Y-Z-0123-4567-89AB"]) {
+      try { expect(worker.accountRef(x)).toBe(signer.accountRef(x)); } catch { expect(() => signer.accountRef(x)).toThrow(); }
+    }
   });
 
   it("the token renewal script and lifetime", () => {

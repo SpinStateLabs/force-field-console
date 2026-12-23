@@ -182,7 +182,7 @@ by the loop budget, so the worker loop runs it beside the intake poll. Nothing c
 
 `provision` and `status` only. Refused, before any Fly call, with `job_type_not_built` (`set-customer-key`, `upgrade`,
 `resume`), `record_missing`, `record_mismatch`, `fly_unconfigured`, `profile_unset`, `profile_not_enabled` (`team`,
-`enterprise`: C-W4-56), `profile_unknown`, `grantor_unset`, `estate_exists`, `lease_lost`, `estate_unknown`,
+`enterprise`: C-W4-56), `profile_unknown`, `grantor_unset`, `grantor_unsafe` (not safe identity text, as the Console's signer rule), `estate_exists`, `lease_lost`, `estate_unknown`,
 `estate_not_bound`. Intake records a refused hand-off as `job_handoff_failed`; the code is in the job's own row.
 
 ### Status projection

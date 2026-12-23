@@ -8,7 +8,7 @@ import type { Job, JobSeam, VerifiedRecord } from "../intake/intake.ts";
 import {
   closeJob, hasJob, hasOrganisation, inTx, insertProvisioning, loadProvisioning, openJob, type Provisioning,
 } from "./persist.ts";
-import { DEFAULT_ROSTER, newAppName, newEstateId } from "./steps.ts";
+import { DEFAULT_ROSTER, isSafeIdentityText, newAppName, newEstateId } from "./steps.ts";
 import { leaseHeld, project, type MachineDeps } from "./machine.ts";
 
 /** `team` and `enterprise` are C-W4-56's. */
@@ -45,9 +45,9 @@ export function provisioningSeam(deps: MachineDeps): JobSeam {
     if (!input || typeof input.profile !== "string" || input.profile === "") refuse(job, record, "profile_unset");
     if (LATER_PROFILES.includes(input.profile)) refuse(job, record, "profile_not_enabled");
     if (!ENABLED_PROFILES.includes(input.profile)) refuse(job, record, "profile_unknown");
-    if (typeof input.grantor !== "string" || !input.grantor.trim() || /[\u0000-\u001f\u007f]/.test(input.grantor)) {
-      refuse(job, record, "grantor_unset");
-    }
+    if (typeof input.grantor !== "string" || !input.grantor.trim()) refuse(job, record, "grantor_unset");
+    // src/lib/estates.ts assertSafeGrantor, before anything is created: length or characters the estate cannot take.
+    if (!isSafeIdentityText(input.grantor)) refuse(job, record, "grantor_unsafe");
     const organisation = job.organisation_id;
     const estateId = newEstateId(organisation);
     // One estate per organisation: refused when any record exists, in any state. (Our own lifetime record with no
