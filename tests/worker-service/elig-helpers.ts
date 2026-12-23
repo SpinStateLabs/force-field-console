@@ -118,7 +118,7 @@ export class MemEstates implements EstateFacts {
 
 export interface RigOpts {
   policy?: Buffer | null; ceiling?: number | null; source?: MemSource | null; clockCheck?: (() => boolean) | null;
-  deploy?: DeploySuppliedPin; now?: Date;
+  deploy?: DeploySuppliedPin; now?: Date; alertThrows?: boolean;
 }
 
 /** One worker volume: the store (with its audit log) and the pin file, in a temp directory. */
@@ -147,7 +147,7 @@ export function gateOn(vol: Volume, k: Signer[], o: RigOpts = {}) {
     clockCheck: o.clockCheck === null ? undefined : (o.clockCheck ?? (() => true)),
     images,
     estates,
-    alert: (a) => alerts.push(a),
+    alert: (a) => { alerts.push(a); if (o.alertThrows) throw new Error("alert sink down"); },
     deploySupplied: o.deploy,
   });
   return { gate, alerts, source: source as MemSource, images, estates };

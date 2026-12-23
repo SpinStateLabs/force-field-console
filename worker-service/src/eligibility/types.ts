@@ -19,7 +19,7 @@ export type Code =
   // ADR-0184 K3b (g), deploy path
   | "worker-deploy-stale-policy"
   // Not named by an ADR test; fail-closed catch-alls added here (see README "Eligibility").
-  | "elig-malformed" | "elig-pin-record-unreadable" | "elig-not-open";
+  | "elig-malformed" | "elig-pin-record-unreadable" | "elig-not-open" | "elig-internal-error";
 
 export interface Refusal { ok: false; code: Code; detail: string }
 export interface Pass<T> { ok: true; value: T }

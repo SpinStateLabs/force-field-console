@@ -225,6 +225,11 @@ describe("ADR-0182 D4 trust policy", () => {
       policy([k1], { revoked_key_ids: ["k1"] }), // a revoked key-id is never active or signing_key_id
       policy([k2], { signing_key_id: "k1" }, [k1]),
       policy([k1, k2], { signing_key_id: "k9" }),
+      policy([k1], { ignored_withdrawals: ["not-a-digest"] }),
+      policy([k1], { ignored_withdrawals: [d(5), d(5)] }),
+      policy([k1], { adapt_caddy_digest: null }),
+      policy([k1], { adapt_caddy_digest: "caddy-latest" }),
+      policy([k2], { keys: [{ keyid: "k1", public_key: k1.x, epoch: 1 }, { keyid: "k2", public_key: k1.x, epoch: 2 }], revoked_key_ids: ["k1"], signing_key_id: "k2" }),
       policy([k1], { surprise: true }),
     ];
     for (const p of bad) {
@@ -255,7 +260,7 @@ describe("ADR-0182 D2 freshness and R6 clock", () => {
   it("elig-clock-unset: with no clock check, a failing clock check, or no skew, every image is refused", async () => {
     const a = await opened([index(payload(), [k1])], { clockCheck: null });
     expect((await a.gate.decide(prov())).code).toBe("elig-clock-unset");
-    expect(a.gate.pinned()).toMatchObject({ floor: null, seq: null }); // nothing is pinned on an unchecked clock
+    expect(a.gate.pinned()).toMatchObject({ floor: 1, epoch: 1, seq: 1 }); // D2: the pin advances whatever the clock
     const b = await opened([index(payload(), [k1])], { clockCheck: () => false });
     expect((await b.gate.decide(prov())).code).toBe("elig-clock-unset");
     const c = await opened([index(payload(), [k1])], { policy: policy([k1], { skew_s: null }) });
@@ -355,6 +360,14 @@ describe("ADR-0182 D2 pin (A8): (key epoch, seq), floor, withdrawn set", () => {
     expect(() => readFileSync(vol.pinPath)).toThrow();
   });
 
+  it("elig-pin-audit-unreadable: a corrupted elig_withdrawn_seen row refuses start", async () => {
+    await opened([index(payload({ withdrawn_digests: [d(9)] }), [k1])]);
+    vol.db.exec("DROP TRIGGER audit_log_no_update");
+    vol.db.prepare("UPDATE audit_log SET body = '{\"digests\":[]}' WHERE kind = 'elig_withdrawn_seen'").run();
+    const start = gateOn(vol, [k1], { source: new MemSource([index(payload({ withdrawn_digests: [d(9)] }), [k1])]) });
+    expect(await openCode(start.gate)).toBe("elig-pin-audit-unreadable");
+  });
+
   it("elig-pin-audit-unreadable: a broken hash chain refuses start even when every row body still parses", async () => {
     await opened([index(payload({ seq: 5 }), [k1])]);
     vol.db.exec("DROP TRIGGER audit_log_no_update");
@@ -399,13 +412,13 @@ describe("ADR-0182 D2 pin (A8): (key epoch, seq), floor, withdrawn set", () => {
     vol.losePin();
     const variants: Uint8Array[][] = [
       [index(payload({ seq: 4, floor: 3, entries: [entry({ floor_version: 3 })] }), [k1])],
-      [index({ ...top, seq: 6, issued_at: iso(-7 * H), expires: iso(-H) }, [k1])],
+      [index({ ...top, seq: 4, issued_at: iso(-7 * H), expires: iso(-H) }, [k1])], // expired and below
       [],
     ];
     for (const items of variants) {
       const r = await opened(items);
       const code = (await r.gate.decide(prov())).code;
-      expect(["elig-pin-restore-below-audit", "elig-expired", "elig-no-record"]).toContain(code);
+      expect(["elig-pin-restore-below-audit", "elig-no-record"]).toContain(code);
       expect(r.gate.pinned()).toMatchObject({ floor: 3, epoch: 1, seq: 5 });
       expect(() => readFileSync(vol.pinPath)).toThrow();
       r.source.items = [index(payload({ seq: 4, floor: 3, entries: [entry({ floor_version: 3 })] }), [k1])];
@@ -413,6 +426,54 @@ describe("ADR-0182 D2 pin (A8): (key epoch, seq), floor, withdrawn set", () => {
     }
     const lift = await opened([index({ ...top, seq: 6 }, [k1])]);
     expect((await lift.gate.decide(prov())).code).toBe("elig-pass");
+  });
+
+  it("elig-pin-restore-below-audit: an expired index at or above the audit maximum restores the pin; it stays refused for eligibility", async () => {
+    const top = payload({ seq: 5, floor: 3, withdrawn_digests: [d(9)], entries: [entry({ floor_version: 3 })] });
+    await opened([index(top, [k1])]);
+    vol.losePin();
+    const r = await opened([index({ ...top, seq: 6, issued_at: iso(-7 * H), expires: iso(-H) }, [k1])]);
+    expect((await r.gate.decide(prov())).code).toBe("elig-expired");
+    expect(r.alerts.map((a) => a.code)).toContain("elig-pin-restored");
+    expect(JSON.parse(readFileSync(vol.pinPath, "utf8"))).toMatchObject({ floor: 3, epoch: 1, seq: 6, withdrawn: [d(9)] });
+  });
+
+  // ADR-0182 D2 :73, :75, :90; ADR-0184 Amendment 1 (v): a verified index pins and records its withdrawals even when it
+  // fails freshness or the clock check; the refused index must not let an older one re-admit a withdrawn digest.
+  for (const [name, over, rigo] of [
+    ["future-issued", { issued_at: iso(10 * 60_000), expires: iso(5 * H) }, {}],
+    ["expired", { issued_at: iso(-7 * H), expires: iso(-H) }, {}],
+    ["TTL too long", { issued_at: iso(-H), expires: iso(6 * H) }, {}],
+    ["clock check unset", {}, { clockCheck: null }],
+  ] as const) {
+    it(`elig-withdrawn-pinned: a withdrawal in a verified ${name} index is recorded and pinned; the older index cannot re-admit it`, async () => {
+      const seq1 = index(payload({ entries: [entry(), entry({ digest: d(2), release_seq: 2 })] }), [k1]);
+      await opened([seq1]);
+      const seq2 = index(payload({ seq: 2, ...over, entries: [entry({ state: "withdrawn", withdrawn_ref: "w1" }), entry({ digest: d(2), release_seq: 2 })] }), [k1]);
+      const r = await opened([seq2], rigo);
+      expect((await r.gate.decide(prov(d(1)))).ok).toBe(false);
+      expect(r.gate.pinned()).toMatchObject({ epoch: 1, seq: 2, withdrawn: [d(1)] });
+      expect(auditRows("elig_withdrawn_seen").flatMap((x) => x.digests)).toContain(d(1));
+      const back = await opened([seq1]);
+      expect((await back.gate.decide(prov(d(1)))).code).toBe("elig-seq-replay");
+      back.source.items = [index(payload({ seq: 3, entries: [entry(), entry({ digest: d(2), release_seq: 2 })] }), [k1])];
+      expect((await back.gate.decide(prov(d(1)))).code).toBe("elig-withdrawn-pinned");
+    });
+  }
+
+  it("elig-seq-fork: two verified indexes in the store with one pair and different payloads are refused, in either order", async () => {
+    const a = index(payload({ seq: 3 }), [k1]);
+    const b = index(payload({ seq: 3, d9_determination_ref: "d9-det-2" }), [k1]);
+    const top = index(payload({ seq: 4 }), [k1]);
+    for (const items of [[a, b], [b, a], [top, a, b], [a, top, b]]) {
+      const t2 = tempDir(), v2 = new Volume(t2.dir);
+      const r = gateOn(v2, [k1], { source: new MemSource(items) });
+      await r.gate.open();
+      expect((await r.gate.decide(prov())).code).toBe("elig-seq-fork");
+      expect(r.alerts.map((x) => x.code)).toContain("elig-seq-fork");
+      expect(r.gate.pinned()).toMatchObject({ seq: null });
+      v2.close(); t2.cleanup();
+    }
   });
 
   it("elig-withdrawn-pinned: a digest seen withdrawn is refused for ever, even after the set is lost and a stolen-key index omits it", async () => {
@@ -586,6 +647,33 @@ describe("gate lifecycle", () => {
     const { gate } = gateOn(vol, [k1], { source: new MemSource([index(payload(), [k1])]) });
     expect((await gate.decide(prov())).code).toBe("elig-not-open");
   });
+  it("a refusal writes its elig_decision audit row", async () => {
+    const { gate } = await opened([index(payload(), [k1])]);
+    expect((await gate.decide(prov("estate-image:latest"))).code).toBe("elig-tag");
+    expect((await gate.decide(prov(d(77)))).code).toBe("elig-no-record");
+    expect(auditRows("elig_decision").map((r) => r.code)).toEqual(["elig-tag", "elig-no-record"]);
+  });
+
+  it("an exception inside a decision (alert sink down) is a refusal, and it is audited", async () => {
+    await opened([index(payload(), [k1])]);
+    const r = gateOn(vol, [k1], { source: new MemSource([index(payload({ seq: 2, floor: 11 }), [k1])]), alertThrows: true });
+    await r.gate.open().catch(() => undefined);
+    const dec = await r.gate.decide(prov());
+    expect(dec).toMatchObject({ ok: false, code: "elig-internal-error" });
+    expect(auditRows("elig_decision").at(-1)).toMatchObject({ code: "elig-internal-error" });
+    expect(await r.gate.selectTarget("e1")).toMatchObject({ ok: false, code: "elig-internal-error" });
+  });
+
+  it("issued_at and expires must be UTC times written with Z; anything else refuses the index", async () => {
+    for (const t of ["2026-12-20T11:00:00+00:00", "2026-12-20T11:00:00", "2026-02-30T11:00:00Z", "2026-12-20 11:00:00Z"]) {
+      const t2 = tempDir(), v2 = new Volume(t2.dir);
+      const { gate } = gateOn(v2, [k1], { source: new MemSource([index(payload({ issued_at: t }), [k1])]) });
+      await gate.open();
+      expect((await gate.decide(prov())).code).toBe("elig-malformed");
+      v2.close(); t2.cleanup();
+    }
+  });
+
   it("an unreadable pin record refuses start and is not treated as lost", async () => {
     await opened([index(payload(), [k1])]);
     writeFileSync(vol.pinPath, '{"floor":1,"floor":2}');

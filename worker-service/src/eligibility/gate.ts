@@ -13,7 +13,7 @@ import { appendAudit, verifyAudit } from "../audit";
 import type { DatabaseSync } from "../db";
 import { isObject, parseStrict, type Json } from "./json";
 import { PinUnreadable } from "./pin";
-import { parsePolicy } from "./policy";
+import { parsePolicy, type TrustPolicy } from "./policy";
 import { checkBound, rollbackRule } from "./rollback";
 import {
   EligibilityError, pass, refuse,
@@ -73,6 +73,32 @@ function readAuditPins(db: DatabaseSync): AuditPins {
   return out;
 }
 
+/** Any exception inside a decision (store, audit or alert sink) is a refusal (fail closed). */
+const internal = (e: unknown): Result<VerifiedIndex> =>
+  refuse("elig-internal-error", `decision failed: ${e instanceof Error ? e.message : "error"}`);
+
+/**
+ * Verify every envelope; the highest verified pair; a fork if any two verified payloads share a pair with different
+ * hashes (independent of the order the store lists them in); the first refusal for an all-invalid store.
+ */
+function scan(items: Uint8Array[], policy: TrustPolicy):
+  { top: VerifiedIndex | null; firstRefusal: Result<VerifiedIndex> | null; fork: VerifiedIndex | null } {
+  let top: VerifiedIndex | null = null;
+  let firstRefusal: Result<VerifiedIndex> | null = null;
+  let fork: VerifiedIndex | null = null;
+  const byPair = new Map<string, string>();
+  for (const it of items) {
+    const v = verifyIndex(it, policy);
+    if (!v.ok) { firstRefusal ??= v; continue; }
+    const key = `${v.value.pair.epoch}:${v.value.pair.seq}`;
+    const seen = byPair.get(key);
+    if (seen !== undefined && seen !== v.value.payloadHash) fork ??= v.value;
+    byPair.set(key, v.value.payloadHash);
+    if (!top || cmpPair(v.value.pair, top.pair) > 0) top = v.value;
+  }
+  return { top, firstRefusal, fork };
+}
+
 export class EligibilityGate {
   private readonly pinStore: PinStore;
   private opened = false;
@@ -106,9 +132,9 @@ export class EligibilityGate {
     this.lost = this.file === null && (this.audit.pair !== null || this.audit.floor !== null || this.audit.withdrawn.size > 0);
     const items = this.o.source ? await this.readStore() : [];
     if (items === null) throw new EligibilityError("elig-pin-store-unreadable", "release-index store cannot be read");
-    const top = this.highest(items);
     const dep = this.o.deploySupplied;
     if (dep && (dep.floor !== undefined || dep.epoch !== undefined || dep.seq !== undefined || dep.withdrawn !== undefined)) {
+      const top = this.highest(items); // a fork in the store refuses start here (elig-seq-fork)
       if (!top) throw new EligibilityError("elig-pin-empty-store", "a deployment-supplied pin value with an empty store");
       const w = withdrawnOf(top.index);
       const differs =
@@ -123,12 +149,17 @@ export class EligibilityGate {
 
   /** Decide one provision or upgrade. Every decision, pass or refusal, is audited. */
   async decide(req: ImageRequest): Promise<Decision> {
-    const r = await this.evaluate(req);
+    let r: Result<VerifiedIndex>;
+    try { r = await this.evaluate(req); } catch (e) { r = internal(e); }
     return this.record(req.action, req.estate, req.image, r);
   }
 
   /** ADR-0182 D6: the highest eligible target the estate may move to, or `elig-no-safe-target` (the estate stays on L). */
   async selectTarget(estate: string): Promise<Decision> {
+    try { return await this.selectTargetInner(estate); } catch (e) { return this.record("upgrade", estate, "", internal(e)); }
+  }
+
+  private async selectTargetInner(estate: string): Promise<Decision> {
     const pre = await this.prepare();
     if (!pre.ok) return this.record("upgrade", estate, "", pre);
     let live: string | null = null;
@@ -147,7 +178,13 @@ export class EligibilityGate {
     const code: Code = r.ok ? "elig-pass" : r.code;
     const detail = r.ok ? "eligible" : r.detail;
     const digest = REF_RE.exec(image)?.[1];
-    appendAudit(this.o.db, "elig_decision", { action, estate, image: digest ?? "(not a digest)", code, epoch: pair?.epoch ?? null, seq: pair?.seq ?? null });
+    const row = { action, estate, image: digest ?? "(not a digest)", code, epoch: pair?.epoch ?? null, seq: pair?.seq ?? null };
+    try {
+      appendAudit(this.o.db, "elig_decision", row);
+    } catch {
+      // Best effort: a pass that cannot be audited is refused; a refusal stands whether or not its row was written.
+      if (r.ok) return { ok: false, code: "elig-internal-error", detail: "the decision could not be audited", digest };
+    }
     return { ok: r.ok, code, detail, digest, pair };
   }
 
@@ -159,12 +196,9 @@ export class EligibilityGate {
   private highest(items: Uint8Array[]): VerifiedIndex | null {
     const pol = parsePolicy(this.o.trust.policy);
     if (!pol.ok) return null;
-    let top: VerifiedIndex | null = null;
-    for (const it of items) {
-      const v = verifyIndex(it, pol.value);
-      if (v.ok && (!top || cmpPair(v.value.pair, top.pair) > 0)) top = v.value;
-    }
-    return top;
+    const s = scan(items, pol.value);
+    if (s.fork) throw new EligibilityError("elig-seq-fork", "two verified indexes in the store share a pair with different payloads");
+    return s.top;
   }
 
   /** Preconditions shared by every decision, then a fresh read of the store and the pin step. */
@@ -176,10 +210,13 @@ export class EligibilityGate {
     return this.refresh(items);
   }
 
-  /** Verify, apply K4 and the pin rules to the highest verified index, check freshness, then grow the set and pin. */
+  /**
+   * Verify, apply K4 and the pin rules to the highest verified index, grow the withdrawn set and advance the pin, then
+   * apply the clock and freshness rules. ADR-0182 D2: the pin advances to every verified index read ("an expired or
+   * absent index is an empty store for eligibility only, never for pinning"); only K4 and the pair and floor rules
+   * stop a verified index from pinning. The clock and freshness gate eligibility only.
+   */
   private async refresh(items: Uint8Array[]): Promise<Result<VerifiedIndex>> {
-    // R6: nothing is decided or pinned from a freshness test on an unchecked clock.
-    if (!this.o.clockCheck || this.o.clockCheck() !== true) return refuse("elig-clock-unset", "the worker clock check is unset or failing");
     const pol = parsePolicy(this.o.trust.policy);
     if (!pol.ok) return pol;
     const policy = pol.value;
@@ -187,12 +224,11 @@ export class EligibilityGate {
     if (ceiling === null || !Number.isSafeInteger(ceiling)) {
       return refuse("elig-floor-ceiling-unset", "the worker image carries no floor_ceiling");
     }
-    let top: VerifiedIndex | null = null;
-    let firstRefusal: Result<VerifiedIndex> | null = null;
-    for (const it of items) {
-      const v = verifyIndex(it, policy);
-      if (!v.ok) { firstRefusal ??= v; continue; }
-      if (!top || cmpPair(v.value.pair, top.pair) > 0) top = v.value;
+    const { top, firstRefusal, fork } = scan(items, policy);
+    if (fork) {
+      const at = { payload_hash: fork.payloadHash, epoch: fork.pair.epoch, seq: fork.pair.seq };
+      this.o.alert({ code: "elig-seq-fork", ...at, detail: "two verified indexes in the store share a pair with different payloads" });
+      return refuse("elig-seq-fork", "two verified indexes in the store share a pair with different payloads");
     }
     if (!top) return firstRefusal ?? refuse("elig-no-record", "the release-index store is empty");
     const ix = top.index;
@@ -224,15 +260,6 @@ export class EligibilityGate {
     }
     if (eff.floor !== null && ix.floor < eff.floor) return below("elig-floor-rollback", `index floor ${ix.floor} is below the pinned floor`);
 
-    // ADR-0182 D2 freshness.
-    if (policy.skewS === null) return refuse("elig-clock-unset", "the policy sets no skew");
-    if (policy.maxTtlS === null || policy.reissueIntervalS === null) return refuse("elig-ttl-unset", "max_ttl or the re-issue interval is unset");
-    const now = this.o.clock.now().getTime();
-    const issued = Date.parse(ix.issued_at), expires = Date.parse(ix.expires);
-    if (issued > now + policy.skewS * 1000) return refuse("elig-future-issued", "issued_at is beyond the clock plus skew");
-    if (expires - issued > policy.maxTtlS * 1000) return refuse("elig-ttl-too-long", "expires - issued_at is above max_ttl");
-    if (expires <= issued || now >= expires) return refuse("elig-expired", "the highest verified index has expired");
-
     // Durable advance: the withdrawn set first (Amendment 1 (v)), then the pin. Each audited before its file write.
     const w = withdrawnOf(ix);
     const fresh = w.filter((x) => !eff.withdrawn.includes(x));
@@ -259,6 +286,18 @@ export class EligibilityGate {
       this.lost = false;
       this.o.alert({ code: "elig-pin-restored", ...at, detail: "pin restored from the store at or above the audit maximum" });
     }
+
+    // Eligibility only, after the durable advance. R6: no decision on an unchecked clock (elig-clock-unset).
+    if (!this.o.clockCheck || this.o.clockCheck() !== true) return refuse("elig-clock-unset", "the worker clock check is unset or failing");
+    // ADR-0182 D2 freshness (:71). An expired highest index is an empty store for eligibility; the refusal keeps the
+    // test name `elig-expired` (ADR-0182 :71 first sentence; ADR-0166 :375), and no lower seq is used instead.
+    if (policy.skewS === null) return refuse("elig-clock-unset", "the policy sets no skew");
+    if (policy.maxTtlS === null || policy.reissueIntervalS === null) return refuse("elig-ttl-unset", "max_ttl or the re-issue interval is unset");
+    const now = this.o.clock.now().getTime();
+    const issued = Date.parse(ix.issued_at), expires = Date.parse(ix.expires);
+    if (issued > now + policy.skewS * 1000) return refuse("elig-future-issued", "issued_at is beyond the clock plus skew");
+    if (expires - issued > policy.maxTtlS * 1000) return refuse("elig-ttl-too-long", "expires - issued_at is above max_ttl");
+    if (expires <= issued || now >= expires) return refuse("elig-expired", "the highest verified index has expired");
     return pass(top);
   }
 

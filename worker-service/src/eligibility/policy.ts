@@ -12,6 +12,7 @@ export const POLICY_TYPE = "ff.estate-trust-policy.v1";
 const FIELDS = ["type", "keys", "signing_key_id", "revoked_key_ids", "threshold", "max_ttl_s", "skew_s",
   "reissue_interval_s", "genesis_seq", "adapt_caddy_digest", "ignored_withdrawals", "reattest_c0"] as const;
 const KEY_FIELDS = ["keyid", "public_key", "epoch"] as const;
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 export interface PolicyKey { keyid: string; publicKey: KeyObject; raw: string; epoch: number; revoked: boolean }
 
@@ -71,6 +72,12 @@ export function parsePolicy(bytes: Uint8Array | null): Result<TrustPolicy> {
   }
   // A revoked key-id keeps its public key and epoch in the policy (Amendment 1 (i), D4 append).
   for (const r of revoked) if (!keys.has(r)) return bad(`revoked key-id ${r} is not listed with its key and epoch`);
+  // A revoked key's public key is never reused under another key-id (a revocation could otherwise be undone by renaming).
+  for (const k of keys.values()) {
+    if (k.revoked && [...keys.values()].some((o) => o.keyid !== k.keyid && o.raw === k.raw)) {
+      return bad(`revoked key-id ${k.keyid}'s public key is reused under another key-id`);
+    }
+  }
   const active = [...keys.values()].filter((k) => !k.revoked);
   if (active.length === 0) return bad("has no active key");
   if (typeof v.signing_key_id !== "string" || !active.some((k) => k.keyid === v.signing_key_id)) {
@@ -82,8 +89,12 @@ export function parsePolicy(bytes: Uint8Array | null): Result<TrustPolicy> {
   for (const f of ["max_ttl_s", "skew_s", "reissue_interval_s", "genesis_seq"] as const) {
     if (!optPosInt(v[f])) return bad(`${f} is not a positive integer or null`);
   }
-  if (!(v.adapt_caddy_digest === null || typeof v.adapt_caddy_digest === "string")) return bad("adapt_caddy_digest is malformed");
-  if (!Array.isArray(v.ignored_withdrawals)) return bad("ignored_withdrawals is not a list");
+  // D4 fields the release job uses: both are digests (D3 Provenance 4: caddy "pinned by digest"; D2: an ignored
+  // withdrawal is listed by its OCI manifest digest). The worker refuses a policy in which either is malformed.
+  if (typeof v.adapt_caddy_digest !== "string" || !DIGEST.test(v.adapt_caddy_digest)) return bad("adapt_caddy_digest is not a sha256 digest");
+  if (!isStrList(v.ignored_withdrawals) || !v.ignored_withdrawals.every((x) => DIGEST.test(x))) {
+    return bad("ignored_withdrawals is not a list of distinct sha256 digests");
+  }
   return pass({
     keys, signingKeyId: v.signing_key_id, revoked, threshold: v.threshold,
     maxTtlS: v.max_ttl_s as number | null, skewS: v.skew_s as number | null,

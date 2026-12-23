@@ -72,8 +72,15 @@ Tests: `tests/worker-service/` (run by the repository's `npx vitest run`). `test
   listed in the order added) is this module's, and the release job must read the same one; the A8 record (pin and
   withdrawn set) is its own file (`FilePinStore`), apart from the audit log in the store, so the store schema does not
   change; the effective pin is the higher of that file and the audit log (`elig_pin`, `elig_withdrawn_seen` rows);
-  nothing is pinned from an expired index or without the R6 clock check; `floor` and `floor_version` are integers;
-  refusals not named by an ADR test are `elig-malformed`, `elig-pin-record-unreadable` and `elig-not-open`.
+  every verified index that passes K4 and the pair and floor rules grows the withdrawn set and then advances the pin,
+  even when it is expired, future-issued or over `max_ttl` or the R6 clock check is unset (ADR-0182 D2: "empty store
+  for eligibility only, never for pinning"); the clock and freshness gate eligibility only; two verified indexes in
+  the store with one pair and different payloads refuse (`elig-seq-fork`); any exception inside a decision is a
+  refusal and is audited; `floor` and `floor_version` are integers; refusals not named by an ADR test are
+  `elig-malformed`, `elig-pin-record-unreadable`, `elig-not-open` and `elig-internal-error`.
+- **Eligibility and backup (for the backup owner):** the pin file is not in the backup. After a store restore with the
+  pin file lost, the pin falls back to the audit maximum at backup time and is restored from the next verified index at
+  or above it, with an `elig-pin-restored` alert (A8 permits this; a lower store refuses every image).
 - **Eligibility (not built):** wiring into `main.ts` and the job path (C-W4-51/52, C-W4-39); the registry reader
   (c4, not minted, ADR-0182 D8); the Fly API reader for the live image and private addresses; the R6 clock check
   (open value: until set every image is refused, `elig-clock-unset`); the trust policy and floor record with
