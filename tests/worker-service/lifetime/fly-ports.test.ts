@@ -5,6 +5,7 @@ import { verifyAudit } from "../../../worker-service/src/audit.ts";
 import { flyLifetimePorts, type FlyPortsDeps } from "../../../worker-service/src/lifetime/fly-ports.ts";
 import { loadEstate, putEstate } from "../../../worker-service/src/lifetime/persist.ts";
 import { reconcileOnce } from "../../../worker-service/src/lifetime/reconcile.ts";
+import { Serial } from "../../../worker-service/src/serial.ts";
 import type { Input } from "../../../worker-service/src/lifetime/types.ts";
 import { loadProvisioning, saveProvisioning } from "../../../worker-service/src/provision/persist.ts";
 import { MAX_POLLS, RENEW_PY, SELF_AGENTS, newAppName } from "../../../worker-service/src/provision/steps.ts";
@@ -28,9 +29,18 @@ async function rig(over: Partial<FlyPortsDeps> = {}) {
   let exportJobs = 0;
   const seen: { services: unknown; state: unknown }[] = [];
   const base = w.deps(t.r.db);
+  // This estate's gateway answers only: every sweep also re-sends each stored estate's answer (C-W4-27).
+  const answers: string[] = [];
+  const stopEffects: FlyPortsDeps["stopEffects"] = (estate) => {
+    const s = base.stopEffects!(estate);
+    return { ...s, setGatewayAnswer: async (a) => {
+      if (estate.estate_id === EST) answers.push(a.answer);
+      return s.setGatewayAnswer(a);
+    } };
+  };
   const deps: FlyPortsDeps = {
     db: t.r.db, lease: base.lease, fly: w.fly, fetch, config: base.config, secrets: base.secrets,
-    nowMs: base.nowMs, sleep: base.sleep, alert: base.alert, stopEffects: base.stopEffects!,
+    nowMs: base.nowMs, sleep: base.sleep, alert: base.alert, stopEffects,
     runExportJob: async () => {
       exportJobs++;
       timeline.push("exportJob");
@@ -41,10 +51,11 @@ async function rig(over: Partial<FlyPortsDeps> = {}) {
   const machine = () => w.fly.machines.get(APP)![0]!;
   let seq = 5;
   let input: Input = { type: "none" };
+  let serial = new Serial(); // per process: a crashed sweep's lock dies with it (restart)
   const sweep = async () => {
     const out = await reconcileOnce({
       enabled: true, db: t.r.db, lease: base.lease, nowS: () => Math.floor(w.ms / 1000), alert: base.alert,
-      recordFor: async () => input, ports: flyLifetimePorts(deps),
+      recordFor: async () => input, ports: flyLifetimePorts(deps), serial,
     });
     return out.estates.find((e) => e.estate_id === EST)!.outcome;
   };
@@ -60,9 +71,10 @@ async function rig(over: Partial<FlyPortsDeps> = {}) {
     timeline.length = 0;
     w.fly.calls.length = 0;
     w.stopped.length = 0;
+    answers.length = 0;
   };
   const life = () => loadEstate(t.r.db, EST)!;
-  const gateway = () => w.stopped.filter(([n]) => n === "gatewayAnswer").map(([, a]) => a.answer);
+  const gateway = () => [...answers];
   const text = () => JSON.stringify([
     w.alerts,
     t.r.db.prepare("SELECT body FROM audit_log").all(),
@@ -71,7 +83,7 @@ async function rig(over: Partial<FlyPortsDeps> = {}) {
     t.r.db.prepare("SELECT body FROM provision_estates").all(),
   ]);
   return { t, w, deps, machine, sweep, record, stop, life, gateway, timeline, text, seen,
-    exportJobs: () => exportJobs, setInput: (i: Input) => { input = i; } };
+    exportJobs: () => exportJobs, setInput: (i: Input) => { input = i; }, restart: () => { serial = new Serial(); } };
 }
 
 const noSecrets = (s: string) => {
@@ -143,7 +155,7 @@ describe("resume", () => {
     expect(last("setSecrets")).toBeLessThan(last("updateMachine"));
     expect(last("updateMachine")).toBeLessThan(at("GET /gateway/health"));
     expect(last("GET /gateway/health")).toBeLessThan(at("gatewayAnswer"));
-    expect(r.gateway()).toEqual(["open"]);
+    expect(r.gateway()).toEqual(["open", "open"]); // the resume's, then the end-of-sweep re-send of the stored answer
     noSecrets(r.text());
     verifyAudit(r.t.r.db);
   });
@@ -155,7 +167,7 @@ describe("resume", () => {
     expect(r.life().destroy_hold).toMatchObject({ reason: "resume failed" });
     expect(r.machine().state).toBe("stopped");
     expect(r.machine().config.services!.every((s: any) => s.autostart === false)).toBe(true);
-    expect(r.gateway()).toEqual([]);
+    expect(r.gateway()).toEqual(["stopped"]); // never opened: only the end-of-sweep re-send of the stored answer
     expect(r.w.alerts.join()).toContain("resume failed");
   };
 
@@ -265,7 +277,7 @@ describe("export-only", () => {
     r.w.fly.wake(APP);
     expect(r.machine().state).toBe("stopped");
     expect(r.life()).toMatchObject({ state: "stopped", stop_reason: "failed_renewal" });
-    expect(r.gateway()).toEqual([]);
+    expect(r.gateway()).not.toContain("open");
 
     // a later payment puts the public services back
     r.record("active");
@@ -356,6 +368,7 @@ describe("a stop is owed until confirmed", () => {
     r.record("active");
     void r.sweep();
     await reached;
+    r.restart();
     r.w.fly.after = () => {};
     r.setInput({ type: "none" });
   };
@@ -377,7 +390,7 @@ describe("a stop is owed until confirmed", () => {
     await r.sweep();
     expect(r.machine().state).toBe("stopped");
     expect(r.life().stop_owed).toBeUndefined();
-    expect(r.gateway()).toEqual(["stopped"]);
+    expect(r.gateway()).toEqual(["stopped", "stopped"]); // the confirmed stop's, then the end-of-sweep re-send
     verifyAudit(r.t.r.db);
   });
 

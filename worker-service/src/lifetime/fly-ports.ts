@@ -157,7 +157,7 @@ export function flyLifetimePorts(deps: FlyPortsDeps): (estate: EstateRecord) => 
       runExportJob: async () => deps.runExportJob(estate),
       addonsDormant: async () => deps.stopEffects(estate).addonsDormant(),
       setGatewayAnswer: async (a) => deps.stopEffects(estate).setGatewayAnswer(a),
-      requestNotice: async (notice, record) => deps.stopEffects(estate).requestNotice(notice, record),
+      requestNotice: async (notice, record, request) => deps.stopEffects(estate).requestNotice(notice, record, request),
       alert: deps.alert,
     };
   };

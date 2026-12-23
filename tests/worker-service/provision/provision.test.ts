@@ -6,6 +6,8 @@ import { advance, drive, provisioningEnabled, resume } from "../../../worker-ser
 import { jobTrace, loadProvisioning, saveProvisioning, StaleWrite } from "../../../worker-service/src/provision/persist.ts";
 import { loadFlyConfig, MAX_ATTEMPTS, MAX_POLLS, STEPS, newAppName } from "../../../worker-service/src/provision/steps.ts";
 import { loadEstate, putEstate } from "../../../worker-service/src/lifetime/persist.ts";
+import { ExpirySweeper, type Ports as ExpiryPorts } from "../../../worker-service/src/expiry.ts";
+import { fakePorts } from "../lifetime/helpers.ts";
 import { estateFixture } from "../intake/estate.ts";
 import { NOW, ORG, claims } from "../intake/helpers.ts";
 import { EST, ORG2, OUTPUT_MARK, SECRET, TOKEN, world } from "./helpers.ts";
@@ -100,7 +102,7 @@ describe("trace and audit", () => {
     expect(t.estate()!.error).toContain(errorCode);
     expect(t.jobRows(p.jobId)).toEqual([expect.objectContaining({ outcome: "error", code: errorCode })]);
     expect(JSON.stringify([t.estate(), t.r.auditRows(), t.w.posts])).not.toContain(OUTPUT_MARK);
-    expect(loadEstate(t.r.db, EST)!.state).toBe("provisioning");
+    expect(loadEstate(t.r.db, EST)!.state).toBe("provision-failed");
   });
 
   it("a failed Fly call is traced as failed and its message is not kept", async () => {
@@ -484,9 +486,13 @@ describe("a stop owed at ready (T3 row 2b) takes the lifetime stop", () => {
     expect(s.t.w.stopped).toEqual([
       ["addonsDormant", EST], ["gatewayAnswer", { answer: "stopped", reason: "failed_renewal" }], ["notice", "stop"],
     ]);
-    expect(loadEstate(s.t.r.db, EST)).toMatchObject({
+    const life = loadEstate(s.t.r.db, EST)!;
+    expect(life).toMatchObject({
       state: "stopped", stop_reason: "failed_renewal", notice_stop_sent_at: expect.any(Number),
+      notice_stop_accepted: { request_id: life.notice_stop_request_id },
     });
+    // Row 2b sends no ready confirmation (expiry.ts markReady), so none is owed: the field stays unset.
+    expect(life.ready_asserted).toBeUndefined();
     expect(s.jobs()).toHaveLength(1);
   });
 
@@ -560,6 +566,135 @@ describe("a stop owed at ready (T3 row 2b) takes the lifetime stop", () => {
     s.t.w.ms += HOURS;
     await s.go();
     expect(loadEstate(s.t.r.db, EST)!.state).toBe("stopped");
+  });
+});
+
+/** The expiry sweeper (C-W4-27) over the worker store, with its outside ports faked. */
+function sweeperOver(t: ReturnType<typeof world>) {
+  const asserted: string[] = [];
+  const alerts: string[] = [];
+  const clock = { wall: Math.floor(t.w.ms / 1000), boot: 1000 };
+  const ports: ExpiryPorts = {
+    effects: () => fakePorts(),
+    notice: async () => { throw new Error("no notice expected"); },
+    assertReady: async (e) => { asserted.push(e.estate_id); return { assertion_id: "[fixture]-assertion", accepted_at: "[fixture]-at" }; },
+    paidState: async () => "not_upgraded",
+    trustedTime: async () => clock.wall,
+    guardAct: () => { if (!t.w.leased) throw new Error("no lease"); },
+    alert: (c) => { alerts.push(c); },
+    newRequestId: () => "[fixture]-request",
+  };
+  const sweeper = new ExpirySweeper({
+    db: t.r.db, ports, wall: { nowEpochS: () => clock.wall }, boot: { nowS: () => clock.boot },
+    config: { intervalS: 300, skewToleranceS: 5 },
+  });
+  const sweeps = async (n: number) => { for (let i = 0; i < n; i++) { await sweeper.sweep(); clock.wall += 300; clock.boot += 300; } };
+  const transitions = (event: string) => t.r.auditRows()
+    .filter((x) => x.kind === "lifetime_transition" && JSON.parse(x.body).event === event);
+  return { asserted, alerts, sweeps, transitions };
+}
+
+describe("ready confirmation of a worker-provisioned estate (row 2)", () => {
+  it("a Sandbox provisioned here is confirmed exactly once across several sweeps", async () => {
+    const t = world({}, (w) => { w.profile = "sandbox"; });
+    await t.send("provision");
+    expect(loadEstate(t.r.db, EST)).toMatchObject({ state: "running", ready_asserted: null });
+    const s = sweeperOver(t);
+    await s.sweeps(4);
+    expect(s.asserted).toEqual([EST]);
+    expect(s.transitions("ready_asserted")).toHaveLength(1);
+    expect(loadEstate(t.r.db, EST)!.ready_asserted).toEqual({ assertion_id: "[fixture]-assertion", accepted_at: "[fixture]-at" });
+    expect(s.alerts).toEqual([]);
+  });
+});
+
+describe("a final provisioning failure (T3 row 3)", () => {
+  /** Bootstrap always fails: the machine exists by then. */
+  const atBootstrap = (over: Parameters<typeof world>[0] = {}) => {
+    const t = world(over, (w) => { w.profile = "sandbox"; });
+    const ok = t.w.fly.execResult;
+    t.w.fly.execResult = (cmd) => cmd[0] === "python3" ? { exit_code: 1, stdout: "", stderr: "" } : ok(cmd);
+    return t;
+  };
+  const machine = (t: ReturnType<typeof world>) => t.w.fly.machines.get(APP)![0]!;
+  const autostart = (t: ReturnType<typeof world>) => (machine(t).config.services ?? []).map((x: any) => x.autostart);
+
+  it("stops the machine durably, then marks provision-failed, then closes the job", async () => {
+    const t = atBootstrap();
+    const seen: string[] = [];
+    t.w.fly.before = (m) => { if (m === "stopMachine") seen.push(loadEstate(t.r.db, EST)!.state); };
+    const p = await t.send("provision");
+    expect(seen).toEqual(["provisioning"]); // not marked before the stop
+    expect([machine(t).state, autostart(t)]).toEqual(["stopped", [false]]);
+    expect(loadEstate(t.r.db, EST)).toMatchObject({ state: "provision-failed", ready_at: null, expires_at: null });
+    const kinds = t.r.auditRows().map((x) => x.kind === "lifetime_transition" ? JSON.parse(x.body).event : x.kind)
+      .filter((k) => k === "provision_failed" || k === "provision_job");
+    expect(kinds).toEqual(["provision_failed", "provision_job"]);
+    expect(t.jobRows(p.jobId)).toEqual([expect.objectContaining({ outcome: "error", code: "bootstrap_failed" })]);
+    const n = t.w.fly.calls.length;
+    await t.resume();
+    expect(t.w.fly.calls).toHaveLength(n); // done: nothing more is called
+    expect(t.jobRows(p.jobId)).toHaveLength(1);
+  });
+
+  it("a failed stop alerts, keeps provisioning and the job open, and the next settle retries it", async () => {
+    const t = atBootstrap();
+    t.w.fly.before = (m) => { if (m === "stopMachine") throw new Error("down"); };
+    const p = await t.send("provision");
+    expect(loadEstate(t.r.db, EST)!.state).toBe("provisioning");
+    expect(t.jobRows(p.jobId)).toEqual([]);
+    expect(t.w.alerts.filter((a) => a.startsWith("provision_failed_stop_failed"))).toHaveLength(1);
+    t.w.fly.before = () => {};
+    await t.resume();
+    expect(machine(t).state).toBe("stopped");
+    expect(loadEstate(t.r.db, EST)!.state).toBe("provision-failed");
+    expect(t.jobRows(p.jobId)).toEqual([expect.objectContaining({ outcome: "error", code: "bootstrap_failed" })]);
+  });
+
+  it("a lease lost during the stop makes no further call and no alert; marked once it is back", async () => {
+    const t = atBootstrap();
+    t.w.fly.after = (m) => { if (m === "stopMachine") t.w.leased = false; };
+    const p = await t.send("provision");
+    const names = t.w.fly.names();
+    expect(names.slice(names.lastIndexOf("stopMachine") + 1)).toEqual([]);
+    expect(loadEstate(t.r.db, EST)!.state).toBe("provisioning");
+    expect(t.jobRows(p.jobId)).toEqual([]);
+    expect(t.w.alerts.some((a) => a.startsWith("provision_failed_"))).toBe(false);
+    t.w.fly.after = () => {};
+    t.w.leased = true;
+    await t.resume();
+    expect(loadEstate(t.r.db, EST)!.state).toBe("provision-failed");
+    expect(t.jobRows(p.jobId)).toHaveLength(1);
+  });
+
+  it("no machine yet: no stop call, marked provision-failed", async () => {
+    const t = world();
+    t.w.fly.before = (m) => { if (m === "createVolume") throw new Error("down"); };
+    const p = await t.send("provision");
+    expect(t.w.fly.names().filter((m) => ["listMachines", "updateMachine", "stopMachine", "waitMachine"].includes(m))).toEqual([]);
+    expect(loadEstate(t.r.db, EST)!.state).toBe("provision-failed");
+    expect(t.jobRows(p.jobId)).toEqual([expect.objectContaining({ outcome: "error" })]);
+  });
+
+  it("an automatic retry pending: stays provisioning, no stop, job open", async () => {
+    const t = atBootstrap({ paid: async () => true });
+    const p = await t.send("provision");
+    expect(t.estate()).toMatchObject({ status: "error", provision_retry: { next_retry_at: expect.any(String) } });
+    expect(t.w.fly.names()).not.toContain("stopMachine");
+    expect(machine(t).state).toBe("started");
+    expect(loadEstate(t.r.db, EST)!.state).toBe("provisioning");
+    expect(t.jobRows(p.jobId)).toEqual([]);
+  });
+
+  it("never starts the Sandbox clock: no expiry, no ready confirmation, nothing done by the sweeper", async () => {
+    const t = atBootstrap();
+    await t.send("provision");
+    expect(loadEstate(t.r.db, EST)).toMatchObject({ state: "provision-failed", ready_at: null, expires_at: null });
+    const s = sweeperOver(t);
+    const before = JSON.stringify(loadEstate(t.r.db, EST));
+    await s.sweeps(3);
+    expect(s.asserted).toEqual([]);
+    expect(JSON.stringify(loadEstate(t.r.db, EST))).toBe(before);
   });
 });
 

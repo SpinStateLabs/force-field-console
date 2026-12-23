@@ -18,6 +18,8 @@ The image must pin the same version. Alternative, to be re-decided before the li
 | `src/lease.ts` | lease manager over a `Receiver` interface and the backup target's epoch fence: counts min(`WORKER_LEASE_S`, `lease_granted_s`) from the send time; `epochs/<epoch+1>` check before each renewal; `guardAct`, `guardDestructive`; stop and alert on a superseded epoch; start refusal when behind; restore only by an explicit job; re-seed from the backup store | D5d; failures (d)-(f), (h), (i), (l), (m) |
 | `src/intake/` | job intake modules (C-W4-51, section below); default off, not wired into `main.ts` | D4a, section 5 item 1 |
 | `src/provision/` | the moved 13-step provisioning machine (C-W4-52, section below); default off, not wired into `main.ts` | D4a, D5a, D5d |
+| `src/expiry.ts` | C-W4-27, the Sandbox timers: clock set once at ready (`expires_at = ready_at + 30 d`, Sandbox only; row 2b and a final provisioning failure never start it), level-triggered sweeper over the lifetime store, export-window notice at `ready_at + 22 d`, day-30 expiry (row 7); sweep interval and skew tolerance are open values that refuse unset. Not started by `main.ts` | ADR-0170 T4, T7, T15, rows 2, 2b, 3, 7; FFE C4 |
+| `src/lifetime/` | the stop transition (rows 7, 8, 8a, 8b, 9, 10, 12, 13), the stop notice and the gateway answer ("expired, upgrade to resume" for `expired`, otherwise "stopped, reason") | ADR-0170 T3; FFE C4 section 2 |
 | `src/main.ts` | process skeleton (the lease manager is not wired into it yet: no receiver to talk to until slice 2b) | - |
 | `fly.toml` | no service block, one volume, the health check under `[checks]` | D4a, D5d "Suspend" |
 
@@ -134,19 +136,19 @@ by the loop budget, so the worker loop runs it beside the intake poll. Nothing c
 
 | # | Step | Source (`src/lib/estates.ts`) | Worker (`src/provision/machine.ts`) | Outside calls |
 |---|---|---|---|---|
-| 1 | `create_app` | :601 | :175 | create app on its own network |
-| 2 | `allocate_ips` | :606 | :181 | list, allocate shared v4 and v6 |
-| 3 | `create_volume` | :616 | :191 | list, create `ff_data` 1 GB |
-| 4 | `set_base_secrets` | :625 | :200 | set `FIELD_SHARED_SECRET` |
-| 5 | `create_machine` | :630 | :205 | list, create (boot posture) |
-| 6 | `wait_boot` | :645 | :225 | three health GETs |
-| 7 | `bootstrap` | :662 | :235 | exec |
-| 8 | `provision_sentinel` | :676 | :248 | exec, set secret |
-| 9 | `provision_gateway` | :677 | :249 | exec, set secret |
-| 10 | `provision_crosswalk` | :678 | :250 | exec, set secret |
-| 11 | `arm` | :692 | :261 | update machine |
-| 12 | `wait_armed` | :698 | :267 | three health GETs |
-| 13 | `done` | :575 | :127 | none |
+| 1 | `create_app` | :601 | :176 | create app on its own network |
+| 2 | `allocate_ips` | :606 | :182 | list, allocate shared v4 and v6 |
+| 3 | `create_volume` | :616 | :192 | list, create `ff_data` 1 GB |
+| 4 | `set_base_secrets` | :625 | :201 | set `FIELD_SHARED_SECRET` |
+| 5 | `create_machine` | :630 | :206 | list, create (boot posture) |
+| 6 | `wait_boot` | :645 | :226 | three health GETs |
+| 7 | `bootstrap` | :662 | :236 | exec |
+| 8 | `provision_sentinel` | :676 | :249 | exec, set secret |
+| 9 | `provision_gateway` | :677 | :250 | exec, set secret |
+| 10 | `provision_crosswalk` | :678 | :251 | exec, set secret |
+| 11 | `arm` | :692 | :262 | update machine |
+| 12 | `wait_armed` | :698 | :268 | three health GETs |
+| 13 | `done` | :575 | :128 | none |
 
 - **Persisted and resumable:** one `provision_estates` row per estate, saved around every step. The 25 s step lease,
   6 attempts, 90 polls, three automatic retries (1 h, 2 h, 4 h) and 12 min loop budget are the source's. A save from a
@@ -158,7 +160,8 @@ by the loop budget, so the worker loop runs it beside the intake poll. Nothing c
   (`network_mismatch`) if the app is on another. Machine metadata is exactly `ff-portal=estate`,
   `profile=<sandbox|individual>`, `org=<organisation id>`. An existing machine without those tags is not adopted.
 - **One estate per organisation.** The app name keeps the source derivation, over the organisation id (host naming:
-  C-W4-19). The lifetime record (C-W4-53) is created as `provisioning` and set `running` at ready; a Sandbox gets
+  C-W4-19). The lifetime record (C-W4-53) is created as `provisioning` and set `running` at ready, with
+  `ready_asserted` null so the C-W4-27 sweeper sends the ready confirmation to billingd once; a Sandbox gets
   `expires_at` = `ready_at` + 30 days.
   `purchase_key` is `org:<id>`, a stand-in: no purchase key reaches the worker (C-W4-18).
 - **Stop owed at ready (T3 row 2b):** decided and executed by the lifetime modules (`decide`, `apply`), so it has the
@@ -166,6 +169,13 @@ by the loop budget, so the worker loop runs it beside the intake poll. Nothing c
   (`src/provision/quiesce.ts`, as the Console's `quiesceMachine`) turns proxy autostart off, stops, waits and reads
   back twice. The other effects go through `StopEffectsPort`. Any failure, a lost lease, or a lifetime record written
   meanwhile leaves the record unmoved (never `running`, never overwritten); the next `resume` decides it again.
+  No ready confirmation is owed for it.
+- **Final failure (T3 row 3):** once no automatic retry is pending, the machine (if one was made) is stopped with the
+  same durable stop, then the lifetime record is marked `provision-failed` (the clock never starts), then the job is
+  closed. A failed stop alerts and leaves the record `provisioning` and the job open for the next settle.
+- **`WORKER_PROVISIONING` stays off** until all of this is live: the ready confirmation to billingd (the C-W4-27
+  sweeper and its signer), the stop path and the failure path, each with its real adapter. Until then no estate is
+  provisioned by the worker.
 
 ### Jobs and refusals
 
@@ -293,3 +303,61 @@ Open:
   holds is for that check. The same check must confirm that Fly's `[checks]` probe reaches a port bound only to
   the private (6PN) address; if it does not, the check fails and the deploy stops (fails closed, nothing exposed).
 - **Image build:** the Dockerfile and the CI digest pin (D3a) come with the image release path.
+
+## C-W4-27 (Sandbox expiry): behaviour and what is owed
+
+The code is built and tested against fakes only (the store is the real one). Cases c1 and c2 of
+`contracts/C4-estate-records.json` drive the tests. The task's Gate (a test estate walks purchase to stop under a
+compressed clock) is met only as a rehearsal against fakes here; the live walk is C-W4-31.
+
+- **One owner each.** `src/expiry.ts` decides when a Sandbox is due and sends the export-window notice. The stop
+  itself, the stop notice and the gateway answer are `src/lifetime/`.
+- **The day-30 stop does not wait for any notice.** The stop and export-window notices are informational (ADR-0170 T7);
+  only destroy is gated on recorded notices. A notice counts as sent only when its stamp and the mail sender's accepted
+  record for that request are both stored (C4 section 0, correction 5); otherwise it is asked again. The stop notice is
+  retried by the lifetime reconciler (`WORKER_LIFETIME_RECONCILER`), the export-window notice by the sweeper.
+- **No stale writes.** Each estate is read again before it is acted on, and every write is compare-and-swap.
+- **One loop at a time.** The sweeper and the lifetime reconciler both hold one in-process lock (`src/serial.ts`) for a
+  whole sweep, so neither sends effects for an estate while the other has effects out on it; the reconciler also runs no
+  effect for a record that changed while the record port was out. Across processes this rests on the lease
+  (ADR-0165 D5d). The lock does not cover a call given up on after its time limit: it can still land later.
+- **Gateway answer is level-triggered.** At the end of every sweep, either loop re-sends each estate's answer from its
+  stored record (`open` for `running`; `stopped` with the reason for `stopped`, `destroy-eligible`,
+  `awaiting-protected-act`, `export-only` and `resuming`), under a live lease. So a late gateway call stands only until
+  the next sweep. This costs one idempotent call per estate per sweep. A failing re-send alerts once per estate.
+- **Lost stop answer.** A `stop_intent` is stored before the machine is stopped. A later sweep finishes the stop if it is
+  still due, or starts the machine again and alerts (`stop_unconfirmed_restarting`) if the estate was upgraded.
+  Add-ons made dormant by the lost stop have no wake port: the alert asks for a check.
+- **Clock.** A new process does nothing until `Ports.trustedTime()` agrees with the wall clock within the skew tolerance
+  (`clock_unverified`). The wall time of the last good sweep is stored, so an earlier clock is refused after a restart
+  too (`clock_backward`). That value gets an audit row on a process's first good sweep only, so later updates of it do
+  not move the store sequence. Within a process the wall clock is checked against the boot clock; a skew refusal
+  (`clock_skew`) is not re-baselined and repeats until the two agree again. To recover, correct the host clock; a
+  restart is accepted only if the corrected clock agrees with the time reference.
+- **Alerts.** A stop notice or ready assertion that keeps failing is asked for every sweep and alerted once (again
+  after a restart, or for a new stop). An estate made ready before `ready_asserted` was recorded is not asserted again.
+- **Ports.** Each port call, in both loops, is bounded (30 s by default; the export job 1 h; both chosen values). The
+  sweeper waits while an export job runs, and refuses further sweeps (`sweep_overlap`) until it has had its turn. A paid-state answer that is neither known
+  value stops nothing (`paid_state_unknown`); a paid-state read that fails or times out stops anyway (row 7).
+- **Residual risks.** A call given up on can still complete later.
+  - A late notice request can send a second mail. It is not cancelled here. De-duplication is owed to the mail adapter
+    and sender (C-W2-30 / C-W4-53). Each retry carries a new request id, so de-duplicating by request id alone does not
+    remove this second mail: the sender also needs to know which estate, notice and stop a request is for.
+  - A late machine stop arriving after the machine was started again is not detected.
+  - A store restored from a backup would re-send answers from old records. The restore wiring must hold the re-send
+    until the fresh record pull (ADR-0170 T2).
+  - A high-water mark stored from a wrong time needs operator correction.
+
+| Owed | Owner |
+|---|---|
+| Adapters behind `Ports.effects` (machine stop and start, gateway, add-ons, stop notice) | C-W4-53 |
+| Notice signer behind `Ports.notice`. The two templates, `estate_export_window_open` and `estate_sandbox_expired`, are in FFE PR 233; their wording is `[placeholder]`. The other stop reasons have no template | C-W2-30 / FFE |
+| Ready-assertion signer behind `Ports.assertReady` (row 2; withheld, billingd refunds under E8b (a)) | billingd / C-W3-17 owner |
+| The time reference behind `Ports.trustedTime` | the wiring item |
+| Starting the sweeper from `main.ts` with the lease manager's `guardAct` | after slice 2b |
+| Row 2a (branch 1b, `capture_failed`) | not built: ADR-0170 row 1b is not decided |
+| C4 section 1 table: the accepted notice records, request ids, `ready_asserted` and `stop_intent` are worker extensions | C4 owner (FFE) |
+
+Sweep values: `WORKER_SWEEP_INTERVAL_S` = 300 and `WORKER_SWEEP_SKEW_TOLERANCE_S` = 30 in `fly.toml` (FFE ADR-0170
+Revision 11, accepted in Revision 12). `main.ts` validates them at start-up only when `WORKER_EXPIRY_SWEEPER` is `on`
+(default off). Overlapping sweeps are refused (`sweep_overlap`).

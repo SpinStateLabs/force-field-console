@@ -5,6 +5,7 @@
 
 import { appendAudit } from "../audit";
 import type { DatabaseSync } from "../db";
+import { markProvisionFailed } from "../expiry.ts";
 import { storedEpoch } from "../lease";
 import { apply, type Ports } from "../lifetime/apply.ts";
 import { decide } from "../lifetime/decide.ts";
@@ -353,7 +354,7 @@ async function stopAtReady(deps: MachineDeps, e: Provisioning, loaded: EstateRec
     stopMachine: () => quiesce(tracedFly(deps, e.job_id), e.app, e.machine_id!, deps.sleep),
     addonsDormant: async () => effects().addonsDormant(),
     setGatewayAnswer: async (a) => effects().setGatewayAnswer(a),
-    requestNotice: async (notice, estate) => effects().requestNotice(notice, estate),
+    requestNotice: async (notice, estate, request) => effects().requestNotice(notice, estate, request),
     alert: deps.alert,
     startMachine: notAStop, remintSelfAgentTokens: notAStop, waitHealthy: notAStop, runExportJob: notAStop,
   };
@@ -370,13 +371,37 @@ async function stopAtReady(deps: MachineDeps, e: Provisioning, loaded: EstateRec
   return true;
 }
 
+/** T3 row 3, a final provisioning failure: the machine (if one was made) is stopped durably first, then the lifetime
+ *  record is marked `provision-failed`; the clock never starts. False: not marked, the job stays open and the next
+ *  settle tries again. A lost lease makes no further call and no alert. */
+async function failAtEnd(deps: MachineDeps, e: Provisioning): Promise<boolean> {
+  if (e.machine_id) {
+    try {
+      await quiesce(tracedFly(deps, e.job_id), e.app, e.machine_id, deps.sleep);
+    } catch (err) {
+      if (!(err instanceof LeaseLost)) deps.alert(`provision_failed_stop_failed: ${e.estate_id}; the machine stop is retried on the next settle`);
+      return false;
+    }
+  }
+  if (!leaseHeld(deps.lease)) return false;
+  try {
+    markProvisionFailed(deps.db, e.estate_id, Math.floor(deps.nowMs() / 1000));
+  } catch {
+    deps.alert(`provision_failed_not_recorded: ${e.estate_id}; decided again on the next settle`);
+    return false;
+  }
+  return true;
+}
+
 /** Finish what a ready or failed estate still owes: the lifetime record and the open job. Safe to repeat. */
 async function settle(deps: MachineDeps, estateId: string): Promise<void> {
   const e = loadProvisioning(deps.db, estateId)?.e;
   if (!e || !leaseHeld(deps.lease)) return;
   const now = new Date(deps.nowMs());
-  // The job's one audit row is written at its end: a failure that an automatic retry can still undo leaves it open.
+  // The job's one audit row is written at its end: a failure that an automatic retry can still undo leaves it open,
+  // and so does a final failure whose machine stop is not yet confirmed.
   if (e.status === "error" && !(e.provision_retry?.next_retry_at && deps.paid)) {
+    if (loadEstate(deps.db, estateId)?.state === "provisioning" && !(await failAtEnd(deps, e))) return;
     closeJob(deps.db, e.job_id, "error", /^([a-z_]+):/.exec(e.error ?? "")?.[1] ?? "step_failed", now);
   }
   if (e.status !== "ready") return;
@@ -384,7 +409,9 @@ async function settle(deps: MachineDeps, estateId: string): Promise<void> {
   if (life?.state === "provisioning") {
     const readyAt = Math.floor(Date.parse(e.ready_at ?? now.toISOString()) / 1000);
     const completed: EstateRecord = { ...life, ready_at: readyAt, expires_at: e.profile === "sandbox" ? readyAt + SANDBOX_SECONDS : null };
-    if (!completed.pending_stop_reason) putEstate(deps.db, { ...completed, state: "running" }, now);
+    // ready_asserted null: the ready confirmation to billingd is owed, and the expiry sweeper sends it (row 2). A stop
+    // at ready (row 2b) sends none, so stopAtReady leaves the field unset.
+    if (!completed.pending_stop_reason) putEstate(deps.db, { ...completed, state: "running", ready_asserted: null }, now);
     else if (!(await stopAtReady(deps, e, life, completed, readyAt))) return;
   }
   closeJob(deps.db, e.job_id, "ready", null, now);
