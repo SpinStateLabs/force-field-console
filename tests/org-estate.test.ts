@@ -1,0 +1,282 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { freshStore, type MemStore } from "./helpers";
+import { estateKey, listEstates } from "../src/lib/estates";
+import {
+  createOrgEstate, getOrgEstate, isOrganisationId, orgEstateKey, parseOrgEstate,
+} from "../src/lib/org-estate";
+import { countEstates, migrateEstates, type EstateMapping } from "../src/lib/estate-migration";
+import { runEstateRecords, UsageError } from "../src/lib/estate-records-cli";
+
+const fixture = JSON.parse(readFileSync(new URL("../worker-service/contracts/C4-estate-records.json", import.meta.url), "utf8"));
+const fixtureRecord = (id: string) => {
+  const r = { ...fixture.records.find((x: { id: string }) => x.id === id) };
+  delete r.id; delete r.note;
+  return r;
+};
+const sandbox = () => fixtureRecord("r-sandbox-running");
+const individual = () => fixtureRecord("r-individual-running");
+
+let store: MemStore;
+beforeEach(() => { store = freshStore(); });
+
+/** Every write call, so a test can show that nothing was written. */
+function recording() {
+  const writes: string[] = [];
+  const kv = {
+    get: store.get.bind(store),
+    list: store.list.bind(store),
+    setJSONIfNew: async (k: string, v: unknown) => { writes.push(k); return store.setJSONIfNew(k, v); },
+  };
+  return { kv, writes };
+}
+
+describe("organisation estate record: schema", () => {
+  it("accepts every record of the vendored C4 cases, unchanged", () => {
+    for (const r of fixture.records) {
+      const { id: _i, note: _n, ...rec } = r;
+      expect(parseOrgEstate(rec)).toEqual(rec);
+    }
+  });
+
+  it.each(["sandbox", "individual", "team", "enterprise"])("accepts profile %s", (profile) => {
+    expect(parseOrgEstate({ ...individual(), profile }).profile).toBe(profile);
+  });
+
+  it("drops fields that are not part of the projection", () => {
+    expect(parseOrgEstate({ ...individual(), record: { sequence: 1 }, app: "x" })).toEqual(individual());
+  });
+
+  const bad: [string, Record<string, unknown>, string][] = [
+    ["no profile", { profile: undefined }, "profile"],
+    ["empty profile", { profile: "" }, "profile"],
+    ["unknown profile", { profile: "defence-shield" }, "profile"],
+    ["inherited name as profile", { profile: "constructor" }, "profile"],
+    ["user id as organisation id", { organisation_id: "0b8e2f6c-1111-4222-8333-944455556666" }, "organisation_id"],
+    ["no estate id", { estate_id: "" }, "estate_id"],
+    ["no purchase key", { purchase_key: undefined }, "purchase_key"],
+    ["no display name", { display_name: "  " }, "display_name"],
+    ["no host", { host: null }, "host"],
+    ["unknown state", { state: "ready" }, "state"],
+    ["unknown stop reason", { state: "stopped", stop_reason: "cancelled" }, "stop_reason"],
+    ["stop reason while running", { stop_reason: "expired" }, "stop_reason"],
+    ["milliseconds", { ready_at: 1_800_000_000_000 }, "ready_at"],
+    ["text time", { stopped_at: "2026-01-01T00:00:00Z" }, "stopped_at"],
+    ["absent time", { destroy_after: undefined }, "destroy_after"],
+    ["expiry on a paid profile", { expires_at: 1_801_592_000 }, "expires_at"],
+    ["hold without a setter", { destroy_hold: { reason: "r", until: null } }, "destroy_hold"],
+    ["hold without a reason", { destroy_hold: { set_by: "s", until: null } }, "destroy_hold"],
+    ["hold with a text until", { destroy_hold: { reason: "r", set_by: "s", until: "x" } }, "destroy_hold"],
+    ["dispute flag without the reason", { dispute_open: true }, "dispute_open"],
+    ["export without state", { export: { built_at: null } }, "export"],
+    ["tombstone list", { tombstone: [] }, "tombstone"],
+    ["address as a name", { custom_address: "a.example" }, "custom_address"],
+  ];
+  it.each(bad)("refuses %s", (_n, over, code) => {
+    expect(() => parseOrgEstate({ ...individual(), ...over })).toThrow(expect.objectContaining({ code }));
+  });
+
+  it("a Sandbox expiry is ready_at plus 30 days, exactly", () => {
+    expect(parseOrgEstate(sandbox()).expires_at).toBe(1_802_592_000);
+    expect(() => parseOrgEstate({ ...sandbox(), expires_at: 1_802_592_001 })).toThrow(/expires_at/);
+    expect(() => parseOrgEstate({ ...sandbox(), ready_at: null })).toThrow(/expires_at/);
+  });
+
+  it("checks the organisation id's form", () => {
+    for (const ok of ["org-a", "org-test0001", "org-a.b_c-d", `org-${"a".repeat(124)}`]) expect(isOrganisationId(ok)).toBe(true);
+    for (const no of ["org-", "org-A", "org-a-", "org-a/b", "org-a\n", " org-a", "acme", `org-${"a".repeat(125)}`, 7, null]) {
+      expect(isOrganisationId(no)).toBe(false);
+    }
+  });
+});
+
+describe("organisation estate record: store", () => {
+  it("writes under the organisation id and reads it back", async () => {
+    expect(await createOrgEstate(individual())).toBe(true);
+    expect((await store.list({ prefix: "" })).blobs.map((b) => b.key)).toEqual(["org_estates/org-test0003"]);
+    expect(await getOrgEstate("org-test0003")).toEqual(individual());
+    expect(await getOrgEstate("org-none")).toBeNull();
+  });
+
+  it("never overwrites", async () => {
+    await createOrgEstate(individual());
+    expect(await createOrgEstate({ ...individual(), display_name: "Other" })).toBe(false);
+    expect((await getOrgEstate("org-test0003"))!.display_name).toBe("Test Individual");
+  });
+
+  it("refuses a record without a profile on write and on read", async () => {
+    const { profile: _p, ...without } = individual();
+    await expect(createOrgEstate(without)).rejects.toThrow(/profile/);
+    expect((await store.list({ prefix: "" })).blobs).toEqual([]);
+    await store.setJSON("org_estates/org-test0003", without);
+    await expect(getOrgEstate("org-test0003")).rejects.toThrow(/profile/);
+  });
+
+  it("refuses a record filed under another organisation, and a bad id", async () => {
+    await store.setJSON("org_estates/org-other", individual());
+    await expect(getOrgEstate("org-other")).rejects.toThrow(/organisation_id_mismatch/);
+    await expect(getOrgEstate("../users/x")).rejects.toThrow(/organisation_id/);
+  });
+
+  it("an organisation key can never be a legacy user key, even for the same text", async () => {
+    await store.setJSON(estateKey("org-test0003"), { user_id: "org-test0003" });
+    expect(orgEstateKey("org-test0003")).not.toBe(estateKey("org-test0003"));
+    expect(await getOrgEstate("org-test0003")).toBeNull();
+    expect(await createOrgEstate(individual())).toBe(true);
+    expect(await listEstates()).toEqual([{ user_id: "org-test0003" }]); // the legacy lister does not see the new record
+  });
+});
+
+const legacy = (userId: string, over: Record<string, unknown> = {}) => ({
+  user_id: userId, app: "ff-est-0000000" + userId.slice(-1), status: "ready", ready_at: "2027-01-15T08:00:00.000Z", ...over,
+});
+const map = (org: string, over: Record<string, unknown> = {}): EstateMapping[string] => ({
+  organisation_id: org, estate_id: "est-1", profile: "individual", display_name: "Name", ...over,
+});
+async function seed(userId = "u1", over: Record<string, unknown> = {}) {
+  await store.setJSON("users/" + userId, { id: userId });
+  await store.setJSON("estates/" + userId, legacy(userId, over));
+}
+const NOW = new Date("2027-02-01T00:00:00.000Z");
+
+describe("count", () => {
+  it("is all zeros with the gate met on an empty store", async () => {
+    expect(await countEstates(store)).toEqual({
+      accounts: 0, legacy_records: 0, legacy_by_status: {}, released_copies: 0, org_records: 0, org_records_invalid: 0,
+      migrated: 0, not_migrated: 0, gate_met: true,
+    });
+  });
+
+  it("counts by status, released copies and unreadable records, with no identifiers in the output", async () => {
+    await seed("u1");
+    await seed("u2", { status: "suspended" });
+    await seed("u3", { status: "somebody@example.test" });
+    store.setRaw("estates/u4", "{nope");
+    await store.setJSON("released_estates/u5/x", { user_id: "u5" });
+    const counts = await countEstates(store);
+    expect(counts).toMatchObject({
+      accounts: 3, legacy_records: 4, legacy_by_status: { ready: 1, suspended: 1, unreadable: 2 }, released_copies: 1,
+      not_migrated: 4, gate_met: false,
+    });
+    expect(JSON.stringify(counts)).not.toMatch(/u[1-5]|example|ff-est/);
+  });
+
+  it("does not count a record as migrated without both a valid record and its audit row", async () => {
+    await seed("u1");
+    await createOrgEstate(individual());
+    expect(await countEstates(store)).toMatchObject({ migrated: 0, gate_met: false });
+    await store.setJSON("org_estate_audit/org-test0003", { from_key: "estates/u1", organisation_id: "org-test0003" });
+    expect(await countEstates(store)).toMatchObject({ migrated: 1, gate_met: true });
+    await store.setJSON("org_estates/org-test0003", { ...individual(), profile: undefined });
+    expect(await countEstates(store)).toMatchObject({ migrated: 0, org_records_invalid: 1, gate_met: false });
+  });
+});
+
+describe("migration", () => {
+  it("is a dry run by default", async () => {
+    await seed();
+    const { kv, writes } = recording();
+    expect(await migrateEstates(kv, { u1: map("org-a") })).toEqual({
+      applied: false, legacy_records: 1, migrated: 1, already_migrated: 0, refused: {},
+    });
+    expect(writes).toEqual([]);
+  });
+
+  it("writes the record and one audit row, leaves the legacy record, and is safe to run again", async () => {
+    await seed();
+    const before = await store.get("estates/u1", { type: "json" });
+    const first = await migrateEstates(store, { u1: map("org-a") }, { apply: true, now: NOW });
+    expect(first).toMatchObject({ applied: true, migrated: 1, refused: {} });
+    expect(await getOrgEstate("org-a")).toMatchObject({
+      organisation_id: "org-a", purchase_key: "org:org-a", profile: "individual", state: "running", stop_reason: null,
+      host: "ff-est-00000001.fly.dev", ready_at: 1_800_000_000, expires_at: null, export: { state: "none", built_at: null },
+    });
+    expect(await store.get("org_estate_audit/org-a", { type: "json" })).toEqual({
+      at: NOW.toISOString(), from_key: "estates/u1", organisation_id: "org-a", profile: "individual",
+      legacy_sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    expect(await store.get("estates/u1", { type: "json" })).toEqual(before);
+    const again = recording();
+    expect(await migrateEstates(again.kv, { u1: map("org-a") }, { apply: true })).toMatchObject({ migrated: 0, already_migrated: 1 });
+    expect(again.writes).toEqual([]);
+    expect(await countEstates(store)).toMatchObject({ migrated: 1, not_migrated: 0, gate_met: true });
+  });
+
+  it("finishes a run that stopped between the record and its audit row", async () => {
+    await seed();
+    await migrateEstates(store, { u1: map("org-a") }, { apply: true });
+    await store.delete("org_estate_audit/org-a");
+    const r = recording();
+    expect(await migrateEstates(r.kv, { u1: map("org-a") }, { apply: true })).toMatchObject({ migrated: 1 });
+    expect(r.writes).toEqual(["org_estate_audit/org-a"]);
+  });
+
+  const refusals: [string, Record<string, unknown>, EstateMapping, string][] = [
+    ["no mapping", {}, {}, "unmapped"],
+    ["no profile", {}, { u1: map("org-a", { profile: undefined }) }, "profile"],
+    ["an unknown profile", {}, { u1: map("org-a", { profile: "gold" }) }, "profile"],
+    ["a sandbox profile", {}, { u1: map("org-a", { profile: "sandbox" }) }, "sandbox_profile"],
+    ["no organisation id", {}, { u1: map(undefined as unknown as string) }, "organisation_id"],
+    ["a user id as organisation id", {}, { u1: map("u1") }, "organisation_id"],
+    ["no display name", {}, { u1: map("org-a", { display_name: "" }) }, "display_name"],
+    ["no estate id", {}, { u1: map("org-a", { estate_id: undefined }) }, "estate_id"],
+    ["a suspended estate", { status: "suspended" }, { u1: map("org-a") }, "unsupported_state"],
+    ["an unfinished estate", { status: "provisioning" }, { u1: map("org-a") }, "unsupported_state"],
+    ["a pending suspension", { suspend_pending: { reason: "r" } }, { u1: map("org-a") }, "unsupported_state"],
+    ["a pending resume", { resume_pending: { since: "x" } }, { u1: map("org-a") }, "unsupported_state"],
+    ["a test hold", { test_hold: true }, { u1: map("org-a") }, "unsupported_state"],
+    ["no ready time", { ready_at: null }, { u1: map("org-a") }, "ready_at"],
+    ["a record naming another user", { user_id: "u9" }, { u1: map("org-a") }, "unreadable_legacy_record"],
+    ["no app", { app: undefined }, { u1: map("org-a") }, "unreadable_legacy_record"],
+  ];
+  it.each(refusals)("refuses %s and writes nothing", async (_n, over, mapping, code) => {
+    await seed("u1", over);
+    const { kv, writes } = recording();
+    expect(await migrateEstates(kv, mapping, { apply: true })).toMatchObject({ migrated: 0, refused: { [code]: 1 } });
+    expect(writes).toEqual([]);
+  });
+
+  it("refuses both records mapped to one organisation", async () => {
+    await seed("u1");
+    await seed("u2");
+    const { kv, writes } = recording();
+    const r = await migrateEstates(kv, { u1: map("org-a"), u2: map("org-a") }, { apply: true });
+    expect(r).toMatchObject({ migrated: 0, refused: { duplicate_organisation: 2 } });
+    expect(writes).toEqual([]);
+  });
+
+  it("refuses an organisation that already has a different record, or an audit row from another record", async () => {
+    await seed();
+    await createOrgEstate({ ...individual(), organisation_id: "org-a" });
+    expect((await migrateEstates(store, { u1: map("org-a") }, { apply: true })).refused).toEqual({ record_conflict: 1 });
+    await store.setJSON("org_estate_audit/org-b", { from_key: "estates/u9", organisation_id: "org-b" });
+    const { kv, writes } = recording();
+    expect((await migrateEstates(kv, { u1: map("org-b") }, { apply: true })).refused).toEqual({ audit_conflict: 1 });
+    expect(writes).toEqual([]);
+  });
+});
+
+describe("estate-records command line", () => {
+  const io = (scope: "site" | "deploy" = "site", text = "{}") => ({ scope, open: async () => store, readText: () => text });
+
+  it("counts, and migrates as a dry run unless --apply", async () => {
+    await seed();
+    expect(await runEstateRecords(["count"], io())).toMatchObject({ legacy_records: 1 });
+    const mapping = JSON.stringify({ u1: map("org-a") });
+    expect(await runEstateRecords(["migrate", "--mapping", "m.json"], io("site", mapping))).toMatchObject({ applied: false, migrated: 1 });
+    expect(await getOrgEstate("org-a")).toBeNull();
+    expect(await runEstateRecords(["migrate", "--mapping", "m.json", "--apply"], io("site", mapping))).toMatchObject({ applied: true });
+    expect(await getOrgEstate("org-a")).not.toBeNull();
+  });
+
+  it.each([
+    [[]], [["destroy"]], [["count", "--apply"]], [["count", "extra"]], [["migrate"]], [["migrate", "--mapping", "m", "--force"]],
+  ])("refuses %j", async (argv) => {
+    await expect(runEstateRecords(argv, io())).rejects.toBeInstanceOf(UsageError);
+  });
+
+  it("refuses the deploy-scoped store, and a mapping that is not an object", async () => {
+    await expect(runEstateRecords(["count"], io("deploy"))).rejects.toThrow(/site store/);
+    await expect(runEstateRecords(["migrate", "--mapping", "m"], io("site", "[]"))).rejects.toThrow(/JSON object/);
+  });
+});

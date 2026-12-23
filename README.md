@@ -223,6 +223,19 @@ netlify dev
 - Owed (not built): the account plane's signed revocation feed (the outbox is a local stub); organisation and seat from the
   account plane.
 
+## Organisation-keyed estate records (C-W4-18)
+
+`src/lib/org-estate.ts` is the estate record keyed by organisation id (`org_estates/<organisation id>`), with the fields
+of the C4 contract. A record that does not validate, a missing or unknown `profile` included, is refused. The running
+app does not use it yet: legacy `estates/<user id>` records stay the ones in force, and where an organisation id comes
+from is not built (C-W2-11).
+
+- Count: `CONTEXT=production npx vite-node scripts/estate-records.ts count` (read-only, counts only).
+- Migrate: `... estate-records.ts migrate --mapping <file.json>` is a dry run; `--apply` writes each organisation record
+  and one audit row, and leaves the legacy record as it is. The mapping gives, per user id, `organisation_id`,
+  `estate_id`, `profile` and `display_name`. A record with no mapping, or one that is not a settled `ready` estate, is
+  refused. A migrated record is a copy taken at that moment: run `migrate` again to see whether the legacy one moved on.
+
 ## Deploy (Netlify)
 
 - Static frontend publishes from `public/`; functions live in `netlify/functions/`
