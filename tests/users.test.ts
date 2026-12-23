@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { issueKey, revokeKey } from "../src/lib/keys";
 import { freshStore, type MemStore } from "./helpers";
 import { FakeBlobs } from "./fake-blobs";
 import { portalStore, setStoreForTesting } from "../src/lib/store";
@@ -7,13 +9,21 @@ import {
   createUser,
   verifyUser,
   getUserById,
+  saveUser,
+  getUserByEmail,
+  UserRecordMissing,
   BadEmail,
   isAcceptableEmail,
   WeakPassword,
   EmailTaken,
+  canonicalEmail,
+  emailKey,
 } from "../src/lib/users";
 
 const GOOD_PASSWORD = "sufficiently-long-pass";
+const NFC = "jos\u00e9@example.fr"; // precomposed e-acute
+const NFD = "jose\u0301@example.fr"; // e + combining acute
+const oldKey = (typed: string) => "users/" + createHash("sha256").update(typed.trim().toLowerCase()).digest("hex");
 
 describe("users", () => {
   beforeEach(() => {
@@ -134,6 +144,189 @@ describe("users", () => {
     expect(found!.tier).toBe("sandbox");
     const missing = await getUserById("00000000-0000-0000-0000-000000000000");
     expect(missing).toBeNull();
+  });
+
+  describe("email normalisation and trailing dot", () => {
+    it("stores the NFC form, and the two spellings of one address share one account", async () => {
+      expect(NFC).not.toBe(NFD);
+      expect(canonicalEmail(NFD)).toBe(NFC);
+      expect(emailKey(NFD)).toBe(emailKey(NFC));
+      const u = await createUser(NFD, GOOD_PASSWORD);
+      expect(u.email).toBe(NFC);
+      await expect(createUser(NFC, GOOD_PASSWORD)).rejects.toBeInstanceOf(EmailTaken);
+      expect((await verifyUser(NFC, GOOD_PASSWORD))?.id).toBe(u.id);
+      expect((await verifyUser(NFD, GOOD_PASSWORD))?.id).toBe(u.id);
+    });
+
+    it("keeps every ASCII account on its old key", () => {
+      for (const e of ["alice@example.com", "  Mixed.Case+tag@Sub.Example.co.uk "]) {
+        expect(emailKey(e)).toBe(oldKey(e));
+      }
+    });
+
+    it("still finds an account stored under the old (un-normalised NFD) key, for login and for the duplicate check", async () => {
+      const store = freshStore();
+      const legacy = { id: "11111111-1111-1111-1111-111111111111", email: NFD, pw_hash: "", tier: "sandbox", created_at: "2026-01-01T00:00:00Z", keys: [] };
+      const bcrypt = (await import("bcryptjs")).default;
+      legacy.pw_hash = bcrypt.hashSync(GOOD_PASSWORD, 4);
+      expect(oldKey(NFD)).not.toBe(emailKey(NFD));
+      await store.setJSON(oldKey(NFD), legacy);
+      await store.setJSON("uid/" + legacy.id, { email_key: oldKey(NFD) });
+      expect((await verifyUser(NFD, GOOD_PASSWORD))?.id).toBe(legacy.id);
+      expect((await verifyUser(NFC, GOOD_PASSWORD))?.id).toBe(legacy.id);
+      expect(await verifyUser(NFC, "wrong-password-here")).toBeNull();
+      await expect(createUser(NFC, GOOD_PASSWORD)).rejects.toBeInstanceOf(EmailTaken);
+      await expect(createUser(NFD, GOOD_PASSWORD)).rejects.toBeInstanceOf(EmailTaken);
+      expect((await getUserById(legacy.id))?.email).toBe(NFD);
+    });
+
+    it("saveUser on an older non-NFC account rewrites its own record: no second record, by-id reads see the change", async () => {
+      const store = freshStore();
+      const bcrypt = (await import("bcryptjs")).default;
+      const legacy = { id: "22222222-2222-2222-2222-222222222222", email: NFD, pw_hash: bcrypt.hashSync(GOOD_PASSWORD, 4), tier: "sandbox" as const, created_at: "2026-01-01T00:00:00Z", keys: [] as any[] };
+      await store.setJSON(oldKey(NFD), legacy);
+      await store.setJSON("uid/" + legacy.id, { email_key: oldKey(NFD) });
+      const u = (await getUserById(legacy.id))!;
+      u.tier = "operator" as any;
+      await saveUser(u);
+      expect((await getUserById(legacy.id))!.tier).toBe("operator");
+      expect(await store.get(emailKey(NFD), { type: "json" })).toBeNull();
+      expect(((await store.get(oldKey(NFD), { type: "json" })) as any).tier).toBe("operator");
+      expect((await verifyUser(NFC, GOOD_PASSWORD))!.tier).toBe("operator");
+    });
+
+    it("saveUser on a new account still writes its NFC record", async () => {
+      const store = freshStore();
+      const u = await createUser(NFD, GOOD_PASSWORD);
+      u.tier = "operator" as any;
+      await saveUser(u);
+      expect(((await store.get(emailKey(NFC), { type: "json" })) as any).tier).toBe("operator");
+      expect((await getUserById(u.id))!.tier).toBe("operator");
+    });
+
+    it("issueKey then revokeKey on an older NFD account: by-id reads see both, and no second record appears", async () => {
+      const store = freshStore();
+      const bcrypt = (await import("bcryptjs")).default;
+      const legacy = { id: "33333333-3333-3333-3333-333333333333", email: NFD, pw_hash: bcrypt.hashSync(GOOD_PASSWORD, 4), tier: "sandbox" as const, created_at: "2026-01-01T00:00:00Z", keys: [] as any[] };
+      await store.setJSON(oldKey(NFD), legacy);
+      await store.setJSON("uid/" + legacy.id, { email_key: oldKey(NFD) });
+      const { ref } = await issueKey((await getUserById(legacy.id))!, "k1");
+      expect((await getUserById(legacy.id))!.keys.map((k) => k.hash)).toEqual([ref.hash]);
+      expect(await revokeKey((await getUserById(legacy.id))!, ref.hash)).toBe(true);
+      expect((await getUserById(legacy.id))!.keys[0].revoked).toBe(true);
+      const records = (await store.list({ prefix: "users/" })).blobs.map((b: any) => b.key);
+      expect(records).toEqual([oldKey(NFD)]);
+    });
+
+    it("a stale save on an older NFD account keeps the key added and the revocation made since it was read", async () => {
+      const store = freshStore();
+      const legacy = { id: "66666666-6666-6666-6666-666666666666", email: NFD, pw_hash: "x", tier: "sandbox" as const, created_at: "2026-01-01T00:00:00Z", keys: [] as any[] };
+      await store.setJSON(oldKey(NFD), legacy);
+      await store.setJSON("uid/" + legacy.id, { email_key: oldKey(NFD) });
+      const { ref: first } = await issueKey((await getUserById(legacy.id))!, "k1");
+      const stale = (await getUserById(legacy.id))!;
+      const { ref: second } = await issueKey((await getUserById(legacy.id))!, "k2");
+      await revokeKey((await getUserById(legacy.id))!, first.hash);
+      await saveUser(stale);
+      const keys = (await getUserById(legacy.id))!.keys;
+      expect(keys.map((k) => [k.hash, k.revoked])).toEqual([[first.hash, true], [second.hash, false]]);
+      expect((await store.list({ prefix: "users/" })).blobs.map((b: any) => b.key)).toEqual([oldKey(NFD)]);
+    });
+
+    it("getUserByEmail finds an account stored under an older key, from either spelling", async () => {
+      const store = freshStore();
+      const legacy = { id: "77777777-7777-7777-7777-777777777777", email: NFD, pw_hash: "x", tier: "sandbox" as const, created_at: "2026-01-01T00:00:00Z", keys: [] as any[] };
+      await store.setJSON(oldKey(NFD), legacy);
+      expect((await getUserByEmail(NFC))?.id).toBe(legacy.id);
+      expect((await getUserByEmail(NFD))?.id).toBe(legacy.id);
+    });
+
+    it("saveUser with no uid pointer refuses when the email's key holds no record, and writes nothing", async () => {
+      const store = freshStore();
+      const ghost = { id: "44444444-4444-4444-4444-444444444444", email: "ghost@example.com", pw_hash: "x", tier: "sandbox" as const, created_at: "2026-01-01T00:00:00Z", keys: [] as any[] };
+      await expect(saveUser(ghost as any)).rejects.toBeInstanceOf(UserRecordMissing);
+      expect((await store.list({ prefix: "users/" })).blobs).toEqual([]);
+    });
+
+    it("saveUser with no uid pointer still rewrites a record that is at the email's key", async () => {
+      const store = freshStore();
+      const rec = { id: "55555555-5555-5555-5555-555555555555", email: "kept@example.com", pw_hash: "x", tier: "sandbox" as const, created_at: "2026-01-01T00:00:00Z", keys: [] as any[] };
+      await store.setJSON(emailKey("kept@example.com"), rec);
+      await saveUser({ ...rec, tier: "operator" } as any);
+      expect(((await store.get(emailKey("kept@example.com"), { type: "json" })) as any).tier).toBe("operator");
+    });
+
+    const legacyAccount = async (store: ReturnType<typeof freshStore>, id: string, typed: string, password: string) => {
+      const bcrypt = (await import("bcryptjs")).default;
+      const rec = { id, email: typed, pw_hash: bcrypt.hashSync(password, 4), tier: "sandbox", created_at: "2026-01-01T00:00:00Z", keys: [] };
+      await store.setJSON(oldKey(typed), rec);
+      await store.setJSON("uid/" + id, { email_key: oldKey(typed) });
+    };
+
+    it("a legacy account stored under a mixed form keeps its login when the NFC form is registered", async () => {
+      const store = freshStore();
+      const mixed = "jose\u0301@caf\u00e9.example";
+      const nfc = "jos\u00e9@caf\u00e9.example";
+      const id = "88888888-8888-8888-8888-888888888888";
+      await legacyAccount(store, id, mixed, GOOD_PASSWORD);
+      expect((await verifyUser(mixed, GOOD_PASSWORD))?.id).toBe(id);
+      const newer = await createUser(nfc, "another-long-password");
+      expect((await verifyUser(mixed, GOOD_PASSWORD))?.id).toBe(id);
+      expect((await getUserByEmail(mixed))?.id).toBe(id);
+      expect((await verifyUser(nfc, "another-long-password"))?.id).toBe(newer.id);
+    });
+
+    it("legacy NFC and NFD twin accounts each log in with their own spelling", async () => {
+      const store = freshStore();
+      const a = "99999999-9999-9999-9999-999999999999";
+      const b = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+      await legacyAccount(store, a, NFC, GOOD_PASSWORD);
+      await legacyAccount(store, b, NFD, "another-long-password");
+      expect((await verifyUser(NFC, GOOD_PASSWORD))?.id).toBe(a);
+      expect((await verifyUser(NFD, "another-long-password"))?.id).toBe(b);
+      await expect(createUser(NFC, GOOD_PASSWORD)).rejects.toBeInstanceOf(EmailTaken);
+      await expect(createUser(NFD, GOOD_PASSWORD)).rejects.toBeInstanceOf(EmailTaken);
+    });
+
+    it("saveUser never overwrites a record that carries another id, with or without a uid pointer", async () => {
+      const store = freshStore();
+      const owner = await createUser("owned@example.com", GOOD_PASSWORD);
+      const key = emailKey("owned@example.com");
+      const before = await store.get(key, { type: "json" });
+      const other = { ...owner, id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", tier: "operator" as const };
+      await expect(saveUser(other)).rejects.toBeInstanceOf(UserRecordMissing);
+      expect(await store.get(key, { type: "json" })).toEqual(before);
+      await store.setJSON("uid/" + other.id, { email_key: key });
+      await expect(saveUser(other)).rejects.toBeInstanceOf(UserRecordMissing);
+      expect(await store.get(key, { type: "json" })).toEqual(before);
+      expect((await store.list({ prefix: "users/" })).blobs.map((x) => x.key)).toEqual([key]);
+    });
+
+    it("refuses a domain that ends in a character IDNA maps to a dot", async () => {
+      for (const dot of ["\u3002", "\uff0e", "\uff61"]) {
+        const bad = "trail@example.com" + dot;
+        expect(isAcceptableEmail(bad), JSON.stringify(bad)).toBe(false);
+        await expect(createUser(bad, GOOD_PASSWORD)).rejects.toBeInstanceOf(BadEmail);
+      }
+    });
+
+    it("refuses a domain that ends in a dot, so one address cannot hold two accounts", async () => {
+      for (const bad of ["trail@example.com.", "trail@example.com..", "Trail@Example.COM."]) {
+        expect(isAcceptableEmail(bad), bad).toBe(false);
+        await expect(createUser(bad, GOOD_PASSWORD)).rejects.toBeInstanceOf(BadEmail);
+      }
+      expect(isAcceptableEmail("trail@example.com")).toBe(true);
+    });
+
+    it("applies the 254 bound to the NFC form too (NFC can lengthen a string)", () => {
+      // U+0958 is a composition exclusion: NFC turns it into two code units.
+      expect("\u0958".normalize("NFC").length).toBe(2);
+      const tail = "@" + "b".repeat(254 - 10 - 1 - ".example".length) + ".example";
+      const asGiven = "\u0958".repeat(10) + tail;
+      expect(asGiven.length).toBe(254);
+      expect(canonicalEmail(asGiven).length).toBe(264);
+      expect(isAcceptableEmail(asGiven)).toBe(false);
+    });
   });
 });
 
