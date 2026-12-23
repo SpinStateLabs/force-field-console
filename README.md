@@ -471,6 +471,12 @@ verified, not what a mature SaaS would do.
   if Fly could answer again: the record stays `suspended` + `suspend_pending`, visible and
   refused, until an operator acts. (A later subscription event for that user also acts on it: a
   cancel event retries the stop once, and a customer who pays again takes the resume path.)
+- **One address, one account at registration.** The user record is written create-only
+  (`onlyIfNew`): of two concurrent registrations of one address, one gets `201` and the other
+  `409 email_taken`, with no session. A `uid/<id>` pointer whose record carries another id resolves to no
+  account. If the pointer write fails after the record was created, the address answers `409` and its
+  password login reaches no account; an operator repairs it by writing `uid/<id>` =
+  `{ "email_key": "users/<hash>" }` for the record's own `id`.
 - **Reads are strongly consistent** (`consistency: "strong"` on the store: every read goes to
   the origin). With the client's default eventual reads, a registration's own follow-up read
   missed the new user for about 13 s in production (measured 2026-09-14 after the blobs upgrade;
