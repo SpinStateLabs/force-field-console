@@ -145,7 +145,8 @@ describe("count", () => {
   it("is all zeros with the gate met on an empty store", async () => {
     expect(await countEstates(store)).toEqual({
       accounts: 0, legacy_records: 0, legacy_by_status: {}, released_copies: 0, org_records: 0, org_records_invalid: 0,
-      unreadable_audit_rows: 0, migrated: 0, not_migrated: 0, drift: {}, duplicate_estate_ids: 0, legacy_keys_audited_twice: 0, gate_met: true,
+      unreadable_audit_rows: 0, migrated: 0, not_migrated: 0, drift: {}, duplicate_estate_ids: 0, duplicate_hosts: 0,
+      legacy_keys_audited_twice: 0, unaudited_org_records: 0, orphan_audit_rows: 0, gate_met: true,
     });
   });
 
@@ -203,6 +204,7 @@ describe("count: drift since migration", () => {
     ["app_changed", { app: "ff-est-ffffffff" }],
     ["ready_at_changed", { ready_at: "2027-01-15T08:00:01.000Z" }],
     ["ready_at_changed", { ready_at: null }],
+    ["user_mismatch", { user_id: "u9" }],
   ])("reports %s and does not count the record", async (reason, over) => {
     await migrate();
     await store.setJSON("estates/u1", legacy("u1", over));
@@ -222,13 +224,71 @@ describe("count: drift since migration", () => {
   });
 });
 
-describe("count: shared estate id", () => {
-  it.each([["a valid", {}], ["an invalid", { profile: undefined }]])("is reported and fails the gate, one holder being %s record", async (_n, over) => {
+/** A second complete migration (legacy u2, its organisation record and audit row), then changed by `over`. */
+async function secondAudited(over: Record<string, unknown>, app = "ff-est-00000002") {
+  await seed("u2", { app });
+  await store.setJSON("org_estates/org-test0003", { ...matching(), estate_id: "est-second", host: app + ".fly.dev", ...over });
+  await store.setJSON("org_estate_audit/org-test0003", { from_key: "estates/u2", organisation_id: "org-test0003" });
+}
+async function firstMigrated() {
+  await seed("u1");
+  await migrateEstates(store, { u1: map("org-a", { estate_id: "est-first" }) }, { apply: true });
+}
+
+describe("count: shared estate id and host", () => {
+  it("two complete migrations with nothing shared meet the gate", async () => {
+    await firstMigrated();
+    await secondAudited({});
+    expect(await countEstates(store)).toMatchObject({ migrated: 2, duplicate_estate_ids: 0, duplicate_hosts: 0, gate_met: true });
+  });
+
+  it("an estate id shared by two otherwise complete records fails the gate", async () => {
+    await firstMigrated();
+    await secondAudited({ estate_id: "est-first" });
+    expect(await countEstates(store)).toMatchObject({ migrated: 2, duplicate_estate_ids: 1, duplicate_hosts: 0, gate_met: false });
+  });
+
+  it("a host shared by two otherwise complete records fails the gate", async () => {
+    await firstMigrated();
+    await secondAudited({}, "ff-est-00000001");
+    expect(await countEstates(store)).toMatchObject({ migrated: 2, duplicate_estate_ids: 0, duplicate_hosts: 1, gate_met: false });
+  });
+
+  it("counts the estate id and host of a record that does not validate", async () => {
+    await firstMigrated();
+    await store.setJSON("org_estates/org-z", { estate_id: "est-first", host: "ff-est-00000001.fly.dev" });
+    expect(await countEstates(store)).toMatchObject({ org_records_invalid: 1, duplicate_estate_ids: 1, duplicate_hosts: 1, gate_met: false });
+  });
+});
+
+describe("count: records and audit rows must pair", () => {
+  it("fails the gate when the audit write failed and the legacy record is then gone", async () => {
     await seed("u1");
-    await migrateEstates(store, { u1: map("org-a", { estate_id: "est-test0003" }) }, { apply: true });
-    expect(await countEstates(store)).toMatchObject({ duplicate_estate_ids: 0, gate_met: true });
-    await store.setJSON("org_estates/org-test0003", { ...individual(), ...over });
-    expect(await countEstates(store)).toMatchObject({ migrated: 1, duplicate_estate_ids: 1, gate_met: false });
+    const failing = {
+      get: store.get.bind(store), list: store.list.bind(store),
+      setJSONIfNew: async (k: string, v: unknown) => {
+        if (k.startsWith("org_estate_audit/")) throw new Error("write failed");
+        return store.setJSONIfNew(k, v);
+      },
+    };
+    await expect(migrateEstates(failing, { u1: map("org-a") }, { apply: true })).rejects.toThrow("write failed");
+    await store.delete("estates/u1");
+    expect(await countEstates(store)).toMatchObject({
+      legacy_records: 0, org_records: 1, migrated: 0, drift: {}, unaudited_org_records: 1, gate_met: false,
+    });
+  });
+
+  it("fails the gate on an audit row whose record and legacy record are both gone", async () => {
+    await store.setJSON("org_estate_audit/org-a", { from_key: "estates/u1", organisation_id: "org-a" });
+    expect(await countEstates(store)).toMatchObject({ legacy_records: 0, orphan_audit_rows: 1, gate_met: false });
+  });
+
+  it("fails the gate when more records are audited than legacy records are migrated", async () => {
+    await firstMigrated();
+    const hidden = { get: store.get.bind(store), list: async (o?: { prefix?: string }) => (o?.prefix === "estates/" ? { blobs: [] } : store.list(o)) };
+    expect(await countEstates(hidden)).toMatchObject({
+      legacy_records: 0, migrated: 0, drift: {}, unaudited_org_records: 0, orphan_audit_rows: 0, gate_met: false,
+    });
   });
 });
 
@@ -244,6 +304,11 @@ describe("count: legacy record audited twice", () => {
   });
 });
 
+const MALFORMED_ROWS = [
+  "{nope", "null", "7", "{}", '{"from_key":"estates/u1"}', '{"organisation_id":"org-a"}',
+  '{"from_key":"elsewhere/u1","organisation_id":"org-a"}',
+];
+
 describe("count: what cannot be read", () => {
   const complete = async () => {
     await seed("u1");
@@ -251,7 +316,7 @@ describe("count: what cannot be read", () => {
     expect(await countEstates(store)).toMatchObject({ migrated: 1, org_records_invalid: 0, unreadable_audit_rows: 0, gate_met: true });
   };
 
-  it.each(["{nope", "null", "7", "{}", '{"from_key":"estates/u1"}', '{"organisation_id":"org-a"}'])(
+  it.each(MALFORMED_ROWS)(
     "an audit row reading %s is reported and fails the gate", async (raw) => {
       await complete();
       store.setRaw("org_estate_audit/org-z", raw);
@@ -365,6 +430,24 @@ describe("migration", () => {
     expect(writes).toEqual([]);
   });
 
+  it("refuses both records that would take one host", async () => {
+    await seed("u1");
+    await seed("u2", { app: "ff-est-00000001" });
+    const { kv, writes } = recording();
+    const r = await migrateEstates(kv, { u1: map("org-a"), u2: map("org-b") }, { apply: true });
+    expect(r).toMatchObject({ migrated: 0, refused: { duplicate_host: 2 } });
+    expect(writes).toEqual([]);
+  });
+
+  it.each([["a valid", {}], ["an invalid", { profile: undefined }]])("refuses a host that %s record of another organisation holds", async (_n, over) => {
+    await seed("u1");
+    await store.setJSON("org_estates/org-test0003", { ...matching(), ...over });
+    const { kv, writes } = recording();
+    const r = await migrateEstates(kv, { u1: map("org-a") }, { apply: true });
+    expect(r).toMatchObject({ migrated: 0, refused: { duplicate_host: 1 } });
+    expect(writes).toEqual([]);
+  });
+
   it("running the same two records again changes nothing", async () => {
     await seed("u1");
     await seed("u2");
@@ -375,13 +458,17 @@ describe("migration", () => {
     expect(again.writes).toEqual([]);
   });
 
-  it.each([["a new estate id", {}, "legacy_already_migrated"], ["the same estate id", { estate_id: "est-org-a" }, "duplicate_estate"]])(
-    "refuses to move a migrated legacy record to another organisation, with %s", async (_n, over, code) => {
+  it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+    ["a new estate id", {}, {}],
+    ["the same estate id", { estate_id: "est-org-a" }, {}],
+    ["a new app, so a new host", {}, { app: "ff-est-ffffffff" }],
+  ])("refuses to move a migrated legacy record to another organisation, with %s", async (_n, over, changed) => {
       await seed("u1");
       await migrateEstates(store, { u1: map("org-a") }, { apply: true });
+      await store.setJSON("estates/u1", legacy("u1", changed));
       const { kv, writes } = recording();
       const r = await migrateEstates(kv, { u1: map("org-b", over) }, { apply: true });
-      expect(r).toMatchObject({ migrated: 0, refused: { [code]: 1 } });
+      expect(r).toMatchObject({ migrated: 0, refused: { legacy_already_migrated: 1 } });
       expect(writes).toEqual([]);
     });
 
@@ -393,9 +480,9 @@ describe("migration", () => {
     expect(writes).toEqual([]);
   });
 
-  it("migrates nothing while an audit row cannot be read", async () => {
+  it.each(MALFORMED_ROWS)("migrates nothing while an audit row reads %s", async (raw) => {
     await seed("u1");
-    store.setRaw("org_estate_audit/org-z", "{nope");
+    store.setRaw("org_estate_audit/org-z", raw);
     const { kv, writes } = recording();
     expect(await migrateEstates(kv, { u1: map("org-a") }, { apply: true })).toMatchObject({ migrated: 0, refused: { unreadable_audit_row: 1 } });
     expect(writes).toEqual([]);
@@ -457,6 +544,17 @@ describe("estate-records command line", () => {
     await seed("u2");
     const text = JSON.stringify({ u1: map("org-a", { display_name: 'a "u2": {,' }), u2: map("org-b") });
     expect(await runEstateRecords(["migrate", "--mapping", "m"], io("site", text))).toMatchObject({ migrated: 2 });
+  });
+
+  it("reads keys correctly after an array value", async () => {
+    await seed("u1");
+    await seed("u2");
+    const text = JSON.stringify({ u1: { tags: ["a"], u2: 1, ...map("org-a") }, u2: map("org-b") });
+    expect(await runEstateRecords(["migrate", "--mapping", "m"], io("site", text))).toMatchObject({ migrated: 2 });
+  });
+
+  it.each(['{"u1":[1],"u1":2}', '{"u1":{"a":[],"b":1,"b":2}}'])("refuses a key repeated after an array: %s", async (text) => {
+    await expect(runEstateRecords(["migrate", "--mapping", "m"], io("site", text))).rejects.toThrow("the mapping file repeats a key");
   });
 
   it("a mapping that is not JSON gets a fixed message", async () => {
