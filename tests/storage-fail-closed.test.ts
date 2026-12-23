@@ -148,9 +148,10 @@ describe("callers refuse when storage does not confirm", () => {
   it("estate records", async () => {
     const user = await createUser("a@example.com", "sufficiently-long-pass");
     const estate = await queueEstate(user);
+    // Made before the failure is switched on: registration itself is a conditional write.
+    const other = await createUser("b@example.com", "sufficiently-long-pass");
     blobs.failConditional = 500;
     await expect(saveEstate(estate)).rejects.toBeInstanceOf(StorageWriteError);
-    const other = await createUser("b@example.com", "sufficiently-long-pass");
     await expect(queueEstate(other)).rejects.toBeInstanceOf(StorageWriteError);
   });
 

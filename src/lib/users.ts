@@ -149,7 +149,12 @@ export async function createUser(email: string, password: string): Promise<User>
     keys: [],
   };
 
-  await store.setJSON(key, user);
+  // The control against two registrations of one address: create-only (the read above is only the fast path).
+  if (!(await store.setJSONIfNew(key, user))) {
+    // false can also follow a retried write whose first try stored this very record: ours only if the id is ours.
+    const stored = (await store.get(key, { type: "json" })) as User | null;
+    if (stored?.id !== user.id) throw new EmailTaken("An account with this email already exists.");
+  }
   await store.setJSON("uid/" + user.id, { email_key: key });
   return user;
 }
@@ -167,7 +172,8 @@ export async function getUserById(id: string): Promise<User | null> {
   const pointer = (await store.get("uid/" + id, { type: "json" })) as { email_key: string } | null;
   if (!pointer?.email_key) return null;
   const user = (await store.get(pointer.email_key, { type: "json" })) as User | null;
-  return user ?? null;
+  // A pointer whose record carries another id (an overwrite by an earlier race) names no account.
+  return user?.id === id ? user : null;
 }
 
 /**
