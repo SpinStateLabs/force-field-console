@@ -13,7 +13,7 @@
 // malformed value means no account has access while the record is enforced.
 import { createHash } from "node:crypto";
 import { ID_RE, MODES, RecordError, SCHEMA_VERSIONS, grantsAccess, parseWire, verifyRecord, type Mode, type Pins, type StoreState, type VerifyArgs } from "./entitlement";
-import { env, portalStore } from "./store";
+import { env, portalStore, type KV } from "./store";
 import { getUserById, organisationId, type Tier } from "./users";
 
 export const ENTITLEMENT_CONFIG_VAR = "ENTITLEMENT_CONFIG";
@@ -143,9 +143,9 @@ const nothing = (state: Standing["state"], sequence: number | null = null, code?
   state, tier: null, estate: false, sequence, ...(code ? { code } : {}),
 });
 
-export async function readStanding(cfg: EntitlementConfig | null, org: string, now: Date = new Date()): Promise<Standing> {
+export async function readStanding(cfg: EntitlementConfig | null, org: string, now: Date = new Date(), kv?: Pick<KV, "get">): Promise<Standing> {
   if (!cfg) return nothing("unconfigured");
-  const stored = (await (await portalStore()).get(entitlementKey(cfg, org), { type: "json" })) as StoredRecord | null;
+  const stored = (await (kv ?? (await portalStore())).get(entitlementKey(cfg, org), { type: "json" })) as StoredRecord | null;
   if (!stored) return nothing("none");
   const seq = typeof stored.sequence === "number" ? stored.sequence : null;
   if (stored.restored === true || stored.epoch !== cfg.store_epoch) return nothing("restored", seq);
