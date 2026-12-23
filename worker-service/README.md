@@ -364,7 +364,10 @@ compressed clock) is met only as a rehearsal against fakes here; the live walk i
   too (`clock_backward`). That value gets an audit row on a process's first good sweep only, so later updates of it do
   not move the store sequence. Within a process the wall clock is checked against the boot clock; a skew refusal
   (`clock_skew`) is not re-baselined and repeats until the two agree again. To recover, correct the host clock; a
-  restart is accepted only if the corrected clock agrees with the time reference.
+  restart is accepted only if the corrected clock agrees with the time reference. The lifetime reconciler has no time
+  reference of its own: it acts only on integer epoch seconds that are not below the sweeper's stored high-water mark
+  nor below an earlier read in the same sweep; otherwise it alerts and acts on nothing (the gateway re-send still runs).
+  A forward jump is not detected there.
 - **Alerts.** A stop notice or ready assertion that keeps failing is asked for every sweep and alerted once (again
   after a restart, or for a new stop). An estate made ready before `ready_asserted` was recorded is not asserted again.
 - **Ports.** Each port call, in both loops, is bounded (30 s by default; the export job 1 h; both chosen values). The

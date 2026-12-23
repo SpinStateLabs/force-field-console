@@ -7,6 +7,7 @@ import { classify, decide, STOPPED_LIKE } from "./decide.ts";
 import { alertedFor, apply, reassertGateway, type Ports } from "./apply.ts";
 import { bounded, boundPorts, PORT_TIMEOUT_MS } from "./bounded.ts";
 import { sweepSerial, type Serial } from "../serial";
+import { HIGH_WATER_KEY, MAX_EPOCH_S } from "../expiry.ts";
 import { estateIds, loadEstate, writeTransition } from "./persist.ts";
 import type { DatabaseSync } from "../db";
 import type { EstateRecord, Input } from "./types.ts";
@@ -30,7 +31,7 @@ export interface ReconcileDeps {
   portTimeoutMs?: number;
 }
 
-export interface Sweep { skipped?: "disabled" | "lease"; estates: { estate_id: string; outcome: string }[] }
+export interface Sweep { skipped?: "disabled" | "lease" | "clock"; estates: { estate_id: string; outcome: string }[] }
 
 /** On only for the exact value "on" (fail closed on anything else, including unset). */
 export const lifetimeEnabled = (env: Record<string, string | undefined>): boolean => env.WORKER_LIFETIME_RECONCILER === "on";
@@ -90,9 +91,28 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
   return (deps.serial ?? sweepSerial).run(() => sweepAll(deps));
 }
 
+/** The wall clock as integer epoch seconds, not below `floor` nor the sweeper's stored high-water mark; else null.
+ *  A clock that is unset, in milliseconds, fractional or going backwards stamps nothing and starts no effect. */
+function checkedNow(deps: ReconcileDeps, floor: number): number | null {
+  let now: number;
+  try { now = deps.nowS(); } catch { return null; }
+  if (!Number.isSafeInteger(now) || now < 0 || now > MAX_EPOCH_S || now < floor) return null;
+  const row = deps.db.prepare("SELECT v FROM meta WHERE k = ?").get(HIGH_WATER_KEY);
+  const highWater = row ? Number(row.v) : 0;
+  return Number.isSafeInteger(highWater) && now >= highWater ? now : null;
+}
+
 async function sweepAll(deps: ReconcileDeps): Promise<Sweep> {
   const out: Sweep = { estates: [] };
   const timeoutMs = deps.portTimeoutMs ?? PORT_TIMEOUT_MS;
+  const start = checkedNow(deps, 0);
+  if (start === null) {
+    deps.alert("clock refused: the wall clock is unset, invalid or behind the high-water mark; no estate acted on");
+    out.skipped = "clock";
+    await reassertGateways(deps, timeoutMs);
+    return out;
+  }
+  let floor = start;
   for (const id of estateIds(deps.db)) {
     const note = (outcome: string) => out.estates.push({ estate_id: id, outcome });
     if (!leaseHeld(deps.lease)) { out.skipped = "lease"; note("lease"); continue; }
@@ -114,7 +134,9 @@ async function sweepAll(deps: ReconcileDeps): Promise<Sweep> {
     // only retried while the recordFor port keeps returning it; a pull that returns nothing new would not retry it.
     if (input.type === "record" && estate.record && input.sequence === estate.record.sequence &&
         input.issued_at === estate.record.issued_at && input.status === estate.record.status) input = { type: "none" };
-    const now = deps.nowS();
+    const now = checkedNow(deps, floor);
+    if (now === null) { deps.alert(`clock refused for ${id}: no change`); note("clock_refused"); continue; }
+    floor = now;
     const d = decide(estate, input, now, { exportWindowLimit: deps.exportWindowLimit });
     // Nothing is started (resume, export window) while a stop is still owed.
     if (estate.stop_owed && (d.row === "12" || d.row === "13")) { note("stop_owed"); continue; }

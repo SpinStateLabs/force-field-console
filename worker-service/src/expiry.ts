@@ -21,7 +21,7 @@ export const EXPORT_WINDOW_START_DAYS = 22; // window [ready_at + 22 d, ready_at
 export const EXPORT_WINDOW_END_DAYS = 29;
 /** Epoch seconds above this are refused as milliseconds misread as seconds (C4 section 0: times are seconds). */
 export const MAX_EPOCH_S = 99_999_999_999;
-const HIGH_WATER_KEY = "sweep_high_water"; // meta row: wall time of the last sweep that passed the clock checks
+export const HIGH_WATER_KEY = "sweep_high_water"; // meta row: wall time of the last sweep that passed the clock checks
 
 export const TEMPLATE_EXPORT_WINDOW = "estate_export_window_open"; // FFE mail_templates (FFE PR 233); wording [placeholder]
 
