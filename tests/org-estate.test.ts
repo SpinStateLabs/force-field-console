@@ -138,12 +138,14 @@ async function seed(userId = "u1", over: Record<string, unknown> = {}) {
   await store.setJSON("estates/" + userId, legacy(userId, over));
 }
 const NOW = new Date("2027-02-01T00:00:00.000Z");
+/** An organisation record that matches the seeded legacy estate u1. */
+const matching = () => ({ ...individual(), host: "ff-est-00000001.fly.dev", ready_at: 1_800_000_000 });
 
 describe("count", () => {
   it("is all zeros with the gate met on an empty store", async () => {
     expect(await countEstates(store)).toEqual({
       accounts: 0, legacy_records: 0, legacy_by_status: {}, released_copies: 0, org_records: 0, org_records_invalid: 0,
-      migrated: 0, not_migrated: 0, gate_met: true,
+      migrated: 0, not_migrated: 0, drift: {}, duplicate_estate_ids: 0, gate_met: true,
     });
   });
 
@@ -163,11 +165,11 @@ describe("count", () => {
 
   it("does not count a record as migrated without both a valid record and its audit row", async () => {
     await seed("u1");
-    await createOrgEstate(individual());
+    await createOrgEstate(matching());
     expect(await countEstates(store)).toMatchObject({ migrated: 0, gate_met: false });
     await store.setJSON("org_estate_audit/org-test0003", { from_key: "estates/u1", organisation_id: "org-test0003" });
     expect(await countEstates(store)).toMatchObject({ migrated: 1, gate_met: true });
-    await store.setJSON("org_estates/org-test0003", { ...individual(), profile: undefined });
+    await store.setJSON("org_estates/org-test0003", { ...matching(), profile: undefined });
     expect(await countEstates(store)).toMatchObject({ migrated: 0, org_records_invalid: 1, gate_met: false });
   });
 });
@@ -175,9 +177,58 @@ describe("count", () => {
 describe("count: audit rows", () => {
   it("an audit row filed under another organisation's key does not count", async () => {
     await seed("u1");
-    await createOrgEstate(individual());
+    await createOrgEstate(matching());
     await store.setJSON("org_estate_audit/org-other", { from_key: "estates/u1", organisation_id: "org-test0003" });
     expect(await countEstates(store)).toMatchObject({ migrated: 0, not_migrated: 1, gate_met: false });
+  });
+});
+
+describe("count: drift since migration", () => {
+  const migrate = async () => {
+    await seed("u1");
+    await migrateEstates(store, { u1: map("org-a") }, { apply: true });
+  };
+
+  it("a health tick rewrite is not drift", async () => {
+    await migrate();
+    await store.setJSON("estates/u1", legacy("u1", { health: { ok: true, checked_at: "x", note: "n" }, updated_at: "y" }));
+    expect(await countEstates(store)).toMatchObject({ migrated: 1, drift: {}, gate_met: true });
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["not_ready", { status: "suspended" }],
+    ["suspend_pending", { suspend_pending: { reason: "r" } }],
+    ["resume_pending", { resume_pending: { since: "x" } }],
+    ["test_hold", { test_hold: true }],
+    ["app_changed", { app: "ff-est-ffffffff" }],
+    ["ready_at_changed", { ready_at: "2027-01-15T08:00:01.000Z" }],
+    ["ready_at_changed", { ready_at: null }],
+  ])("reports %s and does not count the record", async (reason, over) => {
+    await migrate();
+    await store.setJSON("estates/u1", legacy("u1", over));
+    expect(await countEstates(store)).toMatchObject({ migrated: 0, not_migrated: 1, drift: { [reason]: 1 }, gate_met: false });
+  });
+
+  it("reports a legacy record that is gone, though none is left to migrate", async () => {
+    await migrate();
+    await store.delete("estates/u1");
+    expect(await countEstates(store)).toMatchObject({ legacy_records: 0, drift: { legacy_missing: 1 }, gate_met: false });
+  });
+
+  it.each(["{nope", "7"])("reports a legacy record that reads as %s", async (raw) => {
+    await migrate();
+    store.setRaw("estates/u1", raw);
+    expect(await countEstates(store)).toMatchObject({ migrated: 0, drift: { unreadable: 1 }, gate_met: false });
+  });
+});
+
+describe("count: shared estate id", () => {
+  it.each([["a valid", {}], ["an invalid", { profile: undefined }]])("is reported and fails the gate, one holder being %s record", async (_n, over) => {
+    await seed("u1");
+    await migrateEstates(store, { u1: map("org-a", { estate_id: "est-test0003" }) }, { apply: true });
+    expect(await countEstates(store)).toMatchObject({ duplicate_estate_ids: 0, gate_met: true });
+    await store.setJSON("org_estates/org-test0003", { ...individual(), ...over });
+    expect(await countEstates(store)).toMatchObject({ migrated: 1, duplicate_estate_ids: 1, gate_met: false });
   });
 });
 

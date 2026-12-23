@@ -44,9 +44,34 @@ export type EstateCounts = {
   org_records_invalid: number;
   migrated: number;
   not_migrated: number;
-  /** Zero legacy records, or every one of them has a valid organisation record and its audit row. */
+  /** Audit rows with a valid organisation record whose legacy record no longer matches it, by reason. */
+  drift: Record<string, number>;
+  /** Estate ids held by more than one organisation record. */
+  duplicate_estate_ids: number;
+  /**
+   * No drift and no shared estate id, and either zero legacy records or every one of them has a valid organisation
+   * record, its audit row and a legacy record that still matches.
+   */
   gate_met: boolean;
 };
+
+/**
+ * Why a migrated record no longer stands for its legacy record, or null when it still does.
+ * The audit row's legacy_sha256 is evidence of what was migrated and is deliberately not compared here: the health tick
+ * rewrites every ready legacy record every 2 minutes, so the whole-record hash changes although nothing that was
+ * migrated has. Only what the migration depends on is compared.
+ */
+function driftOf(legacy: any, record: OrgEstateRecord): string | null {
+  if (legacy === null) return "legacy_missing";
+  if (typeof legacy !== "object") return "unreadable";
+  if (legacy.status !== "ready") return "not_ready";
+  if (legacy.suspend_pending) return "suspend_pending";
+  if (legacy.resume_pending) return "resume_pending";
+  if (legacy.test_hold) return "test_hold";
+  if (record.host !== legacy.app + ".fly.dev") return "app_changed";
+  if (record.ready_at !== Math.floor(Date.parse(legacy.ready_at) / 1000)) return "ready_at_changed";
+  return null;
+}
 
 export async function countEstates(kv: ReadKV): Promise<EstateCounts> {
   const keys = async (prefix: string) => (await kv.list({ prefix })).blobs.map((b) => b.key);
@@ -58,20 +83,29 @@ export async function countEstates(kv: ReadKV): Promise<EstateCounts> {
     byStatus[name] = (byStatus[name] ?? 0) + 1;
   }
   const orgKeys = await keys(ORG_ESTATES_PREFIX);
-  const valid = new Set<string>();
+  const valid = new Map<string, OrgEstateRecord>();
+  const estateIds = new Map<string, number>();
   for (const key of orgKeys) {
     const id = key.slice(ORG_ESTATES_PREFIX.length);
+    const estateId = (await read(kv, key))?.estate_id; // an invalid record still holds its id
+    if (typeof estateId === "string") estateIds.set(estateId, (estateIds.get(estateId) ?? 0) + 1);
     try {
-      if (await getOrgEstate(id, kv)) valid.add(id);
+      const record = await getOrgEstate(id, kv);
+      if (record) valid.set(id, record);
     } catch (err) {
       if (!(err instanceof OrgEstateRefused) && !(err instanceof SyntaxError)) throw err;
     }
   }
   const audited = new Set<string>();
+  const drift: Record<string, number> = {};
   for (const key of await keys(MIGRATION_AUDIT_PREFIX)) {
     const row = (await read(kv, key)) as MigrationAudit | undefined;
-    if (row && valid.has(row.organisation_id) && key === auditKey(row.organisation_id)) audited.add(row.from_key);
+    if (!row || !valid.has(row.organisation_id) || key !== auditKey(row.organisation_id)) continue;
+    const reason = driftOf(await read(kv, row.from_key), valid.get(row.organisation_id)!);
+    if (reason === null) audited.add(row.from_key);
+    else drift[reason] = (drift[reason] ?? 0) + 1;
   }
+  const duplicates = [...estateIds.values()].filter((n) => n > 1).length;
   const migrated = legacy.filter((k) => audited.has(k)).length;
   return {
     accounts: (await keys("users/")).length,
@@ -82,7 +116,9 @@ export async function countEstates(kv: ReadKV): Promise<EstateCounts> {
     org_records_invalid: orgKeys.length - valid.size,
     migrated,
     not_migrated: legacy.length - migrated,
-    gate_met: migrated === legacy.length,
+    drift,
+    duplicate_estate_ids: duplicates,
+    gate_met: migrated === legacy.length && Object.keys(drift).length === 0 && duplicates === 0,
   };
 }
 

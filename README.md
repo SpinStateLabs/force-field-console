@@ -230,7 +230,9 @@ of the C4 contract. A record that does not validate, a missing or unknown `profi
 app does not use it yet: legacy `estates/<user id>` records stay the ones in force, and where an organisation id comes
 from is not built (C-W2-11).
 
-- Count: `CONTEXT=production npx vite-node scripts/estate-records.ts count` (read-only, counts only).
+- Count: `CONTEXT=production npx vite-node scripts/estate-records.ts count` (read-only, counts only). `gate_met` is
+  false while a migrated record's legacy record is gone or no longer matches it (`drift`), or while two organisation
+  records share an estate id.
 - Migrate: `... estate-records.ts migrate --mapping <file.json>` is a dry run; `--apply` writes each organisation record
   and one audit row, and leaves the legacy record as it is. The mapping gives, per user id, `organisation_id`,
   `estate_id`, `profile` and `display_name`. A record with no mapping, or one that is not a settled `ready` estate, is
