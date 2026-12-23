@@ -11,6 +11,20 @@ const PAIRS: Array<[string, string, string]> = [
   ["domain", "user@caf\u00e9.example", "user@cafe\u0301.example"],
 ];
 
+/** Hold every create-only user write until both registrations have reached it, so both have passed every read. */
+function bothReachTheWrite(store: MemStore): void {
+  const create = store.setJSONIfNew.bind(store);
+  let n = 0;
+  let release!: () => void;
+  const both = new Promise<void>((r) => (release = r));
+  store.setJSONIfNew = async (key, value) => {
+    if (key.startsWith("users/") && ++n <= 2) {
+      if (n === 2) release();
+      await both;
+    }
+    return create(key, value);
+  };
+}
 const outcome = (rs: PromiseSettledResult<unknown>[]) => ({
   won: rs.filter((r) => r.status === "fulfilled").length,
   taken: rs.filter((r) => r.status === "rejected" && r.reason instanceof EmailTaken).length,
@@ -23,6 +37,13 @@ describe("registrations of one address that differ only in Unicode form", () => 
   afterEach(() => { delete process.env.SIGNUP; });
 
   for (const [where, nfc, nfd] of PAIRS) {
+    it(`${where}: concurrent NFC + NFD, both past the read: exactly one succeeds, one record at the NFC key`, async () => {
+      expect(nfc).not.toBe(nfd);
+      bothReachTheWrite(store);
+      expect(outcome(await Promise.allSettled([createUser(nfc, PW), createUser(nfd, PW)]))).toEqual({ won: 1, taken: 1 });
+      expect(await userKeys(store)).toEqual([emailKey(nfc)]);
+      expect((await store.list({ prefix: "uid/" })).blobs).toHaveLength(1);
+    });
     it(`${where}: sequential, either order: the second is EmailTaken`, async () => {
       await createUser(nfc, PW);
       await expect(createUser(nfd, PW)).rejects.toBeInstanceOf(EmailTaken);
