@@ -421,6 +421,7 @@ async function settle(deps: MachineDeps, estateId: string): Promise<void> {
 
 /** src/lib/worker.ts runWorker: step until ready, failed, idle, the lease is lost or the budget is spent. */
 export async function drive(deps: MachineDeps, estateId: string): Promise<AdvanceOutcome> {
+  if (deps.enabled !== true) return "idle"; // off: not even the settle (an owed stop or lifetime write) runs
   const started = deps.nowMs();
   const budget = deps.budgetMs ?? WORKER_BUDGET_MS;
   const sleepMs = deps.sleepMs ?? 5000;
