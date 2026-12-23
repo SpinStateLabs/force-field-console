@@ -253,6 +253,60 @@ describe("users", () => {
       expect(((await store.get(emailKey("kept@example.com"), { type: "json" })) as any).tier).toBe("operator");
     });
 
+    const legacyAccount = async (store: ReturnType<typeof freshStore>, id: string, typed: string, password: string) => {
+      const bcrypt = (await import("bcryptjs")).default;
+      const rec = { id, email: typed, pw_hash: bcrypt.hashSync(password, 4), tier: "sandbox", created_at: "2026-01-01T00:00:00Z", keys: [] };
+      await store.setJSON(oldKey(typed), rec);
+      await store.setJSON("uid/" + id, { email_key: oldKey(typed) });
+    };
+
+    it("a legacy account stored under a mixed form keeps its login when the NFC form is registered", async () => {
+      const store = freshStore();
+      const mixed = "jose\u0301@caf\u00e9.example";
+      const nfc = "jos\u00e9@caf\u00e9.example";
+      const id = "88888888-8888-8888-8888-888888888888";
+      await legacyAccount(store, id, mixed, GOOD_PASSWORD);
+      expect((await verifyUser(mixed, GOOD_PASSWORD))?.id).toBe(id);
+      const newer = await createUser(nfc, "another-long-password");
+      expect((await verifyUser(mixed, GOOD_PASSWORD))?.id).toBe(id);
+      expect((await getUserByEmail(mixed))?.id).toBe(id);
+      expect((await verifyUser(nfc, "another-long-password"))?.id).toBe(newer.id);
+    });
+
+    it("legacy NFC and NFD twin accounts each log in with their own spelling", async () => {
+      const store = freshStore();
+      const a = "99999999-9999-9999-9999-999999999999";
+      const b = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+      await legacyAccount(store, a, NFC, GOOD_PASSWORD);
+      await legacyAccount(store, b, NFD, "another-long-password");
+      expect((await verifyUser(NFC, GOOD_PASSWORD))?.id).toBe(a);
+      expect((await verifyUser(NFD, "another-long-password"))?.id).toBe(b);
+      await expect(createUser(NFC, GOOD_PASSWORD)).rejects.toBeInstanceOf(EmailTaken);
+      await expect(createUser(NFD, GOOD_PASSWORD)).rejects.toBeInstanceOf(EmailTaken);
+    });
+
+    it("saveUser never overwrites a record that carries another id, with or without a uid pointer", async () => {
+      const store = freshStore();
+      const owner = await createUser("owned@example.com", GOOD_PASSWORD);
+      const key = emailKey("owned@example.com");
+      const before = await store.get(key, { type: "json" });
+      const other = { ...owner, id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", tier: "operator" as const };
+      await expect(saveUser(other)).rejects.toBeInstanceOf(UserRecordMissing);
+      expect(await store.get(key, { type: "json" })).toEqual(before);
+      await store.setJSON("uid/" + other.id, { email_key: key });
+      await expect(saveUser(other)).rejects.toBeInstanceOf(UserRecordMissing);
+      expect(await store.get(key, { type: "json" })).toEqual(before);
+      expect((await store.list({ prefix: "users/" })).blobs.map((x) => x.key)).toEqual([key]);
+    });
+
+    it("refuses a domain that ends in a character IDNA maps to a dot", async () => {
+      for (const dot of ["\u3002", "\uff0e", "\uff61"]) {
+        const bad = "trail@example.com" + dot;
+        expect(isAcceptableEmail(bad), JSON.stringify(bad)).toBe(false);
+        await expect(createUser(bad, GOOD_PASSWORD)).rejects.toBeInstanceOf(BadEmail);
+      }
+    });
+
     it("refuses a domain that ends in a dot, so one address cannot hold two accounts", async () => {
       for (const bad of ["trail@example.com.", "trail@example.com..", "Trail@Example.COM."]) {
         expect(isAcceptableEmail(bad), bad).toBe(false);

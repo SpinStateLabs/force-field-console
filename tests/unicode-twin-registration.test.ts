@@ -43,10 +43,11 @@ describe("registrations of one address that differ only in Unicode form", () => 
     }
   }
 
-  // CURRENT behaviour, recorded on purpose. The lookup tries the NFC, as-typed and NFD spellings. A record written
+  // CURRENT behaviour, recorded on purpose. The lookup tries the as-typed, NFC and NFD spellings. A record written
   // before NFC keys from a MIXED spelling (one part decomposed, another precomposed) is under none of them when the
-  // new registration is spelled differently, so the registration succeeds and the address holds two records. Closing
-  // this needs a one-off backfill of stored records; this file does not do one.
+  // new registration is spelled differently, so the registration succeeds and the address holds two records. The older
+  // account still logs in with its own spelling (tests/users.test.ts). Closing the duplicate needs a one-off backfill
+  // of stored records; this file does not do one.
   it("a legacy record stored under a mixed form (local part NFD, domain NFC) is not found by a fully NFC registration", async () => {
     const mixed = "jose\u0301@caf\u00e9.example";
     const id = "22222222-2222-2222-2222-222222222222";

@@ -53,7 +53,10 @@ export type User = {
 export class BadEmail extends Error {}
 export class WeakPassword extends Error {}
 export class EmailTaken extends Error {}
-/** saveUser found no record to rewrite: neither a uid pointer nor a record at the email's key. Nothing was written. */
+/**
+ * saveUser found no record of this user to rewrite: neither a uid pointer nor a record at the email's key, or the
+ * record at the key carries another id. Nothing was written.
+ */
 export class UserRecordMissing extends Error {}
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -67,12 +70,14 @@ const UNSAFE_EMAIL_CHARS = /[\p{Cc}\p{Cf}]/u;
  * lone surrogate, so distinct strings would share one user key, and it cannot be written to the estate's roster files.
  */
 const LONE_SURROGATE = /\p{Cs}/u;
+/** A final "." or one of the characters IDNA maps to it. */
+const TRAILING_DOT = /[.\u3002\uff0e\uff61]$/u;
 
 /**
  * True when `email`, exactly as given, is acceptable for a new account (whitespace anywhere is refused, as before).
  * The length bound applies to the value as given AND to the stored form (canonicalEmail: trimmed, lower-cased, NFC),
  * because lower-casing and NFC can lengthen a string (for example U+0130 lower-cases to two code units). A domain
- * ending in a dot is refused.
+ * ending in a dot (ASCII, or one of U+3002, U+FF0E, U+FF61) is refused.
  */
 export function isAcceptableEmail(email: unknown): email is string {
   if (typeof email !== "string") return false;
@@ -82,7 +87,8 @@ export function isAcceptableEmail(email: unknown): email is string {
   if (canonicalEmail(email).length > MAX_EMAIL_LENGTH) return false;
   if (!EMAIL_RE.test(email)) return false;
   // "a@example.com." names the same mailbox as "a@example.com" in DNS: refuse it so one address cannot hold two accounts.
-  return !email.endsWith(".");
+  // IDNA maps U+3002, U+FF0E and U+FF61 to ".", so a domain ending in one of those is the same case.
+  return !TRAILING_DOT.test(email);
 }
 
 /**
@@ -94,27 +100,19 @@ export function canonicalEmail(email: string): string {
   return email.trim().toLowerCase().normalize("NFC");
 }
 
-/** The old stored form (trimmed, lower-cased, not normalised): accounts created before NFC keys live under it. */
-function legacyForms(email: string): string[] {
-  const lowered = email.trim().toLowerCase();
-  return [lowered, lowered.normalize("NFD")];
-}
-
 function keyOf(normalized: string): string {
   return "users/" + createHash("sha256").update(normalized).digest("hex");
 }
 
 /**
- * Every key an account for `email` may live under, the current (NFC) key first. Accounts created before NFC keys were
- * stored under sha256(trimmed, lower-cased email as typed): the as-typed and NFD spellings cover them.
+ * Every key an account for `email` may live under, the as-typed (trimmed, lower-cased) spelling first, then NFC, then
+ * NFD. Accounts created before NFC keys were stored under the as-typed spelling, so an exact spelling resolves to the
+ * record stored under it even when a record for another form of the same address exists.
  */
 export function candidateEmailKeys(email: string): string[] {
-  const keys = [emailKey(email)];
-  for (const form of legacyForms(email)) {
-    const k = keyOf(form);
-    if (!keys.includes(k)) keys.push(k);
-  }
-  return keys;
+  const lowered = email.trim().toLowerCase();
+  const forms = [lowered, canonicalEmail(email), lowered.normalize("NFD")];
+  return [...new Set(forms.map(keyOf))];
 }
 const MIN_PASSWORD_LENGTH = 10;
 
@@ -176,7 +174,7 @@ export async function getUserById(id: string): Promise<User | null> {
  * Rewrite the user's blob record at the key the uid/<id> pointer names. An account created before NFC keys may live
  * under its old key; writing to emailKey(u.email) (the NFC key) would fork it: a second record that by-id reads
  * (billing, keys, the gateway) never see. A user with no pointer is rewritten at emailKey(u.email), and only if a
- * record is already there.
+ * record is already there. A record at the key that carries another id is never overwritten.
  */
 export async function saveUser(u: User): Promise<void> {
   const store = await portalStore();
@@ -190,6 +188,9 @@ export async function saveUser(u: User): Promise<void> {
   // With no pointer, creating a record here would leave an account no by-id read can find; createUser is the only
   // place that creates a record (with its pointer).
   if (!pointed && !cur) throw new UserRecordMissing("No stored account matches this user; nothing was written.");
+  if (cur && cur.id !== u.id) {
+    throw new UserRecordMissing("The stored record at this key belongs to another account; nothing was written.");
+  }
   if (cur?.keys?.length) {
     const have = new Map(u.keys.map((k) => [k.hash, k]));
     for (const k of cur.keys) {
