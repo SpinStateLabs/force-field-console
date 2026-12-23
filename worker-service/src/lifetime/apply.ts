@@ -4,7 +4,9 @@
 // verified record is carried in the return value, but reconcile.ts persists NOTHING on applied:false) and raises an
 // alert; the retry depends on the record port returning the record again on the next sweep. The notice is the exception: a refused or failed
 // notice never blocks the stop; its stamp stays unset and it is requested again next sweep (T7).
-import type { Decision, EstateRecord, StopReason } from "./types.ts";
+import { randomUUID } from "node:crypto";
+import { acceptedMatches, gatewayAnswer, stopNoticeTemplate } from "./decide.ts";
+import type { Decision, EstateRecord, NoticeAccepted, StopReason } from "./types.ts";
 
 export interface Ports {
   leaseHeld(): boolean | Promise<boolean>;
@@ -15,13 +17,68 @@ export interface Ports {
   runExportJob(): Promise<void>; // stub here; the bundle is C-W4-28. Only outbound traffic allowed in an export-only window (T5)
   addonsDormant(): Promise<void>;
   setGatewayAnswer(a: { answer: "stopped" | "open"; reason: StopReason | null }): Promise<void>;
-  requestNotice(notice: "stop", estate: EstateRecord): Promise<boolean>; // true = mail sender accepted
+  /** Signed notice request. Resolves with the mail sender's accepted record, or null / throws when not accepted.
+   *  `templateId` null: the adapter picks the template for the stop reason (never the expiry one). */
+  requestNotice(notice: "stop", estate: EstateRecord, request: { requestId: string; templateId: string | null }): Promise<NoticeAccepted | null>;
   alert(message: string): void | Promise<void>;
+  /** Optional per-call bounds (ms) for the start side of a resume, declared by the adapter that knows its own internal
+   *  waits (fly-ports.ts). bounded.ts honours them up to a finite cap; every other call keeps the sweep's bound. */
+  boundsMs?: Partial<Record<LongPort, number>>;
+  /** Optional read: is the machine anything but stopped? Lets a sweep find a stopped-like estate whose machine runs. */
+  machineRunning?(): Promise<boolean>;
 }
+
+/** The ports whose adapter may declare a longer bound than the sweep's (their own polls and waits are longer). */
+export type LongPort = "startMachine" | "remintSelfAgentTokens" | "waitHealthy";
 
 export interface Applied { record: EstateRecord; applied: boolean }
 
-export async function apply(d: Decision, ports: Ports, now: number): Promise<Applied> {
+// Lasting failures already alerted (stop notice, gateway re-assert), per store: the call is repeated every sweep, the
+// alert is not. In memory only, so a restart alerts once more.
+const alertsByStore = new WeakMap<object, Set<string>>();
+export function alertedFor(store: object): Set<string> {
+  let seen = alertsByStore.get(store);
+  if (!seen) alertsByStore.set(store, (seen = new Set()));
+  return seen;
+}
+
+/** Level-triggered (ADR-0170 T2): sends the gateway the answer the STORED record calls for, so a call that timed out and
+ *  landed late does not stand. Every sweep of either loop does this for every running or stopped-like estate; the port
+ *  is idempotent. A failure alerts once and is retried next sweep. */
+export async function reassertGateway(e: EstateRecord, ports: Ports, alerted: Set<string>): Promise<void> {
+  if (e.state === "running") { // the stop is over: its notice key will not be asked about again
+    for (const key of alerted) if (key.startsWith(`${e.estate_id}:stop:`)) alerted.delete(key);
+  }
+  const stopped = gatewayAnswer(e) !== null;
+  if (!stopped && e.state !== "running") return;
+  if (!(await ports.leaseHeld())) return; // row 22: an outside effect
+  const failing = `${e.estate_id}:gateway`;
+  try {
+    await ports.setGatewayAnswer(stopped ? { answer: "stopped", reason: e.stop_reason } : { answer: "open", reason: null });
+    alerted.delete(failing);
+  } catch (err) {
+    if (alerted.has(failing)) return;
+    alerted.add(failing);
+    await ports.alert(`gateway answer not re-sent for ${e.estate_id}: ${(err as Error).message}; retried every sweep`);
+  }
+}
+
+/** After a stop that was asked but never written, for a record that still says `running` (row 7): start the machine
+ *  and reopen the gateway. Throws unless all of it worked. */
+export async function restartRunning(ports: Ports): Promise<void> {
+  await ports.startMachine({ mode: "normal" });
+  await ports.remintSelfAgentTokens();
+  if (!(await ports.waitHealthy())) throw new Error("not healthy");
+  await ports.setGatewayAnswer({ answer: "open", reason: null });
+}
+
+/** Puts machine and gateway back in line with a stored stop. */
+export async function reassertStop(reason: StopReason | null, ports: Ports): Promise<void> {
+  await ports.stopMachine();
+  await ports.setGatewayAnswer({ answer: "stopped", reason });
+}
+
+export async function apply(d: Decision, ports: Ports, now: number, alerted: Set<string> = new Set()): Promise<Applied> {
   // Row 22: lease not held, no outside effect (and no write, no alert).
   if (!(await ports.leaseHeld())) return { record: d.prev, applied: false };
   for (const a of d.alerts) await ports.alert(a);
@@ -36,9 +93,19 @@ export async function apply(d: Decision, ports: Ports, now: number): Promise<App
         case "addonsDormant": await ports.addonsDormant(); break;
         case "gatewayAnswer": await ports.setGatewayAnswer({ answer: e.answer, reason: e.reason }); break;
         case "requestNotice": {
-          let ok = false;
-          try { ok = await ports.requestNotice(e.notice, record); } catch { ok = false; }
-          if (ok) record = { ...record, notice_stop_sent_at: now };
+          const requestId = randomUUID();
+          const templateId = stopNoticeTemplate(record.stop_reason);
+          let accepted: NoticeAccepted | null = null;
+          try { accepted = await ports.requestNotice(e.notice, record, { requestId, templateId }); } catch { accepted = null; }
+          // Stamp and accepted record go in together, or neither (C4 correction 5). A new request id each time.
+          const outage = `${d.prev.estate_id}:stop:${record.stopped_at}`;
+          if (accepted && acceptedMatches(accepted, requestId, templateId)) {
+            alerted.delete(outage);
+            record = { ...record, notice_stop_sent_at: now, notice_stop_accepted: accepted, notice_stop_request_id: requestId };
+          } else if (!alerted.has(outage)) {
+            alerted.add(outage);
+            await ports.alert(`stop notice not recorded for ${d.prev.estate_id}: requested again every sweep`);
+          }
           break;
         }
         default: throw new Error(`effect ${e.kind} is not valid outside a resume`);
@@ -54,19 +121,33 @@ export async function apply(d: Decision, ports: Ports, now: number): Promise<App
 
 async function resume(d: Decision, ports: Ports): Promise<Applied> {
   let healthy = false;
+  let callFailed = false; // a start-side call that threw, or was given up on by its bound and may still land
   try {
     await ports.startMachine({ mode: "normal" });
     await ports.remintSelfAgentTokens(); // before ready (T6)
     healthy = await ports.waitHealthy();
     if (healthy) await ports.setGatewayAnswer({ answer: "open", reason: null }); // a throw here fails the resume
-  } catch { healthy = false; }
-  if (healthy) return { record: { ...d.next, state: "running", stop_reason: null }, applied: true };
+  } catch { healthy = false; callFailed = true; }
+  if (healthy) {
+    const { stop_owed: _, ...next } = d.next;
+    // Only the marker this failure path sets (below) is lifted; a hold set for any other reason stays.
+    const ours = next.destroy_hold?.reason === "resume failed" && next.destroy_hold.set_by === "worker";
+    return { record: { ...next, destroy_hold: ours ? null : next.destroy_hold, state: "running", stop_reason: null }, applied: true };
+  }
   // T6: back to stopped (same reason, same clock), hold set, alert; never destroyed. The record watermark is not
   // advanced, so the same granting record is re-evaluated next sweep (back-off is a placeholder, C-W4-53 row 13).
-  try { await ports.stopMachine(); } catch { /* alert below covers it */ }
-  await ports.alert(`resume failed for ${d.prev.estate_id}: back to stopped, destroy_hold set`);
+  // A stop that is not confirmed is recorded as owed: reconcile.ts retries it every sweep. So is one after a start-side
+  // call that failed or was given up on (bounded.ts): it may still land and start the machine after this stop, so every
+  // later sweep stops it again until a stop is confirmed (reconcile.ts confirmStop; and owedIfRunning after that).
+  let stopFailed = false;
+  try { await ports.stopMachine(); } catch { stopFailed = true; }
+  const owed = stopFailed || callFailed;
+  await ports.alert(stopFailed ? `resume failed for ${d.prev.estate_id}: the stop is NOT confirmed and is owed, destroy_hold set`
+    : owed ? `resume failed for ${d.prev.estate_id}: back to stopped, a start call did not complete so the stop stays owed, destroy_hold set`
+      : `resume failed for ${d.prev.estate_id}: back to stopped, destroy_hold set`);
   // From destroy-eligible or awaiting-protected-act too: the state goes to `stopped` (row 13 failure answer, T6).
-  return { record: { ...d.prev, state: "stopped",
+  const { stop_owed: _, ...prev } = d.prev;
+  return { record: { ...prev, state: "stopped", ...(owed ? { stop_owed: true } : {}),
     destroy_hold: d.prev.destroy_hold ?? { reason: "resume failed", set_by: "worker", until: null } }, applied: true };
 }
 

@@ -37,9 +37,9 @@ describe("lifetime persistence and reconcileOnce (C-W4-53 slice 2)", () => {
     const p = join(t.dir, "old.sqlite");
     const o = openStore(p); o.exec("DROP TABLE estate_lifetime; UPDATE meta SET v='1' WHERE k='schema_version'"); o.close();
     const u = openStore(p);
-    expect(u.prepare("SELECT v FROM meta WHERE k='schema_version'").get()?.v).toBe("2");
+    expect(u.prepare("SELECT v FROM meta WHERE k='schema_version'").get()?.v).toBe("4");
     expect(estateIds(u)).toEqual([]);
-    u.exec("UPDATE meta SET v='3' WHERE k='schema_version'"); u.close();
+    u.exec("UPDATE meta SET v='5' WHERE k='schema_version'"); u.close();
     expect(() => openStore(p)).toThrow(/refusing/);
   });
 
@@ -75,7 +75,7 @@ describe("lifetime persistence and reconcileOnce (C-W4-53 slice 2)", () => {
       rec("unpaid", { organisation_id: "someone-else" })]) {
       const r = rig({ input });
       await reconcileOnce(r.deps);
-      expect(r.ports.calls.filter((c) => c !== "leaseHeld")).toEqual([]);
+      expect(r.ports.calls.filter((c) => c !== "leaseHeld")).toEqual(["gateway:open:null"]) /* only the stored answer, re-sent */;
     }
     expect(JSON.stringify(stored())).toBe(before);
     expect(audit()).toEqual([]);
@@ -129,14 +129,14 @@ describe("lifetime persistence and reconcileOnce (C-W4-53 slice 2)", () => {
     await reconcileOnce(rig({ input: rec("unpaid") }).deps); // same record again: stale sequence
     expect(r.ports.notices).toBe(1);
     expect(again.ports.notices).toBe(0);
-    expect(again.ports.calls.filter((c) => c !== "leaseHeld")).toEqual([]);
+    expect(again.ports.calls.filter((c) => c !== "leaseHeld")).toEqual(["gateway:stopped:failed_renewal"]);
     expect(audit().length).toBe(seq);
   });
 
   it("a failed notice stays unstamped and is retried once, never twice", async () => {
     put();
     const r = rig({ input: rec("unpaid") });
-    r.deps.ports = () => ({ ...r.ports, requestNotice: async () => false });
+    r.deps.ports = () => ({ ...r.ports, requestNotice: async () => null });
     await reconcileOnce(r.deps);
     expect(stored()).toMatchObject({ state: "stopped", notice_stop_sent_at: null });
     const retry = rig();
@@ -163,5 +163,51 @@ describe("lifetime persistence and reconcileOnce (C-W4-53 slice 2)", () => {
     expect(stored().state).toBe("running");
     expect([{}, { WORKER_LIFETIME_RECONCILER: "ON" }, { WORKER_LIFETIME_RECONCILER: "1" }].map(lifetimeEnabled)).toEqual([false, false, false]);
     expect(lifetimeEnabled({ WORKER_LIFETIME_RECONCILER: "on" })).toBe(true);
+  });
+});
+
+describe("the reconciler's wall clock is checked before any effect (fail closed)", () => {
+  const effects = (calls: string[]) => calls.filter((c) => !c.startsWith("gateway:open"));
+  const BAD: [string, () => number][] = [
+    ["unset (NaN)", () => NaN], ["unset (undefined)", () => undefined as unknown as number],
+    ["milliseconds", () => NOW * 1000], ["negative", () => -5], ["fractional", () => NOW + 0.5],
+    ["a clock that throws", () => { throw new Error("no clock"); }],
+  ];
+  it.each(BAD)("%s: no stop, no notice, no write; alerted", async (_n, nowS) => {
+    put();
+    const r = rig({ input: rec("unpaid"), nowS });
+    const s = await reconcileOnce(r.deps);
+    expect(s.estates.map((e) => e.outcome)).not.toContain("row_8");
+    expect(effects(r.ports.calls)).toEqual([]);
+    expect(stored().state).toBe("running");
+    expect(audit()).toEqual([]);
+    expect(r.alerts.join()).toMatch(/clock/);
+  });
+
+  it("going backwards below the stored high-water mark: no stop, no notice, no write", async () => {
+    put();
+    db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('sweep_high_water', ?)").run(String(NOW + 60));
+    const r = rig({ input: rec("unpaid") });
+    await reconcileOnce(r.deps);
+    expect(effects(r.ports.calls)).toEqual([]);
+    expect(stored().state).toBe("running");
+    expect(r.alerts.join()).toMatch(/clock/);
+  });
+
+  it("a clock that goes backwards during the sweep stops acting from that estate on", async () => {
+    put();
+    put(base({ estate_id: "est-test0004", organisation_id: "org-test0003" }));
+    const reads = [NOW, NOW, NOW - 100]; // sweep start, first estate, second estate
+    const r = rig({ input: rec("unpaid"), nowS: () => reads.shift() ?? NOW - 100 });
+    await reconcileOnce(r.deps);
+    expect(r.ports.calls.filter((c) => c === "stopMachine")).toHaveLength(1);
+    expect(r.alerts.join()).toMatch(/clock/);
+  });
+
+  it("the control: a good clock at the high-water mark stops as row 8", async () => {
+    put();
+    db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('sweep_high_water', ?)").run(String(NOW));
+    const r = rig({ input: rec("unpaid") });
+    expect((await reconcileOnce(r.deps)).estates[0]!.outcome).toBe("row_8");
   });
 });
