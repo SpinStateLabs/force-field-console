@@ -101,7 +101,7 @@ async function seatState(userId: string, hash: string, feed?: RevocationFeed, no
   if (seat.user_id === userId) return "here";
   const m = await getClaimAudited(seat.user_id, feed, now);
   // The other account's marker is unreadable: where the seat is cannot be known. Every caller reads this fail closed
-  // (ADR-0159 I3.P1, "If a lookup fails, the record binds"): never "none", never "done_elsewhere".
+  // ("if a lookup fails, the record binds"): never "none", never "done_elsewhere".
   if (isUnreadable(m)) return "unknown";
   return m && m.status === "done" && m.subject_hash === hash ? "done_elsewhere" : "pending_elsewhere";
 }
@@ -195,8 +195,8 @@ async function ensureSubjectRecord(userId: string, issuer: string, hash: string,
   // RT6-4 (defence in depth; the claim is refused before the marker when the seat is elsewhere): a subject whose claim is
   // DONE on another account never becomes this account's first claimant. N-3: a lookup that throws fails CLOSED: no record
   // is written and the caller gets a retryable failure.
-  // "unknown" (the other account's marker is unreadable) is treated as pending elsewhere: the record is WRITTEN (ADR-0159
-  // I3.P1, "If a lookup fails, the record binds") and "unknown" is returned once it is; each caller decides.
+  // "unknown" (the other account's marker is unreadable) is treated as pending elsewhere: the record is WRITTEN ("if a
+  // lookup fails, the record binds") and "unknown" is returned once it is; each caller decides.
   let written: "ok" | "unknown" = "ok";
   try {
     const where = await seatState(userId, hash, feed, now);
@@ -238,7 +238,7 @@ async function expireIfDue(userId: string, feed: RevocationFeed, now: Date): Pro
   // An unreadable marker has no known status or expiry: it does not lapse; the caller's next read sees an active claim.
   if (!m || isUnreadable(m) || !pendingExpired(m, now)) return "ok";
   let skipped: "subject_done_elsewhere" | "released" | "record_exists" | null = null;
-  // An unreadable record is an existing record: the lapse goes ahead and leaves it untouched (ADR-0159 I3.P1).
+  // An unreadable record is an existing record: the lapse goes ahead and leaves it untouched.
   if (!(await getSubjectRecordAudited(userId, feed, now))) {
     const ens = await ensureSubjectRecord(userId, m.issuer, m.subject_hash, feed, now);
     if (ens === "feed_failed") return "feed_failed";

@@ -1,5 +1,5 @@
 // Force-Field Console - claim audit leaf: the revocation feed and its outbox, the capped event writer, and the ONE definition
-// of an unreadable claim blob (C-W2-40, C-W2-42). A LEAF: it imports only the store and the attempt limiter, so
+// of an unreadable claim blob. A LEAF: it imports only the store and the attempt limiter, so
 // claimstate.ts and session.ts can use it without a cycle with claim.ts.
 //
 // UNREADABLE: not valid JSON, a JSON value that is not an object (a stored `null` included), or a `subject_hash` that is not
@@ -22,7 +22,7 @@ export type RevocationEvent =
   | { type: "claim_subject_record_lost"; account: string; issuer: string; subject_hash: string; at: string }
   | { type: "claim_subject_locked"; account: string; issuer: string; subject_hash: string; at: string }
   | { type: "claim_expired"; account: string; issuer: string; subject_hash: string; started_at: string; expired_at: string; at: string }
-  // C-W2-42: a claim blob that could not be read. `subject_hash` is the literal "unreadable" (as C-W2-40 records it).
+  // A claim blob that could not be read. `subject_hash` is the literal "unreadable" (as the operator reset records it).
   | { type: "claim_state_unreadable"; account: string; key: UnreadableKey; subject_hash: "unreadable"; raw_sha256: string; at: string }
   // C-W2-40 (operator reset, src/lib/claim-reset.ts). Free text (operator, reason) is the operator's; everything else is hashed.
   | {

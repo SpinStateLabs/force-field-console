@@ -1,4 +1,4 @@
-// C-W2-42: an unreadable claim blob (claim_subject/<uid>, claims/<uid>) is an audited, fail-closed outcome, not a throw.
+// An unreadable claim blob (claim_subject/<uid>, claims/<uid>) is an audited, fail-closed outcome, not a throw.
 import { createHash } from "node:crypto";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { generateKeyPair, SignJWT } from "jose";
