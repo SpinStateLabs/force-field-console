@@ -9,14 +9,30 @@ import { loadProvisioning, saveProvisioning, type Provisioning } from "../provis
 import type { FlyPort, SecretPort, StopEffectsPort } from "../provision/ports.ts";
 import { READBACK, WAIT_S, quiesce } from "../provision/quiesce.ts";
 import {
-  MAX_POLLS, RENEW_PY, SELF_AGENTS, armedPosture, attestSigner, estateMachineConfig, estateMetadata,
+  HEALTH_FETCH_MS, MAX_POLLS, RENEW_PY, SELF_AGENTS, armedPosture, attestSigner, estateMachineConfig, estateMetadata,
   estateOrigin, healthJson, lastJsonLine, type FetchLike, type FlyConfig, type MachineConfig,
 } from "../provision/steps.ts";
 import type { Ports } from "./apply.ts";
+import { PORT_TIMEOUT_MS } from "./bounded.ts";
 import type { EstateRecord } from "./types.ts";
 
 /** The provisioning driver's wait between health polls (src/lib/worker.ts); MAX_POLLS of them is the bound. */
 export const POLL_MS = 5000;
+/** Fly's own limit on one token-mint exec, in seconds. */
+export const MINT_EXEC_S = 25;
+
+const READBACK_MS = READBACK.tries * READBACK.delayMs;
+const WAIT_STARTED_MS = WAIT_S * 1000 + READBACK_MS;
+const POLLS_MS = MAX_POLLS * (POLL_MS + HEALTH_FETCH_MS); // each look's reads run together, each within HEALTH_FETCH_MS
+/** Each start-side port's worst case from the constants it runs on, plus one ordinary port bound as margin for the Fly
+ *  calls, which have no limit of their own here. The reconciler gives each call this long (bounded.ts boundOf); with the
+ *  sweep's 30 s bound a real resume (MAX_POLLS polls) could never finish. Worst case for one resume, all three: about
+ *  36 minutes, during which the sweep lock is held; finite. */
+export const FLY_PORT_BOUNDS_MS = {
+  startMachine: READBACK_MS + WAIT_STARTED_MS + POLLS_MS + PORT_TIMEOUT_MS,
+  remintSelfAgentTokens: SELF_AGENTS.length * MINT_EXEC_S * 1000 + WAIT_STARTED_MS + PORT_TIMEOUT_MS,
+  waitHealthy: POLLS_MS + PORT_TIMEOUT_MS,
+} as const;
 
 export interface FlyPortsDeps {
   db: DatabaseSync;
@@ -129,7 +145,7 @@ export function flyLifetimePorts(deps: FlyPortsDeps): (estate: EstateRecord) => 
         const secret = deps.secrets.estateSecret(t.app);
         const secrets: Record<string, string> = {};
         for (const agent of SELF_AGENTS) {
-          const r = await t.fly.exec(t.app, t.id, ["python3", "-c", RENEW_PY, secret, agent.id], 25);
+          const r = await t.fly.exec(t.app, t.id, ["python3", "-c", RENEW_PY, secret, agent.id], MINT_EXEC_S);
           const out = lastJsonLine(r.stdout);
           if (r.exit_code !== 0 || !out?.token_id) throw new Error(`token mint for ${agent.id} failed`);
           secrets[agent.secret] = String(out.token_id);
@@ -159,6 +175,7 @@ export function flyLifetimePorts(deps: FlyPortsDeps): (estate: EstateRecord) => 
       setGatewayAnswer: async (a) => deps.stopEffects(estate).setGatewayAnswer(a),
       requestNotice: async (notice, record, request) => deps.stopEffects(estate).requestNotice(notice, record, request),
       alert: deps.alert,
+      boundsMs: FLY_PORT_BOUNDS_MS,
     };
   };
 }

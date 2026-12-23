@@ -2,7 +2,9 @@
 // built. No network: every value is a [fixture].
 import { describe, expect, it } from "vitest";
 import { verifyAudit } from "../../../worker-service/src/audit.ts";
-import { flyLifetimePorts, type FlyPortsDeps } from "../../../worker-service/src/lifetime/fly-ports.ts";
+import { FLY_PORT_BOUNDS_MS, POLL_MS, flyLifetimePorts, type FlyPortsDeps } from "../../../worker-service/src/lifetime/fly-ports.ts";
+import { MAX_DECLARED_BOUND_MS, PORT_TIMEOUT_MS } from "../../../worker-service/src/lifetime/bounded.ts";
+import type { Ports } from "../../../worker-service/src/lifetime/apply.ts";
 import { loadEstate, putEstate } from "../../../worker-service/src/lifetime/persist.ts";
 import { reconcileOnce } from "../../../worker-service/src/lifetime/reconcile.ts";
 import { Serial } from "../../../worker-service/src/serial.ts";
@@ -51,12 +53,15 @@ async function rig(over: Partial<FlyPortsDeps> = {}) {
   const machine = () => w.fly.machines.get(APP)![0]!;
   let seq = 5;
   let input: Input = { type: "none" };
+  let onRecord: () => void | Promise<void> = () => {};
   let serial = new Serial(); // per process: a crashed sweep's lock dies with it (restart)
   let portTimeoutMs: number | undefined;
+  let boundsMs: Ports["boundsMs"] | "declared" = "declared"; // what the Fly ports declare, unless a test overrides it
   const sweep = async () => {
     const out = await reconcileOnce({
       enabled: true, db: t.r.db, lease: base.lease, nowS: () => Math.floor(w.ms / 1000), alert: base.alert,
-      recordFor: async () => input, ports: flyLifetimePorts(deps), serial, portTimeoutMs,
+      recordFor: async () => { await onRecord(); return input; }, serial, portTimeoutMs,
+      ports: (e) => (boundsMs === "declared" ? flyLifetimePorts(deps)(e) : { ...flyLifetimePorts(deps)(e), boundsMs }),
     });
     return out.estates.find((e) => e.estate_id === EST)!.outcome;
   };
@@ -85,7 +90,9 @@ async function rig(over: Partial<FlyPortsDeps> = {}) {
   ]);
   return { t, w, deps, machine, sweep, record, stop, life, gateway, timeline, text, seen,
     exportJobs: () => exportJobs, setInput: (i: Input) => { input = i; }, restart: () => { serial = new Serial(); },
-    timeout: (ms: number) => { portTimeoutMs = ms; } };
+    timeout: (ms: number) => { portTimeoutMs = ms; },
+    bounds: (b: Ports["boundsMs"]) => { boundsMs = b; },
+    onRecord: (f: () => void | Promise<void>) => { onRecord = f; } };
 }
 
 const noSecrets = (s: string) => {
@@ -179,6 +186,9 @@ describe("resume", () => {
     r.w.armedUp = false;
     await failedResume(r);
     expect(r.timeline.filter((x) => x === "GET /gateway/health")).toHaveLength(MAX_POLLS);
+    // ...and the bound is reachable in production: the port's own bound covers MAX_POLLS polls, and is honoured (finite)
+    expect(FLY_PORT_BOUNDS_MS.waitHealthy).toBeGreaterThan(MAX_POLLS * POLL_MS + PORT_TIMEOUT_MS);
+    expect(FLY_PORT_BOUNDS_MS.waitHealthy).toBeLessThanOrEqual(MAX_DECLARED_BOUND_MS);
   });
 
   it("an estate that does not boot is asked for no token", async () => {
@@ -471,4 +481,27 @@ describe("a stop is owed until confirmed", () => {
       expect(await r.sweep()).toBe("row_13");
       expect(r.life()).toMatchObject({ state: "running", destroy_hold: hold });
     });
+});
+
+describe("port bounds, with real timers", () => {
+  const later = (ms: number) => new Promise<void>((res) => setTimeout(res, ms));
+
+  it("a resume slower than the sweep's port bound, within the Fly ports' own bounds, completes", async () => {
+    const r = await rig();
+    await r.stop();
+    r.timeout(20); // the sweep's bound, real time
+    r.w.fly.before = (m) => (m === "startMachine" || m === "exec" ? later(40) : undefined);
+    r.record("active");
+    expect(await r.sweep()).toBe("row_13");
+    expect(r.life()).toMatchObject({ state: "running", destroy_hold: null });
+    expect(r.life().stop_owed).toBeUndefined();
+    expect(r.machine().state).toBe("started");
+  });
+
+  it("the Fly ports declare bounds at least their own waits, all finite", () => {
+    for (const v of Object.values(FLY_PORT_BOUNDS_MS)) {
+      expect(Number.isSafeInteger(v) && v > PORT_TIMEOUT_MS && v <= MAX_DECLARED_BOUND_MS).toBe(true);
+    }
+    expect(FLY_PORT_BOUNDS_MS.startMachine).toBeGreaterThan(MAX_POLLS * POLL_MS);
+  });
 });

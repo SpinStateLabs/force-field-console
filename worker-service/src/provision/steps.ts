@@ -164,9 +164,12 @@ export function lastJsonLine(text: string): any | null {
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
+/** One health read's own time limit. */
+export const HEALTH_FETCH_MS = 6000;
+
 export async function healthJson(origin: string, path: string, fetchImpl: FetchLike): Promise<any | null> {
   try {
-    const res = await fetchImpl(origin + path, { method: "GET", signal: AbortSignal.timeout(6000) });
+    const res = await fetchImpl(origin + path, { method: "GET", signal: AbortSignal.timeout(HEALTH_FETCH_MS) });
     if (res.status !== 200) return null;
     return await res.json();
   } catch {

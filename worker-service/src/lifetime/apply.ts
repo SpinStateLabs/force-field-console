@@ -21,7 +21,13 @@ export interface Ports {
    *  `templateId` null: the adapter picks the template for the stop reason (never the expiry one). */
   requestNotice(notice: "stop", estate: EstateRecord, request: { requestId: string; templateId: string | null }): Promise<NoticeAccepted | null>;
   alert(message: string): void | Promise<void>;
+  /** Optional per-call bounds (ms) for the start side of a resume, declared by the adapter that knows its own internal
+   *  waits (fly-ports.ts). bounded.ts honours them up to a finite cap; every other call keeps the sweep's bound. */
+  boundsMs?: Partial<Record<LongPort, number>>;
 }
+
+/** The ports whose adapter may declare a longer bound than the sweep's (their own polls and waits are longer). */
+export type LongPort = "startMachine" | "remintSelfAgentTokens" | "waitHealthy";
 
 export interface Applied { record: EstateRecord; applied: boolean }
 
