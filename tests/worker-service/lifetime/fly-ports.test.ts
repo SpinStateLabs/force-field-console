@@ -33,9 +33,11 @@ async function rig(over: Partial<FlyPortsDeps> = {}) {
   const base = w.deps(t.r.db);
   // This estate's gateway answers only: every sweep also re-sends each stored estate's answer (C-W4-27).
   const answers: string[] = [];
+  let gatewayHold: (answer: string) => void | Promise<void> = () => {};
   const stopEffects: FlyPortsDeps["stopEffects"] = (estate) => {
     const s = base.stopEffects!(estate);
     return { ...s, setGatewayAnswer: async (a) => {
+      if (estate.estate_id === EST) await gatewayHold(a.answer);
       if (estate.estate_id === EST) answers.push(a.answer);
       return s.setGatewayAnswer(a);
     } };
@@ -92,6 +94,7 @@ async function rig(over: Partial<FlyPortsDeps> = {}) {
     exportJobs: () => exportJobs, setInput: (i: Input) => { input = i; }, restart: () => { serial = new Serial(); },
     timeout: (ms: number) => { portTimeoutMs = ms; },
     bounds: (b: Ports["boundsMs"]) => { boundsMs = b; },
+    holdGateway: (f: (answer: string) => void | Promise<void>) => { gatewayHold = f; },
     onRecord: (f: () => void | Promise<void>) => { onRecord = f; } };
 }
 
@@ -543,6 +546,31 @@ describe("a start given up on by its bound can land late: the stop stays owed (r
     expect(r.w.fly.names()).toContain("setSecrets");
     const restart = r.w.fly.calls.filter((c) => c.m === "updateMachine").at(-1)!;
     expect(restart.args[3]).toEqual({ skipLaunch: true });
+    expect(r.machine().state).toBe("stopped");
+  });
+});
+
+describe("a gateway open given up on by its bound", () => {
+  const later = (ms: number) => new Promise<void>((res) => setTimeout(res, ms));
+
+  it("fails the resume with the stop owed; if it lands late, the next sweep answers stopped again", async () => {
+    const r = await rig();
+    await r.stop();
+    r.timeout(20);
+    r.holdGateway((a) => (a === "open" ? later(60) : undefined));
+    r.record("active");
+    expect(await r.sweep()).toBe("row_13");
+    expect(r.life()).toMatchObject({ state: "stopped", stop_owed: true });
+    expect(r.machine().state).toBe("stopped");
+    await later(120);
+    // Residual (documented): until the next sweep the late "open" stands, over a stopped machine no request can wake.
+    expect(r.gateway().at(-1)).toBe("open");
+    expect(r.machine().config.services!.every((s: any) => s.autostart === false)).toBe(true);
+    r.holdGateway(() => {});
+    r.setInput({ type: "none" });
+    await r.sweep();
+    expect(r.gateway().at(-1)).toBe("stopped");
+    expect(r.life().stop_owed).toBeUndefined();
     expect(r.machine().state).toBe("stopped");
   });
 });

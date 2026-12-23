@@ -250,6 +250,10 @@ Fly calls go through the provisioning machine's lease guard and trace. Not wired
 - **Port bounds:** `startMachine`, `remintSelfAgentTokens` and `waitHealthy` declare their own bounds
   (`FLY_PORT_BOUNDS_MS`, from `MAX_POLLS`, `POLL_MS`, `HEALTH_FETCH_MS`, `WAIT_S`, `READBACK`, `MINT_EXEC_S`, plus one
   ordinary port bound); capped at 1 h each. One resume can hold the sweep lock about 36 minutes at worst.
+- **Residual: a late gateway `open`.** A resume's `open` given up on by its bound fails the resume (stop owed) and the
+  sweep ends by answering `stopped`; if the abandoned call lands after that, `open` stands until the next sweep
+  re-sends `stopped`. The machine is stopped with autostart off throughout, so no request reaches it. Closing the window
+  fully needs the gateway adapter to order answers (e.g. a sequence it refuses to go back on); owed to that adapter.
 - A successful resume lifts the `resume failed` destroy hold the worker set; any other hold stays.
 
 Open:
