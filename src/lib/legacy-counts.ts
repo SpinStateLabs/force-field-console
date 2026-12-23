@@ -5,6 +5,7 @@
 // (scripts/legacy-counts.ts); never against the live store by a build agent.
 
 import type { KV } from "./store";
+import { readBlob } from "./claimaudit";
 import { effectiveTier } from "./stripe";
 import { RELEASED_ESTATES_PREFIX } from "./estates";
 import type { User } from "./users";
@@ -18,12 +19,14 @@ export type LegacyCounts = {
   paid_without_live_key: number;
   claimed_accounts: number;
   pending_claims: number;
+  /** Accounts whose `claims/<uid>` blob is unreadable: counted here only, not as claimed or pending. */
+  unreadable_claims: number;
 };
 
 export async function countLegacy(kv: Pick<KV, "get" | "list">): Promise<LegacyCounts> {
   const c: LegacyCounts = {
     legacy_accounts: 0, paid_accounts: 0, accounts_with_estate_secrets: 0, paid_with_estate_secrets: 0,
-    paid_without_live_key: 0, claimed_accounts: 0, pending_claims: 0,
+    paid_without_live_key: 0, claimed_accounts: 0, pending_claims: 0, unreadable_claims: 0,
   };
   const { blobs } = await kv.list({ prefix: "users/" });
   for (const b of blobs) {
@@ -33,11 +36,13 @@ export async function countLegacy(kv: Pick<KV, "get" | "list">): Promise<LegacyC
     const paid = effectiveTier(u) !== "sandbox";
     // Same rule as src/lib/claim.ts hasEstateSecrets: an estate record in any state, or a released copy.
     const secrets = (await kv.get("estates/" + u.id, { type: "json" })) !== null || (await kv.list({ prefix: RELEASED_ESTATES_PREFIX + u.id + "/" })).blobs.length > 0;
-    const claim = (await kv.get("claims/" + u.id, { type: "json" })) as { status?: string } | null;
+    const blob = await readBlob("claims/" + u.id, kv);
+    const claim = blob.unreadable ? null : (blob.obj as { status?: string } | null);
     if (paid) c.paid_accounts++;
     if (secrets) c.accounts_with_estate_secrets++;
     if (paid && secrets) c.paid_with_estate_secrets++;
     if (paid && !(u.keys ?? []).some((k) => !k.revoked)) c.paid_without_live_key++;
+    if (blob.unreadable) c.unreadable_claims++;
     if (claim?.status === "done") c.claimed_accounts++;
     if (claim?.status === "pending") c.pending_claims++;
   }

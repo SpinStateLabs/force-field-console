@@ -171,6 +171,13 @@ netlify dev
   drop, operator reset); `pendingClaimOf` reads it, checks it against the marker, and on a missing, stale or mismatched
   row falls back to the scan of `claims/` and rewrites the row. The session floor is `max(stored floor, now)`: a revoke
   with an earlier `now` never lowers it.
+- Unreadable claim state (`claim_subject/<uid>` or `claims/<uid>` that is not JSON, not an object, or has a `subject_hash`
+  that is not 64 hex) fails closed: the record binds every claim (a lapse still goes ahead and leaves it); an unreadable
+  marker is an active claim (no password login, no legacy session, no claim, no lapse, no seat). Each read logs
+  `ALERT claim_state_unreadable` and writes a `claim_state_unreadable` outbox event, capped per key, blob bytes and account
+  (the `locked_event` limit; the log line is not capped). The person sees at most `key_unknown`. Nothing is deleted; repair
+  is the operator reset below (`--expect-subject-hash unreadable`). `scripts/legacy-counts.ts` counts unreadable markers in
+  `unreadable_claims`.
 - Refusal reason codes: `no_password_session`, `key_unknown`, `key_revoked`, `key_other_account`, `already_claimed`,
   `subject_shape_invalid`, `estate_secrets`, `too_many_attempts`, `revocation_feed_failed`,
   `open_value_unset`; each is logged by code, nothing else. An account with per-estate secrets derived for it (any
@@ -220,6 +227,9 @@ netlify dev
   then claim the account. Do not put a raw subject in `--reason`.
   By design (F7): the confirm re-reads the state under the lock and may clear a pending marker of the SAME subject that appeared after the
   dry run, so its plan can exceed the dry run's; the subject is unchanged, so nothing is stolen.
+  After resetting a damaged marker, check for other accounts whose record names the subject of the seat row(s) naming the reset
+  account (`identity/<hash>` -> `{ user_id }`); reset each one that should be released. Nothing does this by itself: while the
+  marker was unreadable such a record was written or kept binding, and the reset writes no `done` marker that would void it.
 - Owed (not built): the account plane's signed revocation feed (the outbox is a local stub); organisation and seat from the
   account plane.
 
@@ -264,17 +274,20 @@ Browser ── static pages (public/, Netlify CDN)
                           Engine estate: single origin, path-prefixed services, guarded by x-field-auth
 ```
 
-The gateway forwards method, body, `content-type`, `accept`, and the caller's `x-field-*` /
-`x-force-*` headers (the agent identity an enforcing estate gateway requires on `/v1/messages`:
-`x-field-agent-id`, `x-field-token`, `x-field-action`, `x-force-preset`); it sets `x-field-auth`
-(the estate's secret) and `x-ff-tenant` (the caller's user id) itself, overriding any caller value,
-and never forwards client cookies, `Authorization` or `x-api-key`. A provisioning estate answers `503 estate_provisioning`, a
-suspended one `403 estate_suspended`, a failed one `503 estate_error`, a queued one
-(`pending_manual`) `503 estate_pending`, an account with no estate record (or a record naming an
-internal `ff-int-*` estate) `403 no_estate_record` — there is no shared route and no fall back to one
-(C-W0-15): a request is routed to the caller's own ready estate or refused. The owner can release a
-suspended estate (`POST /api/estate/release`, see "Dedicated estates" below); the account's keys are then
-refused.
+The gateway forwards only the routes the customer docs promise (`ALLOWED_ROUTES` in
+`src/lib/upstream.ts`; the table is in `docs/estate-quickstart.md`, "Which calls the console forwards"), and only
+to the caller's own ready dedicated estate. A malformed path answers `400 bad_path` first; after that, any other path
+answers `404` and a documented path with another method `405`. A ready estate whose recorded address cannot be verified
+answers `502 estate_misconfigured`, and nothing is sent.
+It forwards method, query string, body, `content-type`, `accept` and four caller headers (`x-field-agent-id`, `x-field-token`,
+`x-field-action`, `x-force-preset`); it sets `x-field-auth` (the estate's secret) and `x-ff-tenant` (the caller's user
+id) itself, overriding any caller value, and never forwards client cookies, `Authorization`, `x-api-key` or any other
+`x-field-*` / `x-force-*` header. It never follows a redirect from the estate (a 3xx becomes `502`). A provisioning
+estate answers `503 estate_provisioning`, a suspended one `403 estate_suspended`, a failed one `503 estate_error`, a
+queued one (`pending_manual`) `503 estate_pending`, an account with no estate record (or a record naming an internal
+`ff-int-*` estate) `403 no_estate_record` — there is no shared route and no fall back to one: a request is
+routed to the caller's own ready estate or refused. The owner can release a suspended estate
+(`POST /api/estate/release`, see "Dedicated estates" below); the account's keys are then refused.
 A paying customer's provisioning that fails `MAX_ATTEMPTS` (6) times logs one `ALERT provision_failed`
 line, `/api/health` shows `provision_failed: true` (counted by the tick for paying users only), and the
 tick retries it automatically up to 3 times, 1 h / 2 h / 4 h after each failure (audit H2). After that only

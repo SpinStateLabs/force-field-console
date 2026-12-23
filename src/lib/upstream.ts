@@ -60,7 +60,7 @@ export const ALLOWED_ROUTES: readonly AllowedRoute[] = [
   { method: "GET", pattern: /^\/registry\/agents$/, docs: "docs/estate-quickstart.md:108; public/setup-steps.js:300" },
   { method: "POST", pattern: /^\/delegation\/tokens$/, docs: "docs/estate-quickstart.md:51; public/setup-steps.js:176" },
   { method: "POST", pattern: new RegExp("^/delegation/tokens/" + TOKEN_ID + "/revoke$"), docs: "docs/estate-quickstart.md:59; public/setup-steps.js:171,181,184" },
-  { method: "POST", pattern: /^\/sentinel\/check$/, docs: "docs/estate-quickstart.md:64; public/setup-steps.js:207; public/app.js:743; public/index.html:80" },
+  { method: "POST", pattern: /^\/sentinel\/check$/, docs: "docs/estate-quickstart.md:64; public/setup-steps.js:207; public/app.js:748; public/index.html:77" },
   { method: "POST", pattern: /^\/gateway\/v1\/messages$/, docs: "docs/estate-quickstart.md:78; public/setup-steps.js:236" },
   { method: "GET", pattern: /^\/gateway\/presets$/, docs: "docs/estate-quickstart.md:84 (x-force-preset selects a FORCE preset)" },
   { method: "GET", pattern: new RegExp("^/gateway/presets/" + PRESET_NAME + "$"), docs: "docs/estate-quickstart.md:84" },
