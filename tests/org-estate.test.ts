@@ -145,7 +145,7 @@ describe("count", () => {
   it("is all zeros with the gate met on an empty store", async () => {
     expect(await countEstates(store)).toEqual({
       accounts: 0, legacy_records: 0, legacy_by_status: {}, released_copies: 0, org_records: 0, org_records_invalid: 0,
-      migrated: 0, not_migrated: 0, drift: {}, duplicate_estate_ids: 0, legacy_keys_audited_twice: 0, gate_met: true,
+      unreadable_audit_rows: 0, migrated: 0, not_migrated: 0, drift: {}, duplicate_estate_ids: 0, legacy_keys_audited_twice: 0, gate_met: true,
     });
   });
 
@@ -241,6 +241,27 @@ describe("count: legacy record audited twice", () => {
     expect(await countEstates(store)).toMatchObject({
       migrated: 1, drift: {}, duplicate_estate_ids: 0, legacy_keys_audited_twice: 1, gate_met: false,
     });
+  });
+});
+
+describe("count: what cannot be read", () => {
+  const complete = async () => {
+    await seed("u1");
+    await migrateEstates(store, { u1: map("org-a") }, { apply: true });
+    expect(await countEstates(store)).toMatchObject({ migrated: 1, org_records_invalid: 0, unreadable_audit_rows: 0, gate_met: true });
+  };
+
+  it.each(["{nope", "null", "7", "{}", '{"from_key":"estates/u1"}', '{"organisation_id":"org-a"}'])(
+    "an audit row reading %s is reported and fails the gate", async (raw) => {
+      await complete();
+      store.setRaw("org_estate_audit/org-z", raw);
+      expect(await countEstates(store)).toMatchObject({ migrated: 1, unreadable_audit_rows: 1, gate_met: false });
+    });
+
+  it.each(["{nope", "{}"])("an organisation record reading %s is reported and fails the gate", async (raw) => {
+    await complete();
+    store.setRaw("org_estates/org-z", raw);
+    expect(await countEstates(store)).toMatchObject({ migrated: 1, org_records_invalid: 1, gate_met: false });
   });
 });
 

@@ -41,7 +41,10 @@ export type EstateCounts = {
   legacy_by_status: Record<string, number>;
   released_copies: number;
   org_records: number;
+  /** Organisation records that cannot be read or do not validate. */
   org_records_invalid: number;
+  /** Audit rows that cannot be read as a legacy key and an organisation. */
+  unreadable_audit_rows: number;
   migrated: number;
   not_migrated: number;
   /** Audit rows with a valid organisation record whose legacy record no longer matches it, by reason. */
@@ -51,7 +54,7 @@ export type EstateCounts = {
   /** Legacy records named by more than one audit row. */
   legacy_keys_audited_twice: number;
   /**
-   * No drift, no shared estate id and no legacy record audited twice, and either zero legacy records or every one of them has a valid organisation
+   * No invalid organisation record, no unreadable audit row, no drift, no shared estate id, no legacy record audited twice, and either zero legacy records or every one of them has a valid organisation
    * record, its audit row and a legacy record that still matches.
    */
   gate_met: boolean;
@@ -101,10 +104,15 @@ export async function countEstates(kv: ReadKV): Promise<EstateCounts> {
   const audited = new Set<string>();
   const drift: Record<string, number> = {};
   const named = new Map<string, number>(); // audit rows per legacy key, whether or not the row counts
+  let unreadableRows = 0; // such a row could name any legacy record
   for (const key of await keys(MIGRATION_AUDIT_PREFIX)) {
     const row = (await read(kv, key)) as MigrationAudit | undefined;
-    if (typeof row?.from_key === "string") named.set(row.from_key, (named.get(row.from_key) ?? 0) + 1);
-    if (!row || !valid.has(row.organisation_id) || key !== auditKey(row.organisation_id)) continue;
+    if (typeof row?.from_key !== "string" || typeof row.organisation_id !== "string") {
+      unreadableRows++;
+      continue;
+    }
+    named.set(row.from_key, (named.get(row.from_key) ?? 0) + 1);
+    if (!valid.has(row.organisation_id) || key !== auditKey(row.organisation_id)) continue;
     const reason = driftOf(await read(kv, row.from_key), valid.get(row.organisation_id)!);
     if (reason === null) audited.add(row.from_key);
     else drift[reason] = (drift[reason] ?? 0) + 1;
@@ -119,12 +127,15 @@ export async function countEstates(kv: ReadKV): Promise<EstateCounts> {
     released_copies: (await keys(RELEASED_ESTATES_PREFIX)).length,
     org_records: orgKeys.length,
     org_records_invalid: orgKeys.length - valid.size,
+    unreadable_audit_rows: unreadableRows,
     migrated,
     not_migrated: legacy.length - migrated,
     drift,
     duplicate_estate_ids: duplicates,
     legacy_keys_audited_twice: auditedTwice,
-    gate_met: migrated === legacy.length && Object.keys(drift).length === 0 && duplicates === 0 && auditedTwice === 0,
+    gate_met:
+      migrated === legacy.length && orgKeys.length === valid.size && unreadableRows === 0 &&
+      Object.keys(drift).length === 0 && duplicates === 0 && auditedTwice === 0,
   };
 }
 

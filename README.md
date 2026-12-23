@@ -232,7 +232,8 @@ from is not built (C-W2-11).
 
 - Count: `CONTEXT=production npx vite-node scripts/estate-records.ts count` (read-only, counts only). `gate_met` is
   false while a migrated record's legacy record is gone or no longer matches it (`drift`), or while two organisation
-  records share an estate id, or while two audit rows name the same legacy record.
+  records share an estate id, while two audit rows name the same legacy record, or while any organisation record or
+  audit row cannot be read.
 - Migrate: `... estate-records.ts migrate --mapping <file.json>` is a dry run; `--apply` writes each organisation record
   and one audit row, and leaves the legacy record as it is. The mapping gives, per user id, `organisation_id`,
   `estate_id`, `profile` and `display_name`. A record with no mapping, or one that is not a settled `ready` estate, is
