@@ -7,6 +7,7 @@ import { getUserById } from "../../src/lib/users";
 import type { User } from "../../src/lib/users";
 import { issueKey, revokeKey, KeyGuardRefused } from "../../src/lib/keys";
 import { LockBusyError } from "../../src/lib/locks";
+import { accessFor } from "../../src/lib/paid";
 
 const MAX_ACTIVE_KEYS = 5;
 
@@ -60,6 +61,10 @@ export default async (req: Request, _context: Context): Promise<Response> => {
 
   // POST /api/keys — create a key. Plaintext is shown once, here, and never again.
   if (req.method === "POST" && pathname === "/api/keys") {
+    // Listing and revoking stay open without an entitlement: a leaked key must always be revocable.
+    if (!(await accessFor(user)).allowed) {
+      return err(403, "no_entitlement", "This account has no current entitlement; no new key can be issued.");
+    }
     let body: any;
     try {
       body = await req.json();
