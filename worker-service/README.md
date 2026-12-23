@@ -136,19 +136,19 @@ by the loop budget, so the worker loop runs it beside the intake poll. Nothing c
 
 | # | Step | Source (`src/lib/estates.ts`) | Worker (`src/provision/machine.ts`) | Outside calls |
 |---|---|---|---|---|
-| 1 | `create_app` | :601 | :175 | create app on its own network |
-| 2 | `allocate_ips` | :606 | :181 | list, allocate shared v4 and v6 |
-| 3 | `create_volume` | :616 | :191 | list, create `ff_data` 1 GB |
-| 4 | `set_base_secrets` | :625 | :200 | set `FIELD_SHARED_SECRET` |
-| 5 | `create_machine` | :630 | :205 | list, create (boot posture) |
-| 6 | `wait_boot` | :645 | :225 | three health GETs |
-| 7 | `bootstrap` | :662 | :235 | exec |
-| 8 | `provision_sentinel` | :676 | :248 | exec, set secret |
-| 9 | `provision_gateway` | :677 | :249 | exec, set secret |
-| 10 | `provision_crosswalk` | :678 | :250 | exec, set secret |
-| 11 | `arm` | :692 | :261 | update machine |
-| 12 | `wait_armed` | :698 | :267 | three health GETs |
-| 13 | `done` | :575 | :127 | none |
+| 1 | `create_app` | :601 | :176 | create app on its own network |
+| 2 | `allocate_ips` | :606 | :182 | list, allocate shared v4 and v6 |
+| 3 | `create_volume` | :616 | :192 | list, create `ff_data` 1 GB |
+| 4 | `set_base_secrets` | :625 | :201 | set `FIELD_SHARED_SECRET` |
+| 5 | `create_machine` | :630 | :206 | list, create (boot posture) |
+| 6 | `wait_boot` | :645 | :226 | three health GETs |
+| 7 | `bootstrap` | :662 | :236 | exec |
+| 8 | `provision_sentinel` | :676 | :249 | exec, set secret |
+| 9 | `provision_gateway` | :677 | :250 | exec, set secret |
+| 10 | `provision_crosswalk` | :678 | :251 | exec, set secret |
+| 11 | `arm` | :692 | :262 | update machine |
+| 12 | `wait_armed` | :698 | :268 | three health GETs |
+| 13 | `done` | :575 | :128 | none |
 
 - **Persisted and resumable:** one `provision_estates` row per estate, saved around every step. The 25 s step lease,
   6 attempts, 90 polls, three automatic retries (1 h, 2 h, 4 h) and 12 min loop budget are the source's. A save from a
@@ -160,7 +160,8 @@ by the loop budget, so the worker loop runs it beside the intake poll. Nothing c
   (`network_mismatch`) if the app is on another. Machine metadata is exactly `ff-portal=estate`,
   `profile=<sandbox|individual>`, `org=<organisation id>`. An existing machine without those tags is not adopted.
 - **One estate per organisation.** The app name keeps the source derivation, over the organisation id (host naming:
-  C-W4-19). The lifetime record (C-W4-53) is created as `provisioning` and set `running` at ready; a Sandbox gets
+  C-W4-19). The lifetime record (C-W4-53) is created as `provisioning` and set `running` at ready, with
+  `ready_asserted` null so the C-W4-27 sweeper sends the ready confirmation to billingd once; a Sandbox gets
   `expires_at` = `ready_at` + 30 days.
   `purchase_key` is `org:<id>`, a stand-in: no purchase key reaches the worker (C-W4-18).
 - **Stop owed at ready (T3 row 2b):** decided and executed by the lifetime modules (`decide`, `apply`), so it has the
@@ -168,6 +169,13 @@ by the loop budget, so the worker loop runs it beside the intake poll. Nothing c
   (`src/provision/quiesce.ts`, as the Console's `quiesceMachine`) turns proxy autostart off, stops, waits and reads
   back twice. The other effects go through `StopEffectsPort`. Any failure, a lost lease, or a lifetime record written
   meanwhile leaves the record unmoved (never `running`, never overwritten); the next `resume` decides it again.
+  No ready confirmation is owed for it.
+- **Final failure (T3 row 3):** once no automatic retry is pending, the machine (if one was made) is stopped with the
+  same durable stop, then the lifetime record is marked `provision-failed` (the clock never starts), then the job is
+  closed. A failed stop alerts and leaves the record `provisioning` and the job open for the next settle.
+- **`WORKER_PROVISIONING` stays off** until all of this is live: the ready confirmation to billingd (the C-W4-27
+  sweeper and its signer), the stop path and the failure path, each with its real adapter. Until then no estate is
+  provisioned by the worker.
 
 ### Jobs and refusals
 

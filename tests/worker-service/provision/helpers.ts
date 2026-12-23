@@ -144,7 +144,12 @@ export class World {
       stopEffects: (estate) => ({
         addonsDormant: async () => { this.effect("addonsDormant", estate.estate_id); },
         setGatewayAnswer: async (a) => { this.effect("gatewayAnswer", a); },
-        requestNotice: async (n) => { this.effect("notice", n); return true; },
+        // The mail sender's accepted record for exactly this request (lifetime/types.ts NoticeAccepted).
+        requestNotice: async (n, _estate, r) => {
+          this.effect("notice", n);
+          return { notice_id: "[fixture]-notice", request_id: r.requestId, template_id: r.templateId ?? "[fixture]-stop",
+            recipients: 1, accepted_at: "[fixture]-accepted-at" };
+        },
       }),
       nowMs: () => this.ms, sleep: async (ms) => { this.ms += ms; }, alert: (m) => { this.alerts.push(m); },
       ...over,
