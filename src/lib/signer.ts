@@ -1,9 +1,10 @@
 // signer.ts: the estate's attestation signer statement and the identity text the console writes into an estate.
 //
 // Rules:
-//  - The signer statement is at most SIGNER_MAX (200) characters, the platform's limit for FIELD_ATTEST_SIGNER (a longer
-//    one makes the estate's packs go unsigned: fail closed). Length is counted in UTF-16 code units, which is never fewer
-//    than the platform's count of code points, so a statement that fits here fits there.
+//  - The signer statement is at most SIGNER_MAX (200) characters. This is the console's own bound: no file in this
+//    repository states a limit for FIELD_ATTEST_SIGNER. It keeps the statement's length from growing with the email
+//    (up to IDENTITY_MAX characters). Before raising it, check what the estate's attestation step accepts. Length is
+//    counted in UTF-16 code units, which is never fewer than the number of code points.
 //  - It names the account email when the whole statement fits and the email is safe identity text; otherwise it names a
 //    short, stable account reference with the same wording. An email is never cut mid-address.
 //  - Safe identity text: a string of 1 to 254 characters with no Unicode control (Cc), format (Cf), line separator (Zl,
