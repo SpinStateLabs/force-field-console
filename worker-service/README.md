@@ -215,6 +215,25 @@ and projection posts have their own audit rows.
 - Deletion of the Console's copy (C-W4-21).
 - The item's gate: one end-to-end provision in the customer organisation.
 
+## C-W4-53: the lifetime reconciler's Fly-backed ports (built on fakes; default off)
+
+`src/lifetime/fly-ports.ts` (`flyLifetimePorts(deps)`) is the `ports` of `ReconcileDeps`. It acts only on the machine the
+estate's provisioning row names, after the organisation, volume and machine tags match; it has no create or delete call.
+Fly calls go through the provisioning machine's lease guard and trace. Not wired into `main.ts`.
+
+- **Stop:** `quiesce` (autostart off, stop, wait, two agreeing reads). The volume is kept.
+- **Start (`normal`):** the public services are written back with autostart on, the machine is started and read back,
+  and registry, ledger and delegation health must answer.
+- **Start (`export-only`):** every service is removed from the config and read back before the start, so the proxy has
+  no route to the machine. The gateway answer is not touched. The next sweep stops the machine.
+- **Self-agent tokens:** the three provisioning mints (`PROVISION_SH`), the same secret names, then one restart. The
+  Console's renewal uses a mint-only script instead; whether `lifecycle provision` succeeds again for a registered
+  agent is not verified (rehearsal: C-W3-25).
+- **Health:** the armed posture and the bootstrap ledger-key fingerprint, at most `MAX_POLLS` looks, `POLL_MS` apart.
+  The sweep is serial, so one slow resume delays the estates after it by up to that bound.
+- **Not built:** the live `FlyPort` adapter (it now also needs `startMachine` and a `started` wait), the stop-effects
+  and export-job adapters, a record feed for the reconciler.
+
 ## Owed (not in this slice)
 
 - **Deployer (live):** create the app, its own private network and the encrypted volume, with no public and no Flycast

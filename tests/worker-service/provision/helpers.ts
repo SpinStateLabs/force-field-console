@@ -77,9 +77,13 @@ export class FakeFly implements FlyPort {
     });
   }
   private one(app: string, id: string) { return this.machines.get(app)!.find((m) => m.id === id)!; }
+  /** Fly accepting a write it does not (yet) show. */
+  updateIgnored = false;
+  startIgnored = false;
   updateMachine(app: string, id: string, config: MachineConfig, opts?: { skipLaunch?: boolean }) {
     return this.run("updateMachine", opts ? [app, id, config, opts] : [app, id, config], () => {
       const m = this.one(app, id);
+      if (this.updateIgnored) return;
       m.config = structuredClone(config);
       if (!opts?.skipLaunch) m.state = "started"; // a config write launches the machine
     });
@@ -87,7 +91,10 @@ export class FakeFly implements FlyPort {
   stopMachine(app: string, id: string) {
     return this.run("stopMachine", [app, id], () => { this.one(app, id).state = "stopped"; });
   }
-  waitMachine(app: string, id: string, state: "stopped", timeoutS: number) {
+  startMachine(app: string, id: string) {
+    return this.run("startMachine", [app, id], () => { if (!this.startIgnored) this.one(app, id).state = "started"; });
+  }
+  waitMachine(app: string, id: string, state: "started" | "stopped", timeoutS: number) {
     return this.run("waitMachine", [app, id, state, timeoutS], () => this.one(app, id).state === state);
   }
   /** An inbound request: the proxy starts a stopped machine when a service has autostart on. */

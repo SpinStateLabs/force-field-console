@@ -20,8 +20,10 @@ export interface FlyPort {
   /** `skipLaunch`: write the config without starting a stopped machine. */
   updateMachine(app: string, id: string, config: MachineConfig, opts?: { skipLaunch?: boolean }): Promise<unknown>;
   stopMachine(app: string, id: string): Promise<void>;
+  /** Accepted is not running: the caller waits and reads back. */
+  startMachine(app: string, id: string): Promise<void>;
   /** True once the machine reports the state; false when the time is up. */
-  waitMachine(app: string, id: string, state: "stopped", timeoutS: number): Promise<boolean>;
+  waitMachine(app: string, id: string, state: "started" | "stopped", timeoutS: number): Promise<boolean>;
   exec(app: string, id: string, command: string[], timeoutS: number): Promise<{ exit_code: number; stdout: string; stderr: string }>;
 }
 

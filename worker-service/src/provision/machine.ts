@@ -62,13 +62,13 @@ export function leaseHeld(lease: MachineDeps["lease"]): boolean {
   try { lease.guardAct(); return true; } catch { return false; }
 }
 
-function guard(deps: MachineDeps): void {
+function guard(deps: Pick<MachineDeps, "lease">): void {
   if (!leaseHeld(deps.lease)) throw new LeaseLost("lease not held");
 }
 
 /** The Fly port behind the lease check and the trace. Details name apps, ids and secret NAMES, never a value, a
  *  command argument or an answer. */
-function tracedFly(deps: MachineDeps, jobId: string): FlyPort {
+export function tracedFly(deps: Pick<MachineDeps, "lease" | "db" | "fly" | "nowMs">, jobId: string): FlyPort {
   const call = async <T>(name: string, detail: string, run: () => Promise<T>): Promise<T> => {
     guard(deps);
     const done = traceCall(deps.db, jobId, name, detail, new Date(deps.nowMs()));
@@ -93,6 +93,7 @@ function tracedFly(deps: MachineDeps, jobId: string): FlyPort {
     createMachine: (app, name, c) => call("createMachine", `${app} ${name}`, () => f.createMachine(app, name, c)),
     updateMachine: (app, id, c, o) => call("updateMachine", `${app} ${id}`, () => f.updateMachine(app, id, c, o)),
     stopMachine: (app, id) => call("stopMachine", `${app} ${id}`, () => f.stopMachine(app, id)),
+    startMachine: (app, id) => call("startMachine", `${app} ${id}`, () => f.startMachine(app, id)),
     waitMachine: (app, id, state, t) => call("waitMachine", `${app} ${id} ${state}`, () => f.waitMachine(app, id, state, t)),
     exec: (app, id, cmd, t) => call("exec", `${app} ${id}`, () => f.exec(app, id, cmd, t)),
   };
