@@ -62,7 +62,7 @@ async function rig(over: Partial<FlyPortsDeps> = {}) {
   const sweep = async () => {
     const out = await reconcileOnce({
       enabled: true, db: t.r.db, lease: base.lease, nowS: () => Math.floor(w.ms / 1000), alert: base.alert,
-      recordFor: async () => { await onRecord(); return input; }, serial, portTimeoutMs,
+      recordFor: async (e) => { if (e.estate_id === EST) await onRecord(); return input; }, serial, portTimeoutMs,
       ports: (e) => (boundsMs === "declared" ? flyLifetimePorts(deps)(e) : { ...flyLifetimePorts(deps)(e), boundsMs }),
     });
     return out.estates.find((e) => e.estate_id === EST)!.outcome;
@@ -547,6 +547,51 @@ describe("a start given up on by its bound can land late: the stop stays owed (r
     const restart = r.w.fly.calls.filter((c) => c.m === "updateMachine").at(-1)!;
     expect(restart.args[3]).toEqual({ skipLaunch: true });
     expect(r.machine().state).toBe("stopped");
+  });
+});
+
+describe("lease and write checks around an owed stop", () => {
+  it("a lease lost during the owed stop's retry clears nothing: still owed", async () => {
+    const r = await rig();
+    await r.stop();
+    r.w.armedUp = false;
+    r.w.fly.before = (m) => { if (m === "stopMachine") throw new Error("down"); };
+    r.record("active");
+    await r.sweep();
+    expect(r.life().stop_owed).toBe(true);
+    r.w.fly.before = () => {};
+    r.holdGateway((a) => { if (a === "stopped") r.w.leased = false; }); // after the stop, before its write
+    r.setInput({ type: "none" });
+    r.w.alerts.length = 0;
+    await r.sweep();
+    expect(r.machine().state).toBe("stopped");
+    expect(r.life().stop_owed).toBe(true);
+    expect(r.w.alerts.join()).toContain("stop still owed");
+  });
+
+  it("a lease lost before the row 13 marker: no marker, no start", async () => {
+    const r = await rig();
+    await r.stop();
+    const prior = r.life();
+    r.record("active");
+    r.onRecord(() => { r.w.leased = false; });
+    expect(await r.sweep()).toBe("lease");
+    expect(r.life()).toEqual(prior);
+    expect(r.w.fly.names()).not.toContain("startMachine");
+  });
+
+  it("a row 13 marker that cannot be written: the resume is not started", async () => {
+    const r = await rig();
+    await r.stop();
+    const prior = r.life();
+    r.t.r.db.exec(`CREATE TRIGGER no_marker BEFORE UPDATE ON estate_lifetime WHEN NEW.body LIKE '%"stop_owed":true%'
+      BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+    r.record("active");
+    expect(await r.sweep()).toBe("write_failed");
+    expect(r.w.alerts.join()).toContain("resume not started");
+    expect(r.w.fly.names()).not.toContain("startMachine");
+    expect(r.machine().state).toBe("stopped");
+    expect(r.life()).toEqual(prior);
   });
 });
 
