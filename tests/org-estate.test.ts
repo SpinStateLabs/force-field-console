@@ -145,7 +145,7 @@ describe("count", () => {
   it("is all zeros with the gate met on an empty store", async () => {
     expect(await countEstates(store)).toEqual({
       accounts: 0, legacy_records: 0, legacy_by_status: {}, released_copies: 0, org_records: 0, org_records_invalid: 0,
-      migrated: 0, not_migrated: 0, drift: {}, duplicate_estate_ids: 0, gate_met: true,
+      migrated: 0, not_migrated: 0, drift: {}, duplicate_estate_ids: 0, legacy_keys_audited_twice: 0, gate_met: true,
     });
   });
 
@@ -229,6 +229,18 @@ describe("count: shared estate id", () => {
     expect(await countEstates(store)).toMatchObject({ duplicate_estate_ids: 0, gate_met: true });
     await store.setJSON("org_estates/org-test0003", { ...individual(), ...over });
     expect(await countEstates(store)).toMatchObject({ migrated: 1, duplicate_estate_ids: 1, gate_met: false });
+  });
+});
+
+describe("count: legacy record audited twice", () => {
+  it("is reported and fails the gate, though both records still match", async () => {
+    await seed("u1");
+    await migrateEstates(store, { u1: map("org-a") }, { apply: true });
+    await createOrgEstate({ ...matching(), organisation_id: "org-b", estate_id: "est-other" });
+    await store.setJSON("org_estate_audit/org-b", { from_key: "estates/u1", organisation_id: "org-b" });
+    expect(await countEstates(store)).toMatchObject({
+      migrated: 1, drift: {}, duplicate_estate_ids: 0, legacy_keys_audited_twice: 1, gate_met: false,
+    });
   });
 });
 
@@ -340,6 +352,32 @@ describe("migration", () => {
     const again = recording();
     expect(await migrateEstates(again.kv, mapping, { apply: true })).toMatchObject({ migrated: 0, already_migrated: 2, refused: {} });
     expect(again.writes).toEqual([]);
+  });
+
+  it.each([["a new estate id", {}, "legacy_already_migrated"], ["the same estate id", { estate_id: "est-org-a" }, "duplicate_estate"]])(
+    "refuses to move a migrated legacy record to another organisation, with %s", async (_n, over, code) => {
+      await seed("u1");
+      await migrateEstates(store, { u1: map("org-a") }, { apply: true });
+      const { kv, writes } = recording();
+      const r = await migrateEstates(kv, { u1: map("org-b", over) }, { apply: true });
+      expect(r).toMatchObject({ migrated: 0, refused: { [code]: 1 } });
+      expect(writes).toEqual([]);
+    });
+
+  it("refuses to give a migrated legacy record another estate id in the same organisation", async () => {
+    await seed("u1");
+    await migrateEstates(store, { u1: map("org-a") }, { apply: true });
+    const { kv, writes } = recording();
+    expect((await migrateEstates(kv, { u1: map("org-a", { estate_id: "est-new" }) }, { apply: true })).refused).toEqual({ record_conflict: 1 });
+    expect(writes).toEqual([]);
+  });
+
+  it("migrates nothing while an audit row cannot be read", async () => {
+    await seed("u1");
+    store.setRaw("org_estate_audit/org-z", "{nope");
+    const { kv, writes } = recording();
+    expect(await migrateEstates(kv, { u1: map("org-a") }, { apply: true })).toMatchObject({ migrated: 0, refused: { unreadable_audit_row: 1 } });
+    expect(writes).toEqual([]);
   });
 
   it("refuses an audit row whose organisation record is missing", async () => {

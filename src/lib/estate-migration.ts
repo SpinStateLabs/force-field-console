@@ -48,8 +48,10 @@ export type EstateCounts = {
   drift: Record<string, number>;
   /** Estate ids held by more than one organisation record. */
   duplicate_estate_ids: number;
+  /** Legacy records named by more than one audit row. */
+  legacy_keys_audited_twice: number;
   /**
-   * No drift and no shared estate id, and either zero legacy records or every one of them has a valid organisation
+   * No drift, no shared estate id and no legacy record audited twice, and either zero legacy records or every one of them has a valid organisation
    * record, its audit row and a legacy record that still matches.
    */
   gate_met: boolean;
@@ -98,14 +100,17 @@ export async function countEstates(kv: ReadKV): Promise<EstateCounts> {
   }
   const audited = new Set<string>();
   const drift: Record<string, number> = {};
+  const named = new Map<string, number>(); // audit rows per legacy key, whether or not the row counts
   for (const key of await keys(MIGRATION_AUDIT_PREFIX)) {
     const row = (await read(kv, key)) as MigrationAudit | undefined;
+    if (typeof row?.from_key === "string") named.set(row.from_key, (named.get(row.from_key) ?? 0) + 1);
     if (!row || !valid.has(row.organisation_id) || key !== auditKey(row.organisation_id)) continue;
     const reason = driftOf(await read(kv, row.from_key), valid.get(row.organisation_id)!);
     if (reason === null) audited.add(row.from_key);
     else drift[reason] = (drift[reason] ?? 0) + 1;
   }
   const duplicates = [...estateIds.values()].filter((n) => n > 1).length;
+  const auditedTwice = [...named.values()].filter((n) => n > 1).length;
   const migrated = legacy.filter((k) => audited.has(k)).length;
   return {
     accounts: (await keys("users/")).length,
@@ -118,7 +123,8 @@ export async function countEstates(kv: ReadKV): Promise<EstateCounts> {
     not_migrated: legacy.length - migrated,
     drift,
     duplicate_estate_ids: duplicates,
-    gate_met: migrated === legacy.length && Object.keys(drift).length === 0 && duplicates === 0,
+    legacy_keys_audited_twice: auditedTwice,
+    gate_met: migrated === legacy.length && Object.keys(drift).length === 0 && duplicates === 0 && auditedTwice === 0,
   };
 }
 
@@ -183,6 +189,15 @@ export async function migrateEstates(
     if (stored === undefined) unreadable = true;
     else held.set(stored?.estate_id, [...(held.get(stored?.estate_id) ?? []), b.key.slice(ORG_ESTATES_PREFIX.length)]);
   }
+  // The audit keys that already name each legacy key: one legacy record is migrated to one organisation only. A row that
+  // cannot be read may name any of them, so then nothing is migrated.
+  const namedBy = new Map<unknown, string[]>();
+  let unreadableAudit = false;
+  for (const b of (await kv.list({ prefix: MIGRATION_AUDIT_PREFIX })).blobs) {
+    const row = await read(kv, b.key);
+    if (row === undefined) unreadableAudit = true;
+    else namedBy.set(row?.from_key, [...(namedBy.get(row?.from_key) ?? []), b.key]);
+  }
   for (const key of keys) {
     try {
       const userId = key.slice(LEGACY_ESTATES_PREFIX.length);
@@ -194,6 +209,9 @@ export async function migrateEstates(
       if ((estateUses.get(record.estate_id) ?? 0) > 1 || held.get(record.estate_id)?.some((other) => other !== org)) {
         throw new OrgEstateRefused("duplicate_estate");
       }
+      if (unreadableAudit) throw new OrgEstateRefused("unreadable_audit_row");
+      // A row under this organisation's own audit key is judged below (a different estate id is then a record conflict).
+      if (namedBy.get(key)?.some((k) => k !== auditKey(org))) throw new OrgEstateRefused("legacy_already_migrated");
       const existing = await getOrgEstate(org, kv);
       const audit = (await read(kv, auditKey(org))) as MigrationAudit | null | undefined;
       if (audit !== null && (audit?.from_key !== key || !existing)) throw new OrgEstateRefused("audit_conflict");
