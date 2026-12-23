@@ -9,12 +9,20 @@ import { STATES } from "./types.ts";
 
 export class RecordUnreadable extends Error {}
 
+/** C-W4-18: a record without a profile is never read or written. An unknown value is read (decide refuses every move for
+ *  it but ending an open export window, so the machine can still be stopped). */
+const hasProfile = (e: Partial<EstateRecord>): boolean => typeof e.profile === "string" && e.profile !== "";
+
+function requireProfile(e: EstateRecord): void {
+  if (!hasProfile(e)) throw new RecordUnreadable(`estate ${e.estate_id}: a record without a profile is not written`);
+}
+
 function parse(estateId: string, body: unknown): EstateRecord {
   let r: unknown;
   try { r = JSON.parse(String(body)); } catch { throw new RecordUnreadable(`estate ${estateId}: stored record is not JSON`); }
   const e = r as Partial<EstateRecord> | null;
   if (!e || typeof e !== "object" || e.estate_id !== estateId || typeof e.organisation_id !== "string" ||
-      typeof e.profile !== "string" || !(STATES as readonly string[]).includes(String(e.state))) {
+      !hasProfile(e) || !(STATES as readonly string[]).includes(String(e.state))) {
     throw new RecordUnreadable(`estate ${estateId}: stored record is not a valid lifetime record`);
   }
   return e as EstateRecord;
@@ -31,6 +39,7 @@ export function loadEstate(db: DatabaseSync, estateId: string): EstateRecord | n
 
 /** Insert or replace a record (the estate's creation is C-W4-18; this is also its test seam). One transaction, audited. */
 export function putEstate(db: DatabaseSync, e: EstateRecord, now: Date): void {
+  requireProfile(e);
   inTx(db, () => {
     db.prepare("INSERT OR REPLACE INTO estate_lifetime (estate_id, body, updated_at) VALUES (?, ?, ?)")
       .run(e.estate_id, JSON.stringify(e), now.toISOString());
@@ -42,6 +51,7 @@ export interface TransitionTrace { event: string }
 
 /** Write a decided transition: record + audit row in one transaction. Refuses if the stored record is not `prev`. */
 export function writeTransition(db: DatabaseSync, d: Decision, next: EstateRecord, trace: TransitionTrace, now: Date): void {
+  requireProfile(next);
   inTx(db, () => {
     const cur = db.prepare("SELECT body FROM estate_lifetime WHERE estate_id = ?").get(d.prev.estate_id);
     if (!cur || JSON.stringify(parse(d.prev.estate_id, cur.body)) !== JSON.stringify(d.prev)) {
