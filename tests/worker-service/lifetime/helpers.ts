@@ -8,9 +8,16 @@ export const fixture = JSON.parse(readFileSync(FIXTURE_PATH, "utf8"));
 export function fromFixture(id: string, override: Record<string, unknown> = {}): EstateRecord {
   const raw = { ...fixture.records.find((r: { id: string }) => r.id === id), ...override };
   delete raw.id; delete raw.note;
+  // C4 section 0 correction 5: the fixture's stamps have no accepted record, which would count as unsent.
+  if (raw.notice_stop_sent_at !== null) Object.assign(raw, recordedStopNotice());
   return { record: { sequence: 10, issued_at: 1_800_000_000, status: "active", expires_at: null },
     window_record_sequence: null, pending_stop_reason: null, ...raw } as EstateRecord;
 }
+
+export const recordedStopNotice = () => ({
+  notice_stop_request_id: "req-stored",
+  notice_stop_accepted: { notice_id: "n", request_id: "req-stored", template_id: "[fixture]", recipients: 1, accepted_at: "x" },
+});
 
 export function base(over: Partial<EstateRecord> = {}): EstateRecord {
   return { ...fromFixture("r-individual-running"), ...over };
@@ -35,7 +42,12 @@ export function fakePorts(o: { lease?: boolean; healthy?: boolean; stopFails?: b
     waitHealthy: async () => { calls.push("waitHealthy"); return o.healthy ?? true; },
     addonsDormant: async () => { calls.push("addonsDormant"); },
     setGatewayAnswer: async (a) => { calls.push(`gateway:${a.answer}:${a.reason}`); },
-    requestNotice: async () => { calls.push("notice"); f.notices++; return o.noticeOk ?? true; },
+    requestNotice: async (_n, _e, r) => {
+      calls.push("notice"); f.notices++;
+      return o.noticeOk ?? true
+        ? { notice_id: "n", request_id: r.requestId, template_id: r.templateId ?? "[fixture] stop", recipients: 1, accepted_at: "x" }
+        : null;
+    },
     alert: (m) => { calls.push(`alert`); void m; },
   };
   return f;

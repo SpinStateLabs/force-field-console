@@ -223,6 +223,27 @@ netlify dev
 - Owed (not built): the account plane's signed revocation feed (the outbox is a local stub); organisation and seat from the
   account plane.
 
+## Organisation-keyed estate records (C-W4-18)
+
+`src/lib/org-estate.ts` is the estate record keyed by organisation id (`org_estates/<organisation id>`), with the fields
+of the C4 contract. A record that does not validate, a missing or unknown `profile` included, is refused. The running
+app does not use it yet: legacy `estates/<user id>` records stay the ones in force, and where an organisation id comes
+from is not built (C-W2-11).
+
+- Count: `CONTEXT=production npx vite-node scripts/estate-records.ts count` (read-only, counts only). `gate_met` is
+  false while a migrated record's legacy record is gone or no longer matches it (`drift`), or while two organisation
+  records share an estate id, while two audit rows name the same legacy record, or while any organisation record or
+  audit row cannot be read. It is also false while two organisation records share a host, or a record and its audit row
+  do not pair.
+- Run one `--apply` at a time. Two concurrent runs can write records that conflict; `count` reports them, but recovery
+  is manual, because no tool here removes records.
+- Migrate: `... estate-records.ts migrate --mapping <file.json>` is a dry run; `--apply` writes each organisation record
+  and one audit row, and leaves the legacy record as it is. The mapping gives, per user id, `organisation_id`,
+  `estate_id`, `profile` and `display_name`. A record with no mapping, or one that is not a settled `ready` estate, is
+  refused. A migrated record is a copy taken at that moment: run `migrate` again to see whether the legacy one moved on.
+- The migrated `export.state`, `purchase_key` and `host` values are provisional: they follow the provisioning work that
+  is not merged yet, and the contract leaves `export.state` open.
+
 ## Deploy (Netlify)
 
 - Static frontend publishes from `public/`; functions live in `netlify/functions/`
