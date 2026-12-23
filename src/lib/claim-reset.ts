@@ -42,8 +42,8 @@
 //  - operator and reason: non-empty after trim, no Unicode Cc, Cf, Zl or Zp character (Zl/Zp: U+2028, U+2029), operator at most 100 code points and reason at
 //    most 500 (audit-line size, not policy; coordinator ruling 2026-12-20): else `bad_text`.
 
-import { createHash } from "node:crypto";
 import { claimKey, claimSubjectKey, deleteClaimMarker } from "./claimstate";
+import { readBlob, type Blob } from "./claimaudit";
 import { OutboxRevocationFeed, type RevocationFeed } from "./claim";
 import { LockBusyError, withUserLock } from "./locks";
 import { revokeAllSessions } from "./session";
@@ -90,29 +90,6 @@ const CONTROL = /\p{Cc}|\p{Cf}|\p{Zl}|\p{Zp}/u;
 const OPERATOR_MAX = 100;
 const REASON_MAX = 500;
 const blank = (v: unknown): boolean => typeof v !== "string" || v.trim() === "";
-const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
-
-type Blob = { exists: boolean; obj: Record<string, unknown> | null; hash: string | null; unreadable: boolean; rawSha: string | null };
-
-/** Read one blob as raw bytes (never as json or text: a non-JSON blob must read as unreadable, not throw, and the hash is of the stored bytes). */
-async function readBlob(key: string): Promise<Blob> {
-  const store = await portalStore();
-  const raw = (await store.get(key, { type: "arrayBuffer" })) as ArrayBuffer | null;
-  if (raw === null || raw === undefined) return { exists: false, obj: null, hash: null, unreadable: false, rawSha: null };
-  const bytes = new Uint8Array(raw);
-  // A decoded copy, for parsing only; the hash below is of `bytes`.
-  const text = new TextDecoder("utf-8").decode(bytes);
-  let obj: Record<string, unknown> | null = null;
-  try {
-    const v = JSON.parse(text);
-    if (typeof v === "object" && v !== null && !Array.isArray(v)) obj = v as Record<string, unknown>;
-  } catch {
-    obj = null;
-  }
-  const h = obj?.subject_hash;
-  const hash = typeof h === "string" && HEX64.test(h) ? h : null;
-  return { exists: true, obj, hash, unreadable: hash === null, rawSha: hash === null ? sha256(bytes) : null };
-}
 
 async function readState(accountId: string) {
   const rec = await readBlob(claimSubjectKey(accountId));
