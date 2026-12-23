@@ -1,4 +1,4 @@
-# ff-estate-worker (C-W4-17, slices 1 and 2a: files only)
+# ff-estate-worker (C-W4-17, slices 1, 2a and image eligibility: files only)
 
 The worker that will own the customer-estate records of truth (ADR-0165 D3-D6). This slice is the skeleton only:
 no job intake, no Fly call, no business logic. It has no runtime dependencies: the store uses Node's built-in
@@ -17,6 +17,7 @@ The image must pin the same version. Alternative, to be re-decided before the li
 | `src/clock.ts` | lease clock from `/proc/uptime` (counts kernel suspend: general knowledge, MEDIUM, C-W4-16 (n) checks it); injectable; no wall clock, no cross-machine comparison | D5d "Clocks" |
 | `src/lease.ts` | lease manager over a `Receiver` interface and the backup target's epoch fence: counts min(`WORKER_LEASE_S`, `lease_granted_s`) from the send time; `epochs/<epoch+1>` check before each renewal; `guardAct`, `guardDestructive`; stop and alert on a superseded epoch; start refusal when behind; restore only by an explicit job; re-seed from the backup store | D5d; failures (d)-(f), (h), (i), (l), (m) |
 | `src/main.ts` | process skeleton (the lease manager is not wired into it yet: no receiver to talk to until slice 2b) | - |
+| `src/eligibility/` | image-eligibility gate applied before `provision` and `upgrade`: DSSE release-index verifier (Ed25519, `node:crypto`), trust policy, A8 pin and withdrawn set, K4 floor ceiling, D6 rollback rule, deploy-path stale-policy check; not wired into `main.ts` | ADR-0182 D1, D2, D4, D6; ADR-0184 K4, K3b (g), Amendment 1 (v); ADR-0166 D2, A8 |
 | `fly.toml` | no service block, one volume, the health check under `[checks]` | D4a, D5d "Suspend" |
 
 The store sequence is the audit head: every write appends its audit row in the same transaction, so each backup of a
@@ -65,10 +66,22 @@ Tests: `tests/worker-service/` (run by the repository's `npx vitest run`). `test
 - **Production constants:** `WORKER_LEASE_S`, `WORKER_LEASE_MARGIN_S`, `DESTRUCTIVE_ACK_S` and the real
   `constants_version` are `[placeholder]` by ADR delta; the protocol-constants file path is C-W7-08's. Tests use
   `[fixture]` numbers only.
-- **Image eligibility** (`elig-*` tests of ADR-0182 and ADR-0166; ADR-0184 K4, K3b (g), Amendment 1 (v)): C-W4-19,
-  which the W4 row lets carry them ("C-W4-17 or C-W4-19").
-- **ADR-0182 D2, D4 and D6**, which the W4 row also lays on the worker: not in this slice (no image or deploy logic
-  here); owed with the image eligibility work.
+- **Eligibility (built, default off):** `src/eligibility/` carries every `elig-*` test of ADR-0182 and ADR-0166, the
+  ADR-0184 K4 tests, Amendment 1 (v) and `worker-deploy-stale-policy` (`tests/worker-service/eligibility.test.ts`,
+  titles are the ADR test names). Choices to know: the trust-policy file format (`ff.estate-trust-policy.v1`, keys
+  listed in the order added) is this module's, and the release job must read the same one; the A8 record (pin and
+  withdrawn set) is its own file (`FilePinStore`), apart from the audit log in the store, so the store schema does not
+  change; the effective pin is the higher of that file and the audit log (`elig_pin`, `elig_withdrawn_seen` rows);
+  nothing is pinned from an expired index or without the R6 clock check; `floor` and `floor_version` are integers;
+  refusals not named by an ADR test are `elig-malformed`, `elig-pin-record-unreadable` and `elig-not-open`.
+- **Eligibility (not built):** wiring into `main.ts` and the job path (C-W4-51/52, C-W4-39); the registry reader
+  (c4, not minted, ADR-0182 D8); the Fly API reader for the live image and private addresses; the R6 clock check
+  (open value: until set every image is refused, `elig-clock-unset`); the trust policy and floor record with
+  `floor_ceiling` built into the image (paths `[placeholder]`); the deploy path that calls
+  `checkWorkerDeployPolicy`, the K3 history walk and the `reattest_c0` descent check; the C-W4-40 alert route for
+  `elig-pin-restored`, `elig-seq-fork`, `elig-floor-above-image` and `elig-floor-no-target`. Residuals RR14 (forged
+  entries can satisfy `elig-floor-no-target`) and RR23 (no recovery lowers a pinned floor; the lift is a fresh pin
+  store by reviewed runbook step) stand.
 - **Open question for C-W4-16 check (k):** the item row asks for health "reachable only on the worker's own network",
   while D4a asks that nothing on that network can open the port. The bind here is the private address; which reading
   holds is for that check. The same check must confirm that Fly's `[checks]` probe reaches a port bound only to

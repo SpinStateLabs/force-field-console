@@ -164,6 +164,7 @@ describe("ADR-0182 D1 format", () => {
     expect((await same.gate.decide(prov())).code).toBe("elig-threshold");
     const ok = await opened([index(payload(), [k1, k2])], { policy: pol2 }, [k1, k2]);
     expect((await ok.gate.decide(prov())).code).toBe("elig-pass");
+    expect(ok.gate.pinned().epoch).toBe(1); // the pair's key epoch is the lowest among the signers
   });
 
   it("elig-noncanonical: payload bytes that are not RFC 8785 canonical are refused", async () => {
@@ -245,6 +246,7 @@ describe("ADR-0182 D2 freshness and R6 clock", () => {
   it("elig-clock-unset: with no clock check, a failing clock check, or no skew, every image is refused", async () => {
     const a = await opened([index(payload(), [k1])], { clockCheck: null });
     expect((await a.gate.decide(prov())).code).toBe("elig-clock-unset");
+    expect(a.gate.pinned()).toMatchObject({ floor: null, seq: null }); // nothing is pinned on an unchecked clock
     const b = await opened([index(payload(), [k1])], { clockCheck: () => false });
     expect((await b.gate.decide(prov())).code).toBe("elig-clock-unset");
     const c = await opened([index(payload(), [k1])], { policy: policy([k1], { skew_s: null }) });
@@ -530,7 +532,7 @@ describe("ADR-0182 D6 rollback bound and rule", () => {
     const a = await opened([index(three(), [k1])]);
     a.estates.live.set("e1", "throw");
     expect((await a.gate.decide(upg(d(3)))).code).toBe("elig-pass");
-    const b = await opened([index(three({}, [entry({ digest: d(4), release_seq: 4, state: "held", reads: ["f1", "f2"], writes: ["f2"], rollback_bound: 2 })]), [k1])]);
+    const b = await opened([index(three({ seq: 2 }, [entry({ digest: d(4), release_seq: 4, state: "held", reads: ["f1", "f2"], writes: ["f2"], rollback_bound: 2 })]), [k1])]);
     b.estates.live.set("e1", "throw");
     expect((await b.gate.decide(upg(d(3)))).code).toBe("elig-rollback-live-unknown");
   });
@@ -541,10 +543,10 @@ describe("ADR-0182 D6 rollback bound and rule", () => {
     const { gate, estates } = await opened([index(p, [k1])]);
     estates.live.set("e1", d(3));
     expect(await gate.selectTarget("e1")).toMatchObject({ ok: false, code: "elig-no-safe-target" });
-    const q = await opened([index(three({}, [entry({ digest: d(4), release_seq: 4, state: "held", reads: ["f1", "f2"], writes: ["f2"], rollback_bound: 2 })]), [k1])]);
+    const q = await opened([index(three({ seq: 2 }, [entry({ digest: d(4), release_seq: 4, state: "held", reads: ["f1", "f2"], writes: ["f2"], rollback_bound: 2 })]), [k1])]);
     q.estates.live.set("e1", "throw");
     expect(await q.gate.selectTarget("e1")).toMatchObject({ ok: false, code: "elig-no-safe-target" });
-    const ok = await opened([index(three(), [k1])]);
+    const ok = await opened([index(three({ seq: 3 }), [k1])]);
     ok.estates.live.set("e1", d(2));
     expect(await ok.gate.selectTarget("e1")).toMatchObject({ ok: true, digest: d(3) });
   });
@@ -566,6 +568,13 @@ describe("gate lifecycle", () => {
   it("a decision before open() is refused", async () => {
     const { gate } = gateOn(vol, [k1], { source: new MemSource([index(payload(), [k1])]) });
     expect((await gate.decide(prov())).code).toBe("elig-not-open");
+  });
+  it("an unreadable pin record refuses start and is not treated as lost", async () => {
+    await opened([index(payload(), [k1])]);
+    writeFileSync(vol.pinPath, '{"floor":1,"floor":2}');
+    const { gate } = gateOn(vol, [k1], { source: new MemSource([index(payload(), [k1])]) });
+    expect(await openCode(gate)).toBe("elig-pin-record-unreadable");
+    expect(readFileSync(vol.pinPath, "utf8")).toBe('{"floor":1,"floor":2}');
   });
   it("the clock used is the injected one (NOW is fixed)", () => { expect(NOW.toISOString()).toBe("2026-12-20T12:00:00.000Z"); });
 });
