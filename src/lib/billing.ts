@@ -464,7 +464,9 @@ export async function retryPendingSuspend(
       return { outcome: stored?.status === "ready" ? ("resumed" as const) : ("resume_failed" as const), estate: stored };
     }
     if (fresh.resume_pending && !fresh.suspend_pending) {
-      // the customer stopped paying while a resume was still queued: the resume intent is stale
+      // the customer stopped paying while a resume was still queued: the resume intent is stale. With the record
+      // switch on, a failed decision (storage or trace error) also lands here and clears the queued resume; that fails
+      // closed, and a later tick resumes a suspended estate once the record reads as granting again.
       fresh.resume_pending = null;
       if (fresh.health && /^resume (pending|failed)/.test(fresh.health.note)) fresh.health = null;
       await saveEstate(fresh, now, { owns: ["resume_pending", "health"] as any });

@@ -41,6 +41,8 @@ It is separate from `SIGNUP`, which only decides whether new accounts may be reg
 5. **The operator check below**, run shortly before the switch is turned on, with the number of accounts that would
    lose access understood and accepted.
 6. A dashboard that tells an account why it is refused. Today it shows the free tier.
+7. **The production grant-window and skew limits** in `src/lib/entitlement-store.ts` (`MAX_GRANT_WINDOW_CEILING`,
+   `SKEW_CEILING`). Today they hold the contract's test policy values (7200 and 600) as placeholders.
 
 ## Configuration
 
@@ -64,7 +66,8 @@ malformed leaves every account refused. `<...>` marks a value to be supplied.
 ```
 
 - `tier` is `sandbox`, `operator` or `sovereign`. A record naming a plan that is not listed grants nothing.
-- `max_grant_window` may be at most 7200 and `skew` at most 600. Both bounds are fixed in the code.
+- `max_grant_window` may be at most 7200 and `skew` at most 600. Both bounds are fixed in the code. [placeholder]: these
+  are the shared contract's test policy values; the production limits are not set yet (see item 7 above).
 - The public keys of the test vectors are refused.
 - `"mode": "test"` is refused with a live Stripe key or in the production deploy context: the configuration then counts
   as none and every account is refused.

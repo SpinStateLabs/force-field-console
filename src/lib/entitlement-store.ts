@@ -37,7 +37,12 @@ const CONFIG_FIELDS = [
   "products", "trial_products", "public_keys", "plans", "store_epoch",
 ];
 
-/** The longest a grant may run after it was issued, and the widest clock skew, in seconds. */
+/**
+ * The longest a grant may run after it was issued, and the widest clock skew, in seconds.
+ * [placeholder] These are the shared contract's TEST policy values, not production limits: the production limits are
+ * not set yet. Replace both with the production values before the switch is turned on (docs/entitlement-record.md).
+ * Too high and the Console accepts grants wider than the issuer allows; too low and every configuration is refused.
+ */
 export const MAX_GRANT_WINDOW_CEILING = 7200;
 export const SKEW_CEILING = 600;
 
