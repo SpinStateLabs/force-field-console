@@ -264,17 +264,18 @@ Browser ── static pages (public/, Netlify CDN)
                           Engine estate: single origin, path-prefixed services, guarded by x-field-auth
 ```
 
-The gateway forwards method, body, `content-type`, `accept`, and the caller's `x-field-*` /
-`x-force-*` headers (the agent identity an enforcing estate gateway requires on `/v1/messages`:
-`x-field-agent-id`, `x-field-token`, `x-field-action`, `x-force-preset`); it sets `x-field-auth`
-(the estate's secret) and `x-ff-tenant` (the caller's user id) itself, overriding any caller value,
-and never forwards client cookies, `Authorization` or `x-api-key`. A provisioning estate answers `503 estate_provisioning`, a
-suspended one `403 estate_suspended`, a failed one `503 estate_error`, a queued one
-(`pending_manual`) `503 estate_pending`, an account with no estate record (or a record naming an
-internal `ff-int-*` estate) `403 no_estate_record` — there is no shared route and no fall back to one
-(C-W0-15): a request is routed to the caller's own ready estate or refused. The owner can release a
-suspended estate (`POST /api/estate/release`, see "Dedicated estates" below); the account's keys are then
-refused.
+The gateway forwards only the routes the customer docs promise (`ALLOWED_ROUTES` in
+`src/lib/upstream.ts`; the table is in `docs/estate-quickstart.md`, "Which calls the console forwards"), and only
+to the caller's own ready dedicated estate. Any other path answers `404`, a documented path with another method `405`.
+It forwards method, body, `content-type`, `accept` and four caller headers (`x-field-agent-id`, `x-field-token`,
+`x-field-action`, `x-force-preset`); it sets `x-field-auth` (the estate's secret) and `x-ff-tenant` (the caller's user
+id) itself, overriding any caller value, and never forwards client cookies, `Authorization`, `x-api-key` or any other
+`x-field-*` / `x-force-*` header. It never follows a redirect from the estate (a 3xx becomes `502`). A provisioning
+estate answers `503 estate_provisioning`, a suspended one `403 estate_suspended`, a failed one `503 estate_error`, a
+queued one (`pending_manual`) `503 estate_pending`, an account with no estate record (or a record naming an internal
+`ff-int-*` estate) `403 no_estate_record` — there is no shared route and no fall back to one: a request is
+routed to the caller's own ready estate or refused. The owner can release a suspended estate
+(`POST /api/estate/release`, see "Dedicated estates" below); the account's keys are then refused.
 A paying customer's provisioning that fails `MAX_ATTEMPTS` (6) times logs one `ALERT provision_failed`
 line, `/api/health` shows `provision_failed: true` (counted by the tick for paying users only), and the
 tick retries it automatically up to 3 times, 1 h / 2 h / 4 h after each failure (audit H2). After that only
