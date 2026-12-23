@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import handler from "../netlify/functions/billing.mts";
 import { ModelFly, machinesApiHandler } from './model-fly';
-import { freshStore } from "./helpers";
+import { freshStore, csrfHeaders } from "./helpers";
 import { createUser, getUserById, type User } from "../src/lib/users";
 import { issueSession, sessionCookie } from "../src/lib/session";
 import { signPayload, stripeConfig } from "../src/lib/stripe";
@@ -154,12 +154,12 @@ describe("billing endpoints", () => {
 
   it("answers 501 billing_not_configured everywhere until Stripe is configured", async () => {
     const cookie = await cookieFor(user);
-    const c = await handler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: { cookie }, body: JSON.stringify({ tier: "operator" }) }), ctx);
+    const c = await handler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ tier: "operator" }) }), ctx);
     expect(c.status).toBe(501);
     expect((await c.json()).error.code).toBe("billing_not_configured");
     const w = await handler(new Request("http://portal.test/api/billing/webhook", { method: "POST", body: "{}" }), ctx);
     expect(w.status).toBe(501);
-    const p = await handler(new Request("http://portal.test/api/billing/portal", { method: "POST", headers: { cookie } }), ctx);
+    const p = await handler(new Request("http://portal.test/api/billing/portal", { method: "POST", headers: await csrfHeaders(cookie) }), ctx);
     expect(p.status).toBe(501);
   });
 
@@ -233,7 +233,7 @@ describe("billing endpoints", () => {
     Object.assign(process.env, STRIPE_ENV);
     process.env.URL = "https://force-field-console.netlify.app";
     const cookie = await cookieFor(user);
-    const bad = await handler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: { cookie }, body: JSON.stringify({ tier: "gold" }) }), ctx);
+    const bad = await handler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ tier: "gold" }) }), ctx);
     expect(bad.status).toBe(400);
 
     let seen = "";
@@ -243,7 +243,7 @@ describe("billing endpoints", () => {
       return jsonResponse(200, { id: "cs_1", url: "https://checkout.stripe.com/c/cs_1" });
     }) as any;
     try {
-      const ok = await handler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: { cookie }, body: JSON.stringify({ tier: "operator" }) }), ctx);
+      const ok = await handler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ tier: "operator" }) }), ctx);
       expect(ok.status).toBe(200);
       expect((await ok.json()).url).toBe("https://checkout.stripe.com/c/cs_1");
       const p = new URLSearchParams(seen);
@@ -256,7 +256,7 @@ describe("billing endpoints", () => {
     user.billing = { customer_id: "cus_1", subscription_id: "sub_1", status: "active", price_id: "price_op", tier: "operator", current_period_end: null, updated_at: "t" };
     const { saveUser } = await import("../src/lib/users");
     await saveUser(user);
-    const dup = await handler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: { cookie }, body: JSON.stringify({ tier: "sovereign" }) }), ctx);
+    const dup = await handler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ tier: "sovereign" }) }), ctx);
     expect(dup.status).toBe(409);
     expect((await dup.json()).error.code).toBe("already_subscribed");
   });
@@ -264,7 +264,7 @@ describe("billing endpoints", () => {
   it("portal: 404 without a billing account", async () => {
     Object.assign(process.env, STRIPE_ENV);
     const cookie = await cookieFor(user);
-    const r = await handler(new Request("http://portal.test/api/billing/portal", { method: "POST", headers: { cookie } }), ctx);
+    const r = await handler(new Request("http://portal.test/api/billing/portal", { method: "POST", headers: await csrfHeaders(cookie) }), ctx);
     expect(r.status).toBe(404);
     expect((await r.json()).error.code).toBe("no_billing_account");
   });

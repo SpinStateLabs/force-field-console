@@ -4,7 +4,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import billingHandler from "../netlify/functions/billing.mts";
 import healthHandler from "../netlify/functions/health.mts";
-import { freshStore } from "./helpers";
+import { freshStore, csrfHeaders } from "./helpers";
 import { createUser, getUserById } from "../src/lib/users";
 import { issueSession, sessionCookie } from "../src/lib/session";
 import { sharedPriceIds, signPayload, stripeConfig, tierForPrice } from "../src/lib/stripe";
@@ -113,7 +113,7 @@ describe("a price id shared by both tiers: alerted, billing stays on", () => {
     process.env.STRIPE_PRICE_SOVEREIGN_ACCEPTED = "price_op"; // the operator sale price is also a sovereign price
     const user = await createUser("buy@example.com", "sufficiently-long-pass");
     const cookie = sessionCookie(await issueSession(user.id)).split(";")[0];
-    const res = await billingHandler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: { cookie }, body: JSON.stringify({ tier: "operator" }) }), ctx);
+    const res = await billingHandler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ tier: "operator" }) }), ctx);
     expect(res.status).toBe(501);
     expect((await res.json()).error.code).toBe("billing_not_configured");
     expect(fetchSpy).not.toHaveBeenCalled();
@@ -129,7 +129,7 @@ describe("a price id shared by both tiers: alerted, billing stays on", () => {
     process.env.STRIPE_PRICE_SOVEREIGN_ACCEPTED = "price_op"; // only the operator sale price is shared
     const user = await createUser("buy2@example.com", "sufficiently-long-pass");
     const cookie = sessionCookie(await issueSession(user.id)).split(";")[0];
-    const res = await billingHandler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: { cookie }, body: JSON.stringify({ tier: "sovereign" }) }), ctx);
+    const res = await billingHandler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: await csrfHeaders(cookie), body: JSON.stringify({ tier: "sovereign" }) }), ctx);
     expect(res.status).toBe(200);
     expect((await res.json()).url).toBe("https://checkout.stripe.com/c/cs_1");
     expect(new URLSearchParams(sent).get("line_items[0][price]")).toBe("price_sov");

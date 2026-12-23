@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import workerHandler from "../netlify/functions/estate-worker-background.mts";
 import tickHandler from "../netlify/functions/estate-tick.mts";
-import { freshStore } from "./helpers";
+import { freshStore, csrfHeaders } from "./helpers";
 import { createUser, type User } from "../src/lib/users";
 import { issueSession, sessionCookie } from "../src/lib/session";
 import { SELF_AGENTS, getEstate, queueEstate, saveEstate } from "../src/lib/estates";
@@ -159,10 +159,10 @@ describe("worker and tick functions", () => {
     expect(forged.status).toBe(401);
     const cookie = sessionCookie(await issueSession(user.id)).split(";")[0];
     delete process.env.FLY_API_TOKEN;
-    const off = await workerHandler(new Request("http://portal.test/.netlify/functions/estate-worker-background", { method: "POST", headers: { cookie }, body: "{}" }), ctx);
+    const off = await workerHandler(new Request("http://portal.test/.netlify/functions/estate-worker-background", { method: "POST", headers: await csrfHeaders(cookie), body: "{}" }), ctx);
     expect(off.status).toBe(501);
     process.env.FLY_API_TOKEN = "fo1_test";
-    const ok = await workerHandler(new Request("http://portal.test/.netlify/functions/estate-worker-background", { method: "POST", headers: { cookie }, body: "{}" }), ctx);
+    const ok = await workerHandler(new Request("http://portal.test/.netlify/functions/estate-worker-background", { method: "POST", headers: await csrfHeaders(cookie), body: "{}" }), ctx);
     expect(ok.status).toBe(200);
     expect((await ok.json()).last).toBe("no_estate");
     const internal = await workerHandler(new Request("http://portal.test/.netlify/functions/estate-worker-background", { method: "POST", headers: { "x-ff-internal": internalToken(user.id) }, body: JSON.stringify({ user_id: user.id, action: "renew" }) }), ctx);

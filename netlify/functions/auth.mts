@@ -1,9 +1,14 @@
 // auth.mts — Force-Field Console v0.1.0
-// Registration, login, logout. Session is an HS256 JWT in the ff_session cookie.
+// Registration, login, logout. Session is a server-side record behind the __Host-ff_session cookie (src/lib/session.ts).
+// These two password routes are the ONLY ones that read a password (tests/password-route-guard.test.ts); login is, from
+// C-W2-21a, claim proof only for the legacy window (ADR-0159 I3 (b), I12).
 // Never log emails, passwords, or tokens.
 import type { Context, Config } from "@netlify/functions";
 import { createUser, verifyUser, BadEmail, WeakPassword, EmailTaken } from "../../src/lib/users";
-import { issueSession, sessionCookie, clearSessionCookie } from "../../src/lib/session";
+import { issueSession, sessionCookie, clearSessionCookie, revokeSession, csrfFor, checkSession } from "../../src/lib/session";
+import { getClaim, pendingExpired } from "../../src/lib/claimstate";
+import { processLapsedClaim } from "../../src/lib/claim";
+import { withUserLock, LockBusyError } from "../../src/lib/locks";
 import { effectiveTier } from "../../src/lib/stripe";
 import { takeAttempt } from "../../src/lib/authlimit";
 import { env } from "../../src/lib/store";
@@ -15,6 +20,10 @@ function json(status: number, body: unknown, headers?: Record<string, string>): 
     headers: { "content-type": "application/json", ...(headers ?? {}) },
   });
 }
+
+/** A lock that stayed taken: retryable, nothing was issued. */
+// The retry-after of 2 s is a [placeholder] (open-values row 18).
+const busy = () => json(503, { error: { code: "busy", message: "Busy; try again shortly." } }, { "retry-after": "2" });
 
 function err(status: number, code: string, message: string): Response {
   return json(status, { error: { code, message } });
@@ -28,6 +37,13 @@ export default async (req: Request, context: Context): Promise<Response> => {
   }
 
   if (pathname === "/api/auth/logout") {
+    // Server-side end of the session (the record is deleted), then the cookie is cleared. A live session needs its CSRF
+    // token (a cross-site page must not log a person out); no session at all just clears the cookie.
+    const c = await checkSession(req);
+    if (!c.ok && c.reason === "csrf") return err(403, "csrf", "Missing or wrong CSRF token.");
+    // No live session: 204 and NO Set-Cookie, so a cross-site POST cannot clear a person's cookie.
+    if (!c.ok) return new Response(null, { status: 204 });
+    await revokeSession(c.sid);
     return new Response(null, {
       status: 204,
       headers: { "set-cookie": clearSessionCookie() },
@@ -51,6 +67,9 @@ export default async (req: Request, context: Context): Promise<Response> => {
   if (pathname === "/api/auth/register" || pathname === "/api/auth/login") {
     const kind = pathname === "/api/auth/login" ? "login" : "register";
     const attempt = await takeAttempt(kind, context?.ip || "unknown", email);
+    if (!attempt.allowed && attempt.reason === "prelogin_cap_unset") {
+      return err(503, "sign_in_unavailable", "Sign-in is unavailable.");
+    }
     if (!attempt.allowed) {
       return json(
         429,
@@ -64,7 +83,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
     try {
       const user = await createUser(email, password);
       const token = await issueSession(user.id);
-      return json(201, { email: user.email, tier: user.tier }, { "set-cookie": sessionCookie(token) });
+      return json(201, { email: user.email, tier: user.tier, csrf_token: await csrfFor(token) }, { "set-cookie": sessionCookie(token) });
     } catch (e) {
       if (e instanceof BadEmail) {
         return err(400, "bad_email", "That does not look like a valid email address.");
@@ -80,12 +99,48 @@ export default async (req: Request, context: Context): Promise<Response> => {
   }
 
   if (pathname === "/api/auth/login") {
+    // The password is checked FIRST: a wrong password is always 401 invalid_credentials, whatever the lock or lapse state.
     const user = await verifyUser(email, password);
     if (!user) {
       return err(401, "invalid_credentials", "Email or password is incorrect.");
     }
-    const token = await issueSession(user.id);
-    return json(200, { email: user.email, tier: effectiveTier(user) }, { "set-cookie": sessionCookie(token) });
+    // ADR-0159 I3, F8: an account with a claim (pending, lapsed-unprocessed or done) has no password sign-in left. The
+    // answer is the one a wrong password gets, so it tells nothing; the log keeps the true reason. A LAPSED pending claim
+    // reopens login only after it has been processed under the lock (audit event written, seat freed, marker deleted); if
+    // the audit cannot be written, access stays closed. Only a correct password reaches this (it may answer 503).
+    const m = await getClaim(user.id);
+    if (m) {
+      let reopened = false;
+      const lapsed = pendingExpired(m, new Date());
+      if (lapsed) {
+        try {
+          reopened = (await processLapsedClaim(user.id)) && !(await getClaim(user.id));
+        } catch (e) {
+          if (e instanceof LockBusyError) return busy();
+          throw e;
+        }
+      }
+      if (!reopened) {
+        console.error("login refused", "account_claimed", lapsed ? "lapse_unprocessed" : "claimed");
+        return err(401, "invalid_credentials", "Email or password is incorrect.");
+      }
+    }
+    let token: string | null;
+    try {
+      token = await withUserLock(user.id, async () => {
+        // Re-checked inside the account lock: a claim that started meanwhile ends legacy sign-in (fix round F1).
+        if (await getClaim(user.id)) return null;
+        return issueSession(user.id);
+      });
+    } catch (e) {
+      if (e instanceof LockBusyError) return busy();
+      throw e;
+    }
+    if (!token) {
+      console.error("login refused", "account_claimed", "claimed");
+      return err(401, "invalid_credentials", "Email or password is incorrect.");
+    }
+    return json(200, { email: user.email, tier: effectiveTier(user), csrf_token: await csrfFor(token) }, { "set-cookie": sessionCookie(token) });
   }
 
   return err(404, "not_found", "Unknown auth endpoint.");

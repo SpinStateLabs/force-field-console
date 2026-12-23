@@ -3,7 +3,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import estateHandler from "../netlify/functions/estate.mts";
 import { FLY_LEAK_RE, ModelFly, flyErr } from "./model-fly";
-import { freshStore } from "./helpers";
+import { freshStore, csrfHeaders } from "./helpers";
 import { createUser, saveUser, type User } from "../src/lib/users";
 import { issueSession, sessionCookie } from "../src/lib/session";
 import { FlyError } from "../src/lib/fly";
@@ -271,7 +271,7 @@ describe("no Fly text reaches users", () => {
     globalThis.fetch = (async () => new Response(JSON.stringify({ error: "could not reach https://api.machines.dev/v1/apps/ff-est-0123abcd (Bearer fo1_LEAKME0123456789abcdef rejected)" }), { status: 500 })) as any;
     try {
       const res = await estateHandler(
-        new Request("http://portal.test/api/estate/anthropic-key", { method: "POST", headers: { cookie: sessionCookie(await issueSession(user.id)).split(";")[0] }, body: JSON.stringify({ key: "sk-ant-" + "a".repeat(40) }) }),
+        new Request("http://portal.test/api/estate/anthropic-key", { method: "POST", headers: await csrfHeaders(sessionCookie(await issueSession(user.id)).split(";")[0]), body: JSON.stringify({ key: "sk-ant-" + "a".repeat(40) }) }),
         {} as any,
       );
       const text = await res.text();
