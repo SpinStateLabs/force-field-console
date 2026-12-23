@@ -206,6 +206,14 @@ describe("resume", () => {
     noSecrets(r.text());
   });
 
+  it("a mint that answers no token id sets no secret", async () => {
+    const r = await rig();
+    await r.stop();
+    r.w.fly.execResult = () => ({ exit_code: 0, stdout: `{"ok":true}`, stderr: "" });
+    await failedResume(r);
+    expect(r.w.fly.names()).not.toContain("setSecrets");
+  });
+
   it.each([
     ["mounts another volume", (r: any) => { r.machine().config.mounts[0].volume = "vol_9"; }],
     ["is tagged for another organisation", (r: any) => { r.machine().config.metadata.org = "org-9"; }],
