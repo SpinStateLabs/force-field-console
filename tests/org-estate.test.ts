@@ -40,7 +40,8 @@ describe("organisation estate record: schema", () => {
   });
 
   it.each(["sandbox", "individual", "team", "enterprise"])("accepts profile %s", (profile) => {
-    expect(parseOrgEstate({ ...individual(), profile }).profile).toBe(profile);
+    const base = profile === "sandbox" ? sandbox() : individual(); // a ready Sandbox must carry its expiry
+    expect(parseOrgEstate({ ...base, profile }).profile).toBe(profile);
   });
 
   it("drops fields that are not part of the projection", () => {
@@ -87,6 +88,57 @@ describe("organisation estate record: schema", () => {
     for (const no of ["org-", "org-A", "org-a-", "org-a/b", "org-a\n", " org-a", "acme", `org-${"a".repeat(125)}`, 7, null]) {
       expect(isOrganisationId(no)).toBe(false);
     }
+  });
+});
+
+describe("organisation estate record: fields together", () => {
+  const stopped = () => fixtureRecord("r-individual-stopped-failed-renewal"); // stopped 1_801_000_000, destroy after + 90 d
+  const lost = () => fixtureRecord("r-dispute-lost"); // destroy_after counts from lost_at, not stopped_at
+  const disputed = () => ({ ...stopped(), stop_reason: "dispute", dispute_open: true, destroy_after: null });
+  const cleared = { stopped_at: null, destroy_after: null };
+
+  it.each<[string, () => Record<string, unknown>]>([
+    ["a stopped estate with its reason and clock", stopped],
+    ["an open dispute with no destroy clock", disputed],
+    ["a lost dispute, whose clock does not start at the stop", lost],
+    ["a resuming estate that still has its reason", () => ({ ...stopped(), state: "resuming", ...cleared })],
+    ["a later state that keeps the clock and both notice stamps", () => ({ ...fixtureRecord("r-enterprise-held"), state: "awaiting-protected-act" })],
+    ["a Sandbox not yet ready, with no expiry", () => ({ ...sandbox(), state: "provisioning", ready_at: null, expires_at: null })],
+    ["a tombstone with the record's purchase key", () => ({ ...stopped(), state: "destroyed", tombstone: { purchase_key: "[fixture] pk-0003" } })],
+  ])("accepts %s", (_n, record) => {
+    expect(parseOrgEstate(record())).toEqual(record());
+  });
+
+  it.each<[string, () => Record<string, unknown>, string]>([
+    ["stopped with no reason", () => ({ ...stopped(), stop_reason: null }), "stop_reason"],
+    ["a ready Sandbox with no expiry", () => ({ ...sandbox(), expires_at: null }), "expires_at"],
+    ["a tombstone with no purchase key", () => ({ ...stopped(), state: "destroyed", tombstone: {} }), "tombstone"],
+    ["a tombstone with another purchase key", () => ({ ...stopped(), state: "destroyed", tombstone: { purchase_key: "other" } }), "tombstone"],
+    ["running with a stop time", () => ({ ...individual(), stopped_at: 1_801_000_000 }), "stopped_at"],
+    ["resuming with a stop time", () => ({ ...stopped(), state: "resuming", destroy_after: null }), "stopped_at"],
+    ["running with a destroy time", () => ({ ...individual(), destroy_after: 1_808_776_000 }), "destroy_after"],
+    ["resuming with a destroy time", () => ({ ...stopped(), state: "resuming", stopped_at: null }), "destroy_after"],
+    ["an open dispute with a destroy clock", () => ({ ...disputed(), destroy_after: 1_808_776_000 }), "destroy_after"],
+    ["resuming after a lost dispute with its clock", () => ({ ...lost(), state: "resuming", stopped_at: null }), "destroy_after"],
+    ["a destroy time one second early", () => ({ ...stopped(), destroy_after: 1_808_775_999 }), "destroy_after"],
+    ["a destroy time one second late", () => ({ ...stopped(), destroy_after: 1_808_776_001 }), "destroy_after"],
+    ["a destroy time with no stop time", () => ({ ...stopped(), stopped_at: null }), "destroy_after"],
+    ["a 14-day stamp with no destroy time", () => ({ ...disputed(), notice_t14_sent_at: 1_801_000_000 }), "notice_t14_sent_at"],
+    ["a 1-day stamp with no destroy time", () => ({ ...disputed(), notice_t1_sent_at: 1_801_000_000 }), "notice_t1_sent_at"],
+  ])("refuses %s", (_n, record, code) => {
+    expect(() => parseOrgEstate(record())).toThrow(expect.objectContaining({ code }));
+  });
+
+  it("read, count and migrate all refuse a stored record whose fields contradict each other", async () => {
+    await seed("u1");
+    await migrateEstates(store, { u1: map("org-a") }, { apply: true });
+    const record = await getOrgEstate("org-a");
+    await store.setJSON("org_estates/org-a", { ...record, destroy_after: 1_808_776_000 });
+    await expect(getOrgEstate("org-a")).rejects.toThrow(/destroy_after/);
+    expect(await countEstates(store)).toMatchObject({ migrated: 0, org_records_invalid: 1, gate_met: false });
+    const { kv, writes } = recording();
+    expect((await migrateEstates(kv, { u1: map("org-a") }, { apply: true })).refused).toEqual({ destroy_after: 1 });
+    expect(writes).toEqual([]);
   });
 });
 
