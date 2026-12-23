@@ -104,6 +104,7 @@ describe("provisioning needs a record", () => {
   });
 
   it("a test-mode configuration spends nothing without the opt-in", async () => {
+    process.env.STRIPE_SECRET_KEY = "sk_test_x"; // a test-mode configuration counts only beside a test key
     process.env.ENTITLEMENT_CONFIG = testConfig({ mode: "test" });
     await give({ mode: "test" });
     const e = await queueEstate(user);
@@ -189,6 +190,61 @@ describe("the tick", () => {
     expect((await estate()).status).toBe("ready");
     expect(pull).not.toHaveBeenCalled();
     expect(await trace()).toEqual([]);
+  });
+});
+
+describe("a decision trace that cannot be written", () => {
+  /** An account with a subscription-less record and an estate in the given state. */
+  async function account(email: string, status: "suspended" | "ready", pending = false) {
+    const u = await createUser(email, "sufficiently-long-pass");
+    await acceptRecord(entitlementConfig()!, u.id, record(u.id));
+    const e = await readyEstate(u);
+    e.status = status;
+    if (status === "suspended") e.suspended_from = "ready";
+    if (pending) e.suspend_pending = { reason: "test", since: NOW.toISOString(), attempts: 0, last_error: "", next_retry_at: null, failed: false };
+    await saveEstate(e);
+    return u;
+  }
+  function breakTraceOf(userId: string) {
+    for (const name of ["setJSONIfNew", "setJSONIfMatch"] as const) {
+      const real = (store[name] as any).bind(store);
+      (store as any)[name] = async (key: string, ...rest: unknown[]) => {
+        if (key === TRACE_PREFIX + userId) throw new Error("trace storage down");
+        return real(key, ...rest);
+      };
+    }
+  }
+
+  it("holds that account's estate and leaves the rest of the tick running", async () => {
+    const broken = await account("broken@example.com", "suspended");
+    const fine = await account("fine@example.com", "suspended");
+    const stopping = await account("stopping@example.com", "ready", true);
+    await acceptRecord(entitlementConfig()!, stopping.id, record(stopping.id, { status: "hold" }));
+    breakTraceOf(broken.id);
+    const res = await runTick();
+    expect(res.status).toBe(200);
+    expect((await getEstate(broken.id))!.status).toBe("suspended");
+    expect((await getEstate(fine.id))!.status).toBe("ready");
+    expect((await getEstate(stopping.id))!).toMatchObject({ status: "suspended", suspend_pending: null });
+    expect(await store.get("ops/suspend_failed")).not.toBeNull(); // the tick reached its counters
+  });
+
+  it("does not hold back a stop the record orders", async () => {
+    await give();
+    await running();
+    await give({ status: "hold" });
+    breakTraceOf(user.id);
+    expect((await runTick()).status).toBe(200);
+    expect((await estate()).status).toBe("suspended");
+  });
+
+  it("does not provision", async () => {
+    await give();
+    const e = await queueEstate(user);
+    breakTraceOf(user.id);
+    const { fly, made } = flyMock();
+    expect((await advanceEstate(e, fly)).outcome).toBe("idle");
+    expect(made).toEqual([]);
   });
 });
 

@@ -63,7 +63,7 @@ async function trace(userId: string, d: Decision): Promise<void> {
     const next = { decisions: [...lines, d].slice(-MAX_TRACE) };
     if (read ? await store.setJSONIfMatch(key, next, read.etag) : await store.setJSONIfNew(key, next)) return;
   }
-  throw new Error("the decision trace kept changing; nothing was decided");
+  throw new Error("the decision trace kept changing");
 }
 
 export async function standingOf(userId: string, now: Date = new Date()): Promise<Standing> {
@@ -75,14 +75,24 @@ export async function standingOf(userId: string, now: Date = new Date()): Promis
 /**
  * Only for the switch on: may something be created or started for this account's estate now? A current record that
  * includes an estate, and nothing else. A test-mode configuration spends nothing unless the test-mode opt-in is set.
- * The decision is traced before it is returned; a trace that cannot be written throws.
+ * The decision is traced before it is returned. A read or a trace write that fails answers no, for this account only:
+ * it never throws, so one account cannot abort the scheduled tick.
  */
 export async function mayRunEstate(userId: string, action: string, now: Date = new Date()): Promise<boolean> {
-  const standing = await standingOf(userId, now);
-  const spend = entitlementConfig()?.mode === "live" || env(TEST_MODE_PROVISIONING_VAR) === "true";
-  const allowed = standing.state === "entitled" && standing.estate && spend;
-  await trace(userId, { at: now.toISOString(), action, allowed, state: standing.state, sequence: standing.sequence });
-  return allowed;
+  try {
+    const standing = await standingOf(userId, now);
+    const spend = entitlementConfig()?.mode === "live" || env(TEST_MODE_PROVISIONING_VAR) === "true";
+    const allowed = standing.state === "entitled" && standing.estate && spend;
+    await trace(userId, { at: now.toISOString(), action, allowed, state: standing.state, sequence: standing.sequence });
+    return allowed;
+  } catch (err) {
+    decisionFailed(userId, action, err);
+    return false;
+  }
+}
+
+function decisionFailed(userId: string, action: string, err: unknown): void {
+  console.error("ALERT entitlement_decision_failed", JSON.stringify({ key: "entitlement_decision_failed", user_id: userId, action }), String((err as any)?.message ?? err).slice(0, 200));
 }
 
 /** Why the record orders this account's estate stopped; null when it does not (nothing reliable never stops one). */
@@ -91,6 +101,11 @@ export function stopReason(s: Standing): string | null {
   return s.state === "entitled" && !s.estate ? "no estate in the plan" : null;
 }
 
+/** A stop is the safe direction: a trace that cannot be written is alerted and the stop goes ahead. */
 export async function traceStop(userId: string, standing: Standing, now: Date): Promise<void> {
-  await trace(userId, { at: now.toISOString(), action: "stop", allowed: false, state: standing.state, sequence: standing.sequence });
+  try {
+    await trace(userId, { at: now.toISOString(), action: "stop", allowed: false, state: standing.state, sequence: standing.sequence });
+  } catch (err) {
+    decisionFailed(userId, "stop", err);
+  }
 }

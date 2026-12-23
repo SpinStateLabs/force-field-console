@@ -1,8 +1,11 @@
 // The accepted record of an account: what is taken in, what is refused (and changes nothing), and what it says later.
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { freshStore, type MemStore } from "./helpers";
 import { ACTIVE, STANDBY, WINDOW, record, stubFeed, testConfig, testKey } from "./entitlement-helpers";
-import { acceptRecord, entitlementKey, parseEntitlementConfig, readStanding, recordFeed, refreshRecords, setRecordFeedForTesting } from "../src/lib/entitlement-store";
+import { MAX_GRANT_WINDOW_CEILING, SKEW_CEILING, TEST_VECTOR_KEYS, acceptRecord, entitlementConfig, entitlementKey, parseEntitlementConfig, readStanding, recordFeed, refreshRecords, setRecordFeedForTesting } from "../src/lib/entitlement-store";
 import { setStoreForTesting } from "../src/lib/store";
 import { createUser } from "../src/lib/users";
 
@@ -142,10 +145,50 @@ describe("configuration", () => {
   it.each<[string, string | undefined]>([
     ["unset", undefined], ["not JSON", "{"], ["a placeholder", testConfig({ max_grant_window: "[placeholder]" })],
     ["one key", testConfig({ public_keys: [ACTIVE.hex] })], ["the same key twice", testConfig({ public_keys: [ACTIVE.hex, ACTIVE.hex] })],
-    ["an unknown field", testConfig({ standalone: true })], ["a window above the ceiling", testConfig({ max_grant_window: 9000 })],
+    ["an unknown field", testConfig({ standalone: true })], ["a window above the ceiling", testConfig({ max_grant_window: 7201 })], ["a skew above the ceiling", testConfig({ skew: 601 })],
+    ["a ceiling of its own", testConfig({ ceiling: 100000 })], ["a skew ceiling of its own", testConfig({ skew_ceiling: 100000 })],
     ["a bad plan rule", testConfig({ plans: { "p/q": { tier: "gold", estate: true } } })], ["no epoch", testConfig({ store_epoch: "" })],
   ])("%s gives no configuration", (_n, raw) => {
     expect(parseEntitlementConfig(raw)).toBeNull();
+  });
+
+  it("accepts the time limits at their ceilings", () => {
+    expect(parseEntitlementConfig(testConfig({ max_grant_window: MAX_GRANT_WINDOW_CEILING, skew: SKEW_CEILING }))).not.toBeNull();
+  });
+
+  it("refuses the test vectors' public keys, and lists every one of them", () => {
+    const dir = fileURLToPath(new URL("./vectors/entitlement/", import.meta.url));
+    const published = new Set<string>();
+    for (const f of readdirSync(dir).filter((f) => /^\d/.test(f))) {
+      for (const k of Object.values<string>(JSON.parse(readFileSync(join(dir, f), "utf8")).keys)) published.add(k);
+    }
+    expect([...published].sort()).toEqual([...TEST_VECTOR_KEYS].sort());
+    for (const k of published) {
+      expect(parseEntitlementConfig(testConfig({ public_keys: [ACTIVE.hex, k] }))).toBeNull();
+      expect(parseEntitlementConfig(testConfig({ public_keys: [k, STANDBY.hex] }))).toBeNull();
+    }
+  });
+
+  it.each<[string, string, string | undefined, string | undefined, boolean]>([
+    ["test mode with a live key", "test", "sk_live_x", undefined, false],
+    ["test mode with a restricted live key", "test", "rk_live_x", undefined, false],
+    ["test mode in production", "test", "sk_test_x", "production", false],
+    ["test mode in production without a key", "test", undefined, "production", false],
+    ["test mode with a test key on a preview", "test", "sk_test_x", "deploy-preview", true],
+    ["live mode with a live key in production", "live", "sk_live_x", "production", true],
+  ])("%s", (_n, mode, key, context, usable) => {
+    const before = { key: process.env.STRIPE_SECRET_KEY, context: process.env.CONTEXT, cfg: process.env.ENTITLEMENT_CONFIG };
+    const set = (name: string, v: string | undefined) => (v === undefined ? delete process.env[name] : (process.env[name] = v));
+    try {
+      set("STRIPE_SECRET_KEY", key);
+      set("CONTEXT", context);
+      set("ENTITLEMENT_CONFIG", testConfig({ mode }));
+      expect(entitlementConfig() !== null).toBe(usable);
+    } finally {
+      set("STRIPE_SECRET_KEY", before.key);
+      set("CONTEXT", before.context);
+      set("ENTITLEMENT_CONFIG", before.cfg);
+    }
   });
 
   it("there is no feed unless a test installs one", () => {

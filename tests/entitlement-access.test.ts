@@ -8,7 +8,7 @@ import gateway from "../netlify/functions/gateway.mts";
 import health from "../netlify/functions/health.mts";
 import { csrfHeaders, freshStore, readyEstate } from "./helpers";
 import { ACTIVE, WINDOW, record, testConfig, testKey } from "./entitlement-helpers";
-import { acceptRecord, entitlementConfig } from "../src/lib/entitlement-store";
+import { acceptRecord, entitlementConfig, parseEntitlementConfig } from "../src/lib/entitlement-store";
 import { createUser, getUserById, saveUser, type User } from "../src/lib/users";
 import { issueKey } from "../src/lib/keys";
 import { issueSession } from "../src/lib/session";
@@ -104,6 +104,15 @@ describe("no access without a current record, whatever the billing fields say", 
     await give();
     delete process.env.ENTITLEMENT_CONFIG;
     await refused("unconfigured");
+  });
+
+  it("a test-mode configuration on a live deployment", async () => {
+    await give();
+    process.env.ENTITLEMENT_CONFIG = testConfig({ mode: "test" });
+    expect((await acceptRecord(parseEntitlementConfig(process.env.ENTITLEMENT_CONFIG)!, user.id, record(user.id, { mode: "test" }))).accepted).toBe(true);
+    await refused("unconfigured");
+    const body = await (await health(new Request("http://portal.test/api/health"), ctx)).json();
+    expect(body.entitlement_configured).toBe(false);
   });
 
   it("listing and revoking keys stay open", async () => {

@@ -54,9 +54,7 @@ malformed leaves every account refused. `<...>` marks a value to be supplied.
   "audience": "<this console's audience>",
   "mode": "<test or live>",
   "max_grant_window": "<seconds: integer>",
-  "ceiling": "<seconds: integer, at least max_grant_window>",
   "skew": "<seconds: integer>",
-  "skew_ceiling": "<seconds: integer, at least skew>",
   "products": ["<product>"],
   "trial_products": [],
   "public_keys": ["<64 hex: raw Ed25519 public key>", "<64 hex: standby>"],
@@ -66,6 +64,10 @@ malformed leaves every account refused. `<...>` marks a value to be supplied.
 ```
 
 - `tier` is `sandbox`, `operator` or `sovereign`. A record naming a plan that is not listed grants nothing.
+- `max_grant_window` may be at most 7200 and `skew` at most 600. Both bounds are fixed in the code.
+- The public keys of the test vectors are refused.
+- `"mode": "test"` is refused with a live Stripe key or in the production deploy context: the configuration then counts
+  as none and every account is refused.
 - With `"mode": "test"`, nothing is created on Fly unless `STRIPE_TEST_MODE_PROVISIONING=true`.
 - A record's own limits (`meters`, `seats`, flags) are not applied: the tier's limits are.
 - `store_epoch`: after restoring the blob store from a copy, set a new value. Stored records are then refused until a

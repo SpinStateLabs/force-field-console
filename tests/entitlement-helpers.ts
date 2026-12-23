@@ -18,7 +18,7 @@ export const WINDOW = 3600;
 export function testConfig(over: Record<string, unknown> = {}): string {
   return JSON.stringify({
     pins_version: 1, schema_version: 2, audience: "console", mode: "live",
-    max_grant_window: WINDOW, ceiling: 7200, skew: 60, skew_ceiling: 600,
+    max_grant_window: WINDOW, skew: 60,
     products: ["test-product", "test-addon"], trial_products: ["test-addon"],
     public_keys: [ACTIVE.hex, STANDBY.hex],
     plans: {

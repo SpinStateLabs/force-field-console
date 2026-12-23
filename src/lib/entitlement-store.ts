@@ -10,10 +10,12 @@
 //
 // Configuration (ENTITLEMENT_CONFIG, one JSON value; docs/entitlement-record.md): public keys, audience, mode, time
 // limits and the map from a record's product and plan to a Console tier. Nothing of it has a default: a missing or
-// malformed value means no account has access while the record is enforced.
+// malformed value means no account has access while the record is enforced. The upper bounds of the time limits are
+// constants here, so the configuration cannot widen what it is bounded by.
 import { createHash } from "node:crypto";
 import { ID_RE, MODES, RecordError, SCHEMA_VERSIONS, grantsAccess, parseWire, verifyRecord, type Mode, type Pins, type StoreState, type VerifyArgs } from "./entitlement";
-import { env, portalStore, type KV } from "./store";
+import { deployContext, env, portalStore, type KV } from "./store";
+import { liveKey } from "./stripe";
 import { getUserById, organisationId, type Tier } from "./users";
 
 export const ENTITLEMENT_CONFIG_VAR = "ENTITLEMENT_CONFIG";
@@ -31,8 +33,21 @@ export type EntitlementConfig = {
 };
 
 const CONFIG_FIELDS = [
-  "pins_version", "schema_version", "audience", "mode", "max_grant_window", "ceiling", "skew", "skew_ceiling",
+  "pins_version", "schema_version", "audience", "mode", "max_grant_window", "skew",
   "products", "trial_products", "public_keys", "plans", "store_epoch",
+];
+
+/** The longest a grant may run after it was issued, and the widest clock skew, in seconds. */
+export const MAX_GRANT_WINDOW_CEILING = 7200;
+export const SKEW_CEILING = 600;
+
+/**
+ * The public keys of the test vectors (tests/vectors/entitlement/). Their private halves can be derived by anyone who
+ * has the generator, so a configuration naming one is refused. A test keeps this list equal to the vectors' keys.
+ */
+export const TEST_VECTOR_KEYS: readonly string[] = [
+  "9c83b0ff93c7598d20772427963a85c485588f1778bfeb6383d171222070f3d7",
+  "7b02d51f4b6894e78e0722331c7cd03d89d3710b1a04c59736154d3f7b493bd1",
 ];
 
 export function keyId(publicKeyHex: string): string {
@@ -52,12 +67,13 @@ export function parseEntitlementConfig(raw: string | undefined): EntitlementConf
   if (!c || typeof c !== "object" || Object.keys(c).sort().join() !== [...CONFIG_FIELDS].sort().join()) return null;
   if (c.pins_version !== 1 || !SCHEMA_VERSIONS.includes(c.schema_version) || !MODES.includes(c.mode)) return null;
   if (typeof c.audience !== "string" || !ID_RE.test(c.audience)) return null;
-  if (!(count(c.max_grant_window) && count(c.ceiling) && c.max_grant_window > 0 && c.max_grant_window <= c.ceiling)) return null;
-  if (!(count(c.skew) && count(c.skew_ceiling) && c.skew <= c.skew_ceiling)) return null;
+  if (!(count(c.max_grant_window) && c.max_grant_window > 0 && c.max_grant_window <= MAX_GRANT_WINDOW_CEILING)) return null;
+  if (!(count(c.skew) && c.skew <= SKEW_CEILING)) return null;
   if (!ids(c.products) || c.products.length === 0 || !ids(c.trial_products)) return null;
   // Two keys, the one in use and a standby.
   const keys: unknown = c.public_keys;
   if (!Array.isArray(keys) || keys.length !== 2 || keys[0] === keys[1] || !keys.every((k) => typeof k === "string" && /^[0-9a-f]{64}$/.test(k))) return null;
+  if (keys.some((k) => TEST_VECTOR_KEYS.includes(k as string))) return null;
   if (!c.plans || typeof c.plans !== "object" || Array.isArray(c.plans)) return null;
   const plans: Record<string, PlanRule> = Object.create(null);
   for (const [name, p] of Object.entries<any>(c.plans)) {
@@ -81,8 +97,14 @@ export function parseEntitlementConfig(raw: string | undefined): EntitlementConf
   };
 }
 
+/**
+ * This deployment's configuration. Test-mode records are refused where real money is at work (a live Stripe key, or the
+ * production deploy context): there a test configuration counts as none.
+ */
 export function entitlementConfig(): EntitlementConfig | null {
-  return parseEntitlementConfig(env(ENTITLEMENT_CONFIG_VAR));
+  const cfg = parseEntitlementConfig(env(ENTITLEMENT_CONFIG_VAR));
+  if (cfg?.mode !== "live" && (liveKey(env("STRIPE_SECRET_KEY")) || deployContext() === "production")) return null;
+  return cfg;
 }
 
 export type StoredRecord = StoreState & { wire: string; epoch: string; accepted_at: string };
