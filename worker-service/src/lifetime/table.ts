@@ -4,11 +4,12 @@
 //  - row 11 (dispute won/lost): a record cannot tell won/lost/operator hold apart (C4 OPEN-6); it is operator entry.
 //  - row 12's "Sandbox whose window build failed" arm: no field records a failed build yet (C-W4-28); refused.
 //  - row 8c (export-only + granting record): not in this slice's brief; refused (fails closed) until built.
-//  - rows 7, 14-16 (timers, notices, destroy): C-W4-27 / C-W4-29. Rows 1-6, 12, 17-21: other items.
+//  - rows 14-16 (notices, destroy): C-W4-29. Rows 1-6, 17-21: other items.
+// Row 7 (C-W4-27) is here; its timer input and the paid-state read before it are in ../expiry.ts.
 import type { EstateState, EventKind } from "./types.ts";
 
-export type GuardName = "none" | "no_dispute_and_not_replayed_expiry" | "sequence_above_window" | "export_allowed";
-export type ActionName = "stop" | "dispute" | "resume" | "end_window" | "mark_pending_stop" | "stop_at_ready" | "export_window" | "start_job" | "end_window_idle";
+export type GuardName = "none" | "sandbox_expired" | "no_dispute_and_not_replayed_expiry" | "sequence_above_window" | "export_allowed";
+export type ActionName = "stop" | "expire" | "dispute" | "resume" | "end_window" | "mark_pending_stop" | "stop_at_ready" | "export_window" | "start_job" | "end_window_idle";
 
 export interface Row {
   id: string;
@@ -24,6 +25,7 @@ const NON_DESTROYED_BEFORE_DESTROY: readonly EstateState[] = [
 ];
 
 export const ROWS: readonly Row[] = [
+  { id: "7", from: ["running"], events: ["timer"], guard: "sandbox_expired", action: "expire" },
   { id: "8", from: ["running"], events: ["failed_renewal"], guard: "none", action: "stop" },
   // Row 9 is present but unreachable until C4 OPEN-6: no record status maps to `reversed_payment`.
   { id: "9", from: ["running"], events: ["reversed_payment"], guard: "none", action: "stop" },

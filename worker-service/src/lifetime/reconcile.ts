@@ -4,7 +4,9 @@
 // The record pull and its verification are C-W3-17 / C-W4-51 and are not here: the default port answers {type:"none"},
 // which only re-applies the record already in force (T2) and never fetches or trusts anything new.
 import { classify, decide } from "./decide.ts";
-import { apply, type Ports } from "./apply.ts";
+import { alertedFor, apply, reassertGateway, type Ports } from "./apply.ts";
+import { bounded, boundPorts, PORT_TIMEOUT_MS } from "./bounded.ts";
+import { sweepSerial, type Serial } from "../serial";
 import { estateIds, loadEstate, writeTransition } from "./persist.ts";
 import type { DatabaseSync } from "../db";
 import type { EstateRecord, Input } from "./types.ts";
@@ -23,6 +25,9 @@ export interface ReconcileDeps {
   exportWindowLimit?: number;
   ports(estate: EstateRecord): Omit<Ports, "leaseHeld">;
   alert(message: string): void;
+  /** Shared with the expiry sweeper so the two never run effects at once. Default: the process-wide instance. */
+  serial?: Serial;
+  portTimeoutMs?: number;
 }
 
 export interface Sweep { skipped?: "disabled" | "lease"; estates: { estate_id: string; outcome: string }[] }
@@ -35,8 +40,13 @@ function leaseHeld(l: LeaseGuard): boolean {
 }
 
 export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
+  if (deps.enabled !== true) return { estates: [], skipped: "disabled" };
+  return (deps.serial ?? sweepSerial).run(() => sweepAll(deps));
+}
+
+async function sweepAll(deps: ReconcileDeps): Promise<Sweep> {
   const out: Sweep = { estates: [] };
-  if (deps.enabled !== true) return { ...out, skipped: "disabled" };
+  const timeoutMs = deps.portTimeoutMs ?? PORT_TIMEOUT_MS;
   for (const id of estateIds(deps.db)) {
     const note = (outcome: string) => out.estates.push({ estate_id: id, outcome });
     if (!leaseHeld(deps.lease)) { out.skipped = "lease"; note("lease"); continue; }
@@ -44,7 +54,10 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
     try { estate = loadEstate(deps.db, id); } catch (err) { deps.alert((err as Error).message); note("unreadable"); continue; }
     if (!estate) { note("gone"); continue; }
     let input: Input;
-    try { input = deps.recordFor ? await deps.recordFor(estate) : { type: "none" }; } catch {
+    const loaded = estate;
+    try {
+      input = deps.recordFor ? await bounded("recordFor", timeoutMs, () => deps.recordFor!(loaded)) : { type: "none" };
+    } catch {
       deps.alert(`record port failed for ${id}: no change`); note("no_record"); continue;
     }
     // T2 level-triggered: a pull that returns the record already in force is not "stale", it is a sweep with nothing new.
@@ -55,7 +68,11 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
         input.issued_at === estate.record.issued_at && input.status === estate.record.status) input = { type: "none" };
     const now = deps.nowS();
     const d = decide(estate, input, now, { exportWindowLimit: deps.exportWindowLimit });
-    const ports: Ports = { ...deps.ports(estate), leaseHeld: () => leaseHeld(deps.lease) };
+    const ports = boundPorts({ ...deps.ports(estate), leaseHeld: () => leaseHeld(deps.lease) }, timeoutMs);
+    // Effects are decided from the record as loaded. If it moved while the record port was out, run none of them.
+    let current: EstateRecord | null = null;
+    try { current = loadEstate(deps.db, id); } catch { /* unreadable now: skipped below */ }
+    if (JSON.stringify(current) !== JSON.stringify(estate)) { note("changed"); continue; }
     // Row 12a (export-only job step): commit the start marker BEFORE any machine call, so a crash after this point is
     // found as "started, not done" and converged by row 12b; a crash before it leaves the machine untouched.
     let dd = d;
@@ -66,7 +83,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
       }
       dd = { ...d, prev: d.next };
     }
-    const applied = await apply(dd, ports, now);
+    const applied = await apply(dd, ports, now, alertedFor(deps.db));
     // A failed effect persists nothing (by design, tested): the retry therefore depends on the record port returning the
     // same verified record again, which is higher than the stored watermark and so is decided afresh.
     if (!applied.applied) { note("not_applied"); continue; }
@@ -82,5 +99,20 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
       deps.alert(`write failed for ${id}: ${(err as Error).message}; prior state kept`); note("write_failed");
     }
   }
+  await reassertGateways(deps, timeoutMs);
   return out;
+}
+
+/** After the transitions, from what is now stored: covers every estate the loop above left early. */
+async function reassertGateways(deps: ReconcileDeps, timeoutMs: number): Promise<void> {
+  for (const id of estateIds(deps.db)) {
+    try {
+      const stored = loadEstate(deps.db, id);
+      if (!stored) continue;
+      const ports = boundPorts({ ...deps.ports(stored), leaseHeld: () => leaseHeld(deps.lease) }, timeoutMs);
+      await reassertGateway(stored, ports, alertedFor(deps.db));
+    } catch (err) {
+      deps.alert(`gateway not re-asserted for ${id}: ${(err as Error).message}`);
+    }
+  }
 }
