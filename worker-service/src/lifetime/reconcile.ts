@@ -34,6 +34,23 @@ function leaseHeld(l: LeaseGuard): boolean {
   try { l.guardAct(); return true; } catch { return false; }
 }
 
+/** Retry an owed durable stop. Answers the record with the debt cleared, or unchanged (alerted) when not confirmed. */
+async function confirmStop(deps: ReconcileDeps, owed: EstateRecord): Promise<EstateRecord> {
+  try {
+    const ports = deps.ports(owed);
+    await ports.stopMachine();
+    if (owed.stop_reason) await ports.setGatewayAnswer({ answer: "stopped", reason: owed.stop_reason });
+    if (!leaseHeld(deps.lease)) throw new Error("lease lost");
+    const { stop_owed: _, ...next } = owed;
+    writeTransition(deps.db, { prev: owed, next, effects: [{ kind: "stopMachine" }], alerts: [], row: null }, next,
+      { event: "owed_stop_confirmed" }, new Date(deps.nowS() * 1000));
+    return next;
+  } catch {
+    deps.alert(`stop still owed for ${owed.estate_id}: not confirmed, retried next sweep`);
+    return owed;
+  }
+}
+
 export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
   const out: Sweep = { estates: [] };
   if (deps.enabled !== true) return { ...out, skipped: "disabled" };
@@ -43,6 +60,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
     let estate: EstateRecord | null;
     try { estate = loadEstate(deps.db, id); } catch (err) { deps.alert((err as Error).message); note("unreadable"); continue; }
     if (!estate) { note("gone"); continue; }
+    if (estate.stop_owed) estate = await confirmStop(deps, estate);
     let input: Input;
     try { input = deps.recordFor ? await deps.recordFor(estate) : { type: "none" }; } catch {
       deps.alert(`record port failed for ${id}: no change`); note("no_record"); continue;
@@ -55,6 +73,8 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
         input.issued_at === estate.record.issued_at && input.status === estate.record.status) input = { type: "none" };
     const now = deps.nowS();
     const d = decide(estate, input, now, { exportWindowLimit: deps.exportWindowLimit });
+    // Nothing is started (resume, export window) while a stop is still owed.
+    if (estate.stop_owed && (d.row === "12" || d.row === "13")) { note("stop_owed"); continue; }
     const ports: Ports = { ...deps.ports(estate), leaseHeld: () => leaseHeld(deps.lease) };
     // Row 12a (export-only job step): commit the start marker BEFORE any machine call, so a crash after this point is
     // found as "started, not done" and converged by row 12b; a crash before it leaves the machine untouched.
@@ -65,6 +85,16 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
         deps.alert(`write failed for ${id}: ${(err as Error).message}; window not started`); note("write_failed"); continue;
       }
       dd = { ...d, prev: d.next };
+    }
+    // Row 13: the record reads `stopped` while the machine runs, until the resume is written. Owe the stop BEFORE the
+    // start, so a crash, a lost lease or a failed write is found by the next sweep and the machine stopped again.
+    if (d.row === "13") {
+      if (!leaseHeld(deps.lease)) { note("lease"); continue; }
+      const marked = { ...d.prev, stop_owed: true };
+      try { writeTransition(deps.db, d, marked, { event: "resume_start" }, new Date(now * 1000)); } catch (err) {
+        deps.alert(`write failed for ${id}: ${(err as Error).message}; resume not started`); note("write_failed"); continue;
+      }
+      dd = { ...d, prev: marked };
     }
     const applied = await apply(dd, ports, now);
     // A failed effect persists nothing (by design, tested): the retry therefore depends on the record port returning the

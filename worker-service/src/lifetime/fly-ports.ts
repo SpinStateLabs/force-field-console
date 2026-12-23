@@ -5,11 +5,11 @@
 
 import type { DatabaseSync } from "../db";
 import { leaseHeld, tracedFly } from "../provision/machine.ts";
-import { loadProvisioning, type Provisioning } from "../provision/persist.ts";
+import { loadProvisioning, saveProvisioning, type Provisioning } from "../provision/persist.ts";
 import type { FlyPort, SecretPort, StopEffectsPort } from "../provision/ports.ts";
 import { READBACK, WAIT_S, quiesce } from "../provision/quiesce.ts";
 import {
-  MAX_POLLS, PROVISION_SH, SELF_AGENTS, SELF_OWNER, armedPosture, attestSigner, estateMachineConfig, estateMetadata,
+  MAX_POLLS, RENEW_PY, SELF_AGENTS, armedPosture, attestSigner, estateMachineConfig, estateMetadata,
   estateOrigin, healthJson, lastJsonLine, type FetchLike, type FlyConfig, type MachineConfig,
 } from "../provision/steps.ts";
 import type { Ports } from "./apply.ts";
@@ -99,7 +99,8 @@ export function flyLifetimePorts(deps: FlyPortsDeps): (estate: EstateRecord) => 
         await quiesce(fly, app, id, deps.sleep);
       },
 
-      // `normal` puts back the public services with proxy autostart on. `export-only` removes every service before the
+      // `normal` puts back the public services with proxy autostart OFF, as the Console leaves a resumed estate
+      // (src/lib/estates.ts ensureMachineRunning): no inbound request can wake it if the start is cut off. `export-only` removes every service before the
       // start, so the proxy has no route to the machine: autostart off alone would still admit traffic to a running one.
       startMachine: async ({ mode }) => {
         const t = target();
@@ -108,10 +109,10 @@ export function flyLifetimePorts(deps: FlyPortsDeps): (estate: EstateRecord) => 
         if (mode === "normal") {
           if (!deps.config) throw new Error("no Fly configuration");
           services = estateMachineConfig(deps.config, t.e.volume_id!, "armed", attestSigner(t.e.grantor),
-            { profile: t.e.profile, organisationId: t.e.organisation_id }).services;
+            { profile: t.e.profile, organisationId: t.e.organisation_id }).services!.map((s) => ({ ...s, autostart: false }));
         }
         const written = (c: MachineConfig) => mode === "normal"
-          ? (c.services ?? []).length > 0 && (c.services ?? []).every((s) => s.autostart !== false)
+          ? (c.services ?? []).length > 0 && (c.services ?? []).every((s) => s.autostart === false)
           : (c.services ?? []).length === 0;
         await t.fly.updateMachine(t.app, t.id, { ...m.config, services }, { skipLaunch: m.state !== "started" });
         await readBack(t, (v) => written(v.config), "the services were not written");
@@ -121,19 +122,25 @@ export function flyLifetimePorts(deps: FlyPortsDeps): (estate: EstateRecord) => 
         if (mode === "normal" && !(await booted(t.e))) throw new Error("the estate did not boot in time");
       },
 
-      // The provisioning machine's self-agent steps, then one restart so the processes read the new secrets
-      // (src/lib/renewal.ts renewSelfAgents). Token ids go only into Fly secrets.
+      // src/lib/renewal.ts renewSelfAgents: mint all three, set them together, restart so the processes read them,
+      // then restart the renewal clock. Token ids go only into Fly secrets.
       remintSelfAgentTokens: async () => {
         const t = target();
         const secret = deps.secrets.estateSecret(t.app);
+        const secrets: Record<string, string> = {};
         for (const agent of SELF_AGENTS) {
-          const r = await t.fly.exec(t.app, t.id, ["sh", "-c", PROVISION_SH, secret, agent.id, SELF_OWNER], 25);
+          const r = await t.fly.exec(t.app, t.id, ["python3", "-c", RENEW_PY, secret, agent.id], 25);
           const out = lastJsonLine(r.stdout);
           if (r.exit_code !== 0 || !out?.token_id) throw new Error(`token mint for ${agent.id} failed`);
-          await t.fly.setSecrets(t.app, { [agent.secret]: String(out.token_id) });
+          secrets[agent.secret] = String(out.token_id);
         }
+        await t.fly.setSecrets(t.app, secrets);
         await t.fly.updateMachine(t.app, t.id, (await read(t)).config);
         await waitStarted(t);
+        const l = loadProvisioning(deps.db, estate.estate_id)!;
+        const now = new Date(deps.nowMs());
+        for (const agent of SELF_AGENTS) l.e.self_agents[agent.id] = { provisioned_at: now.toISOString() };
+        saveProvisioning(deps.db, l, now);
       },
 
       // The provisioning machine's wait_armed: armed posture, signed by the key made at bootstrap.

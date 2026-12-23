@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import * as console_ from "../../../src/lib/estates";
 import * as consoleFly from "../../../src/lib/fly";
 import * as consoleWorker from "../../../src/lib/worker";
+import * as consoleRenewal from "../../../src/lib/renewal";
 import * as worker from "../../../worker-service/src/provision/steps.ts";
 import * as quiesce from "../../../worker-service/src/provision/quiesce.ts";
 import { createUser } from "../../../src/lib/users";
@@ -22,6 +23,11 @@ describe("parity with the Console source", () => {
     }
     expect(worker.WORKER_BUDGET_MS).toBe(consoleWorker.WORKER_BUDGET_MS);
     expect(worker.attestSigner("g")).toBe(console_.attestSigner("g"));
+  });
+
+  it("the token renewal script and lifetime", () => {
+    expect(worker.RENEW_PY).toBe(consoleRenewal.RENEW_PY);
+    expect(worker.TOKEN_TTL_S).toBe(consoleRenewal.TOKEN_TTL_S);
   });
 
   it("the durable stop: autostart off, the wait and the read-back", () => {

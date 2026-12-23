@@ -31,7 +31,7 @@ export class FakeFly implements FlyPort {
   before: (m: string, args: any[]) => Promise<void> | void = () => {};
   after: (m: string, args: any[]) => Promise<void> | void = () => {};
   execResult: (cmd: string[]) => { exit_code: number; stdout: string; stderr: string } = (cmd) =>
-    cmd[0] === "python3"
+    cmd[0] === "python3" && cmd.length === 4 // bootstrap; a token mint carries a secret and an agent id
       ? { exit_code: 0, stdout: `${OUTPUT_MARK}\n${JSON.stringify(BOOTSTRAP_OUT)}\n`, stderr: "" }
       : { exit_code: 0, stdout: `${OUTPUT_MARK}\n${JSON.stringify({ token_id: `${TOKEN}-${cmd[4]}` })}\n`, stderr: "" };
 

@@ -60,13 +60,22 @@ async function resume(d: Decision, ports: Ports): Promise<Applied> {
     healthy = await ports.waitHealthy();
     if (healthy) await ports.setGatewayAnswer({ answer: "open", reason: null }); // a throw here fails the resume
   } catch { healthy = false; }
-  if (healthy) return { record: { ...d.next, state: "running", stop_reason: null }, applied: true };
+  if (healthy) {
+    const { stop_owed: _, ...next } = d.next;
+    // Only the marker this failure path sets (below) is lifted; a hold set for any other reason stays.
+    const ours = next.destroy_hold?.reason === "resume failed" && next.destroy_hold.set_by === "worker";
+    return { record: { ...next, destroy_hold: ours ? null : next.destroy_hold, state: "running", stop_reason: null }, applied: true };
+  }
   // T6: back to stopped (same reason, same clock), hold set, alert; never destroyed. The record watermark is not
   // advanced, so the same granting record is re-evaluated next sweep (back-off is a placeholder, C-W4-53 row 13).
-  try { await ports.stopMachine(); } catch { /* alert below covers it */ }
-  await ports.alert(`resume failed for ${d.prev.estate_id}: back to stopped, destroy_hold set`);
+  // A stop that is not confirmed is recorded as owed: reconcile.ts retries it every sweep.
+  let owed = false;
+  try { await ports.stopMachine(); } catch { owed = true; }
+  await ports.alert(owed ? `resume failed for ${d.prev.estate_id}: the stop is NOT confirmed and is owed, destroy_hold set`
+    : `resume failed for ${d.prev.estate_id}: back to stopped, destroy_hold set`);
   // From destroy-eligible or awaiting-protected-act too: the state goes to `stopped` (row 13 failure answer, T6).
-  return { record: { ...d.prev, state: "stopped",
+  const { stop_owed: _, ...prev } = d.prev;
+  return { record: { ...prev, state: "stopped", ...(owed ? { stop_owed: true } : {}),
     destroy_hold: d.prev.destroy_hold ?? { reason: "resume failed", set_by: "worker", until: null } }, applied: true };
 }
 

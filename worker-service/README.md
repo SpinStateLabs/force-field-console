@@ -222,17 +222,27 @@ estate's provisioning row names, after the organisation, volume and machine tags
 Fly calls go through the provisioning machine's lease guard and trace. Not wired into `main.ts`.
 
 - **Stop:** `quiesce` (autostart off, stop, wait, two agreeing reads). The volume is kept.
-- **Start (`normal`):** the public services are written back with autostart on, the machine is started and read back,
-  and registry, ledger and delegation health must answer.
+- **Start (`normal`):** the public services are written back with proxy autostart **off**, as the Console leaves a
+  resumed estate (`ensureMachineRunning`), the machine is started and read back, and registry, ledger and delegation
+  health must answer.
 - **Start (`export-only`):** every service is removed from the config and read back before the start, so the proxy has
   no route to the machine. The gateway answer is not touched. The next sweep stops the machine.
-- **Self-agent tokens:** the three provisioning mints (`PROVISION_SH`), the same secret names, then one restart. The
-  Console's renewal uses a mint-only script instead; whether `lifecycle provision` succeeds again for a registered
-  agent is not verified (rehearsal: C-W3-25).
+- **Self-agent tokens:** as the Console's renewal (`RENEW_PY`): three mints, one secrets write, one restart, then
+  `self_agents.*.provisioned_at` restarts the renewal clock.
 - **Health:** the armed posture and the bootstrap ledger-key fingerprint, at most `MAX_POLLS` looks, `POLL_MS` apart.
-  The sweep is serial, so one slow resume delays the estates after it by up to that bound.
-- **Not built:** the live `FlyPort` adapter (it now also needs `startMachine` and a `started` wait), the stop-effects
-  and export-job adapters, a record feed for the reconciler.
+- **Stop owed:** `stop_owed` on the lifetime record (in its JSON body; no schema change) is written before a resume
+  starts the machine and cleared when the resume succeeds or a durable stop is confirmed. While set, every sweep
+  retries the stop and alerts, and nothing is started (no resume, no export window).
+- A successful resume lifts the `resume failed` destroy hold the worker set; any other hold stays.
+
+Open:
+
+- **Serial sweep:** one slow resume delays the estates after it by up to the health bound (boot and armed waits are
+  separate).
+- **Export job transport (C-W4-28):** the export-only machine has no public route, so the job must use exec, the
+  private network or outbound calls.
+- The live `FlyPort` adapter (it now also needs `startMachine` and a `started` wait), the stop-effects and export-job
+  adapters, and a record feed for the reconciler are not built.
 
 ## Owed (not in this slice)
 
