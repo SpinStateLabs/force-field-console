@@ -76,6 +76,9 @@ export interface EstateRecord {
   export_started_at?: number | null;
   /** Row 12a: set when the job step ended (success or failure). A window with a start but no done marker is a crash. */
   export_done_at?: number | null;
+  /** A durable stop is not confirmed: set before a resume starts the machine, cleared when the resume succeeds or the
+   *  stop is confirmed. While set, every sweep retries the stop and nothing is started. */
+  stop_owed?: boolean;
   /** C4 section 0 correction 5: the accepted record and the request id it answered, written with each stamp. */
   notice_stop_accepted?: NoticeAccepted | null;
   notice_stop_request_id?: string | null;

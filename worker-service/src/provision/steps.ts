@@ -129,6 +129,25 @@ python3 -c "import json,sys; d=json.load(open('/tmp/prov-'+sys.argv[1]+'.json'))
 rm -f "/tmp/prov-$id.json"
 `;
 
+/** src/lib/renewal.ts: a mint-only renewal of one self-agent token. */
+export const TOKEN_TTL_S = 30 * 86400 - 60; // under the roster row's max_ttl_days of 30
+
+/** $1 = shared secret, $2 = self-agent id. Prints one JSON line with the new token id. */
+export const RENEW_PY = `
+import json, sys, urllib.error, urllib.request
+import yaml
+secret, agent = sys.argv[1], sys.argv[2]
+m = yaml.safe_load(open("/data/manifests/%s.yaml" % agent))
+body = {"agent_id": agent, "granted_by": "Founder & CTO, Spin State Labs", "scope": list(m["delegation"]["scope"]), "ttl_seconds": ${TOKEN_TTL_S}}
+req = urllib.request.Request("http://127.0.0.1:8003/tokens", data=json.dumps(body).encode(), headers={"Content-Type": "application/json", "x-field-auth": secret}, method="POST")
+try:
+    with urllib.request.urlopen(req, timeout=20) as r:
+        d = json.load(r)
+except urllib.error.HTTPError as e:
+    print(json.dumps({"error": "HTTP %d: %s" % (e.code, e.read()[:300].decode(errors="replace"))})); sys.exit(1)
+print(json.dumps({"token_id": d["token_id"], "expires_at": d.get("expires_at")}))
+`;
+
 export function lastJsonLine(text: string): any | null {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -145,9 +164,12 @@ export function lastJsonLine(text: string): any | null {
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
+/** One health read's own time limit. */
+export const HEALTH_FETCH_MS = 6000;
+
 export async function healthJson(origin: string, path: string, fetchImpl: FetchLike): Promise<any | null> {
   try {
-    const res = await fetchImpl(origin + path, { method: "GET", signal: AbortSignal.timeout(6000) });
+    const res = await fetchImpl(origin + path, { method: "GET", signal: AbortSignal.timeout(HEALTH_FETCH_MS) });
     if (res.status !== 200) return null;
     return await res.json();
   } catch {
