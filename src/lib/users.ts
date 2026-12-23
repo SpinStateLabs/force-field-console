@@ -71,6 +71,7 @@ export async function createUser(email: string, password: string): Promise<User>
 
   const store = await portalStore();
   const key = emailKey(email);
+  // A fast path only: two registrations can both pass this read. The create-only write below is what decides.
   const existing = await store.get(key, { type: "json" });
   if (existing) throw new EmailTaken("An account with this email already exists.");
 
@@ -83,7 +84,11 @@ export async function createUser(email: string, password: string): Promise<User>
     keys: [],
   };
 
-  await store.setJSON(key, user);
+  if (!(await store.setJSONIfNew(key, user))) {
+    // "false" can also be the answer to a retried write whose first try stored this record: it is ours if the id is.
+    const stored = (await store.get(key, { type: "json" })) as User | null;
+    if (stored?.id !== user.id) throw new EmailTaken("An account with this email already exists.");
+  }
   await store.setJSON("uid/" + user.id, { email_key: key });
   return user;
 }
@@ -100,7 +105,8 @@ export async function getUserById(id: string): Promise<User | null> {
   const pointer = (await store.get("uid/" + id, { type: "json" })) as { email_key: string } | null;
   if (!pointer?.email_key) return null;
   const user = (await store.get(pointer.email_key, { type: "json" })) as User | null;
-  return user ?? null;
+  // A pointer that reaches a record with another id names no account.
+  return user?.id === id ? user : null;
 }
 
 /** Rewrite the user's blob record (keyed by email hash). */

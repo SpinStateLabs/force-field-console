@@ -223,6 +223,21 @@ netlify dev
 - Owed (not built): the account plane's signed revocation feed (the outbox is a local stub); organisation and seat from the
   account plane.
 
+## Account records
+
+A user record lives at `users/<sha256 of the trimmed, lower-cased e-mail>` and is written create-only, so of two
+registrations of one address only one succeeds; the other is answered `409 email_taken`. The pointer `uid/<id>` is
+written after the record, and an id lookup returns a record only when the record's own `id` is the one asked for.
+
+Accepted residual (it fails closed): a record can be left with no pointer (a crash after the create, a failed pointer
+write, or a create that storage did not confirm although it had written). Registering that address then answers
+`409 email_taken` for good, and a password login answers 200 with a cookie, but the session reaches no account. Nobody
+reaches another person's record.
+
+Operator repair: in the `portal` store, read the `users/<hash>` record for the address and, if `uid/<id>` for that
+record's own `id` is missing, write `uid/<id>` with the value `{"email_key":"users/<hash>"}`. Do not point one id at a
+record that carries another: the lookup refuses it.
+
 ## Deploy (Netlify)
 
 - Static frontend publishes from `public/`; functions live in `netlify/functions/`
