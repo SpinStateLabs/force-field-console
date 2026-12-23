@@ -6,7 +6,7 @@ import billingHandler from "../netlify/functions/billing.mts";
 import healthHandler from "../netlify/functions/health.mts";
 import tickHandler from "../netlify/functions/estate-tick.mts";
 import { ModelFly, machinesApiHandler } from './model-fly';
-import { MemStore, freshStore } from "./helpers";
+import { MemStore, freshStore, csrfHeaders } from "./helpers";
 import { setStoreForTesting } from "../src/lib/store";
 import { createUser, getUserById, saveUser, type User } from "../src/lib/users";
 import { issueSession, sessionCookie } from "../src/lib/session";
@@ -229,7 +229,7 @@ describe("LOW c: the idempotency key is stable across retries of the same intent
       return fail ? new Response(JSON.stringify({ error: { message: "down" } }), { status: 500 }) : new Response(JSON.stringify({ id: "cs_1", url: "https://checkout.stripe.com/c/cs_1" }), { status: 200 });
     }) as any;
     const post = async () =>
-      billingHandler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: { cookie: sessionCookie(await issueSession(user.id)).split(";")[0] }, body: JSON.stringify({ tier: "operator" }) }), ctx);
+      billingHandler(new Request("http://portal.test/api/billing/checkout", { method: "POST", headers: await csrfHeaders(sessionCookie(await issueSession(user.id)).split(";")[0]), body: JSON.stringify({ tier: "operator" }) }), ctx);
     try {
       expect((await post()).status).toBe(502);
       fail = false;

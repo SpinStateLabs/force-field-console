@@ -32,7 +32,7 @@ describe("headers on every page", () => {
     const css = readFileSync(new URL("styles.css", publicDir), "utf8");
     expect(css).not.toMatch(/@import|url\(\s*['"]?(https?:)?\/\//);
     const files = [...css.matchAll(/url\('(fonts\/[^']+\.woff2)'\)/g)].map((m) => m[1]);
-    expect(files.length).toBe(6);
+    expect(files.length).toBe(3); // IBM Plex Mono 400/500/600; Space Grotesk retired by C-W1-12 (IBM Plex Sans is not vendored yet)
     for (const f of files) expect(readFileSync(new URL(f, publicDir)).subarray(0, 4).toString("latin1"), f).toBe("wOF2");
   });
 
