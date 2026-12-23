@@ -5,7 +5,7 @@ import {
   type Input, type RecordInForce, type StopReason,
 } from "./types.ts";
 
-const STOPPED_LIKE = ["stopped", "destroy-eligible", "awaiting-protected-act"];
+export const STOPPED_LIKE = ["stopped", "destroy-eligible", "awaiting-protected-act"];
 
 export function gatewayAnswer(e: EstateRecord): string | null {
   // T13 / W4:578: "stopped, reason" while stopped, export-only or resuming (also destroy-eligible, awaiting: still stopped).

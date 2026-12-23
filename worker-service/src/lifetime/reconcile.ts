@@ -3,7 +3,7 @@
 // one transaction. DEFAULT OFF: `enabled` must be exactly true (see lifetimeEnabled); anything else sweeps nothing.
 // The record pull and its verification are C-W3-17 / C-W4-51 and are not here: the default port answers {type:"none"},
 // which only re-applies the record already in force (T2) and never fetches or trusts anything new.
-import { classify, decide } from "./decide.ts";
+import { classify, decide, STOPPED_LIKE } from "./decide.ts";
 import { alertedFor, apply, reassertGateway, type Ports } from "./apply.ts";
 import { bounded, boundPorts, PORT_TIMEOUT_MS } from "./bounded.ts";
 import { sweepSerial, type Serial } from "../serial";
@@ -57,6 +57,34 @@ async function confirmStop(deps: ReconcileDeps, owed: EstateRecord, timeoutMs: n
   }
 }
 
+/** Level-triggered: a stopped-like record whose machine reads as running owes a stop (a start given up on by its port
+ *  bound can land after the resume stopped the machine and wrote `stopped`). Reads only; confirmStop then stops it. An
+ *  unreadable machine is alerted once and read again every sweep; the record is not changed. */
+async function owedIfRunning(deps: ReconcileDeps, e: EstateRecord, timeoutMs: number): Promise<EstateRecord> {
+  const ports = boundPorts({ ...deps.ports(e), leaseHeld: () => leaseHeld(deps.lease) }, timeoutMs);
+  if (!ports.machineRunning) return e;
+  const alerted = alertedFor(deps.db);
+  const unread = `${e.estate_id}:machine_read`;
+  let running: boolean;
+  try { running = await ports.machineRunning(); alerted.delete(unread); } catch (err) {
+    if (!alerted.has(unread)) {
+      alerted.add(unread);
+      deps.alert(`machine not read for stopped ${e.estate_id}: ${(err as Error).message}; read again every sweep`);
+    }
+    return e;
+  }
+  if (running === false || !leaseHeld(deps.lease)) return e;
+  const owed = { ...e, stop_owed: true };
+  deps.alert(`machine found running for stopped ${e.estate_id}: stop owed`);
+  try {
+    writeTransition(deps.db, { prev: e, next: owed, effects: [], alerts: [], row: null }, owed,
+      { event: "machine_found_running" }, new Date(deps.nowS() * 1000));
+  } catch (err) {
+    deps.alert(`write failed for ${e.estate_id}: ${(err as Error).message}; stopping it anyway`);
+  }
+  return owed; // stopped below even if the write failed (fail closed); that sweep then skips the estate as changed
+}
+
 export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
   if (deps.enabled !== true) return { estates: [], skipped: "disabled" };
   return (deps.serial ?? sweepSerial).run(() => sweepAll(deps));
@@ -71,6 +99,7 @@ async function sweepAll(deps: ReconcileDeps): Promise<Sweep> {
     let estate: EstateRecord | null;
     try { estate = loadEstate(deps.db, id); } catch (err) { deps.alert((err as Error).message); note("unreadable"); continue; }
     if (!estate) { note("gone"); continue; }
+    if (!estate.stop_owed && STOPPED_LIKE.includes(estate.state)) estate = await owedIfRunning(deps, estate, timeoutMs);
     if (estate.stop_owed) estate = await confirmStop(deps, estate, timeoutMs);
     let input: Input;
     const loaded = estate;

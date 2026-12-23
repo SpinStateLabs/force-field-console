@@ -151,7 +151,11 @@ export function flyLifetimePorts(deps: FlyPortsDeps): (estate: EstateRecord) => 
           secrets[agent.secret] = String(out.token_id);
         }
         await t.fly.setSecrets(t.app, secrets);
-        await t.fly.updateMachine(t.app, t.id, (await read(t)).config);
+        // The restart that makes the processes read the new tokens. Only a started machine is restarted: a call given
+        // up on by its bound that lands after the resume stopped the machine must not launch it (skipLaunch), and
+        // then waitStarted fails it.
+        const current = await read(t);
+        await t.fly.updateMachine(t.app, t.id, current.config, { skipLaunch: current.state !== "started" });
         await waitStarted(t);
         const l = loadProvisioning(deps.db, estate.estate_id)!;
         const now = new Date(deps.nowMs());
@@ -176,6 +180,8 @@ export function flyLifetimePorts(deps: FlyPortsDeps): (estate: EstateRecord) => 
       requestNotice: async (notice, record, request) => deps.stopEffects(estate).requestNotice(notice, record, request),
       alert: deps.alert,
       boundsMs: FLY_PORT_BOUNDS_MS,
+      // Anything but `stopped` counts as running (fail closed: a stop is idempotent). An unreadable machine throws.
+      machineRunning: async () => (await read(target())).state !== "stopped",
     };
   };
 }

@@ -43,5 +43,6 @@ export function boundPorts(p: Ports, ms: number): Ports {
     addonsDormant: () => bounded("addonsDormant", ms, () => p.addonsDormant()),
     setGatewayAnswer: (a) => bounded("setGatewayAnswer", ms, () => p.setGatewayAnswer(a)),
     requestNotice: (n, estate, r) => bounded("requestNotice", ms, () => p.requestNotice(n, estate, r)),
+    ...(p.machineRunning ? { machineRunning: () => bounded("machineRunning", ms, () => p.machineRunning!()) } : {}),
   };
 }

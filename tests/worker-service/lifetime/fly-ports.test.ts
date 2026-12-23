@@ -331,7 +331,8 @@ describe("nothing without authority", () => {
       r.setInput(i);
       await r.sweep();
     }
-    expect(r.w.fly.calls).toEqual([]);
+    // stopped: only the read of the machine every sweep does for a stopped estate (owedIfRunning), nothing written
+    expect(r.w.fly.names().filter((n) => n !== "listMachines")).toEqual([]);
   });
 
   it.each([
@@ -503,5 +504,93 @@ describe("port bounds, with real timers", () => {
       expect(Number.isSafeInteger(v) && v > PORT_TIMEOUT_MS && v <= MAX_DECLARED_BOUND_MS).toBe(true);
     }
     expect(FLY_PORT_BOUNDS_MS.startMachine).toBeGreaterThan(MAX_POLLS * POLL_MS);
+  });
+});
+
+describe("a start given up on by its bound can land late: the stop stays owed (real timers)", () => {
+  const later = (ms: number) => new Promise<void>((res) => setTimeout(res, ms));
+  const slowResume = async (call: string) => {
+    const r = await rig();
+    await r.stop();
+    r.timeout(20);
+    r.bounds({}); // no declared bounds: every start-side call gets the sweep's 20 ms
+    r.w.fly.before = (m) => (m === call ? later(60) : undefined);
+    r.record("active");
+    expect(await r.sweep()).toBe("row_13");
+    return r;
+  };
+
+  it("a startMachine given up on: the record stays owed, and the machine it starts later is stopped next sweep", async () => {
+    const r = await slowResume("startMachine");
+    expect(r.life()).toMatchObject({ state: "stopped", stop_owed: true, destroy_hold: { reason: "resume failed" } });
+    expect(r.w.alerts.join()).toContain("stop stays owed");
+    await later(120); // the abandoned call lands
+    expect(r.machine().state).toBe("started");
+    r.w.fly.before = () => {};
+    r.setInput({ type: "none" });
+    await r.sweep();
+    expect(r.machine().state).toBe("stopped");
+    expect(r.life().stop_owed).toBeUndefined();
+    expect(r.gateway()).not.toContain("open");
+    verifyAudit(r.t.r.db);
+  });
+
+  it("a token mint given up on: its later restart does not launch the stopped machine", async () => {
+    const r = await slowResume("exec");
+    expect(r.life()).toMatchObject({ state: "stopped", stop_owed: true });
+    expect(r.machine().state).toBe("stopped");
+    await later(400); // three slow execs, then the secrets and the restart of the abandoned call
+    expect(r.w.fly.names()).toContain("setSecrets");
+    const restart = r.w.fly.calls.filter((c) => c.m === "updateMachine").at(-1)!;
+    expect(restart.args[3]).toEqual({ skipLaunch: true });
+    expect(r.machine().state).toBe("stopped");
+  });
+});
+
+describe("a stopped estate whose machine runs owes a stop (level-triggered)", () => {
+  const stoppedClean = async () => {
+    const r = await rig();
+    await r.stop();
+    r.setInput({ type: "none" });
+    expect(r.life().stop_owed).toBeUndefined();
+    return r;
+  };
+
+  it("found running, it is stopped again in the same sweep and the debt cleared", async () => {
+    const r = await stoppedClean();
+    r.machine().state = "started"; // e.g. a start given up on that landed after the record said stopped
+    await r.sweep();
+    expect(r.machine().state).toBe("stopped");
+    expect(r.life()).toMatchObject({ state: "stopped" });
+    expect(r.life().stop_owed).toBeUndefined();
+    expect(r.w.alerts.join()).toContain("machine found running");
+    const events = r.t.r.db.prepare("SELECT body FROM audit_log").all().map((x: any) => JSON.parse(x.body).event);
+    expect(events).toEqual(expect.arrayContaining(["machine_found_running", "owed_stop_confirmed"]));
+    verifyAudit(r.t.r.db);
+  });
+
+  it("found running and the stop fails: owed, retried, and nothing is started", async () => {
+    const r = await stoppedClean();
+    r.machine().state = "started";
+    r.w.fly.before = (m) => { if (m === "stopMachine") throw new Error("down"); };
+    await r.sweep();
+    expect(r.life()).toMatchObject({ state: "stopped", stop_owed: true });
+    r.record("active");
+    expect(await r.sweep()).toBe("stop_owed");
+    r.w.fly.before = () => {};
+    r.setInput({ type: "none" });
+    await r.sweep();
+    expect(r.machine().state).toBe("stopped");
+    expect(r.life().stop_owed).toBeUndefined();
+  });
+
+  it("a machine that cannot be read is alerted once and the record left as it is", async () => {
+    const r = await stoppedClean();
+    const prior = r.life();
+    r.w.fly.machines.set(APP, []);
+    await r.sweep();
+    await r.sweep();
+    expect(r.w.alerts.filter((a) => a.includes("machine not read"))).toHaveLength(1);
+    expect(r.life()).toEqual(prior);
   });
 });

@@ -242,7 +242,14 @@ Fly calls go through the provisioning machine's lease guard and trace. Not wired
 - **Health:** the armed posture and the bootstrap ledger-key fingerprint, at most `MAX_POLLS` looks, `POLL_MS` apart.
 - **Stop owed:** `stop_owed` on the lifetime record (in its JSON body; no schema change) is written before a resume
   starts the machine and cleared when the resume succeeds or a durable stop is confirmed. While set, every sweep
-  retries the stop and alerts, and nothing is started (no resume, no export window).
+  retries the stop and alerts, and nothing is started (no resume, no export window). A resume whose start-side call
+  failed or was given up on by its bound also leaves the stop owed: that call may still land.
+- **Machine found running:** every sweep reads the machine of each stopped-like estate (`machineRunning`); one that is
+  anything but `stopped` owes a stop (`machine_found_running`) and is stopped again in the same sweep. The token
+  restart launches only a machine that is started (`skipLaunch` otherwise), so a late mint cannot start a stopped one.
+- **Port bounds:** `startMachine`, `remintSelfAgentTokens` and `waitHealthy` declare their own bounds
+  (`FLY_PORT_BOUNDS_MS`, from `MAX_POLLS`, `POLL_MS`, `HEALTH_FETCH_MS`, `WAIT_S`, `READBACK`, `MINT_EXEC_S`, plus one
+  ordinary port bound); capped at 1 h each. One resume can hold the sweep lock about 36 minutes at worst.
 - A successful resume lifts the `resume failed` destroy hold the worker set; any other hold stays.
 
 Open:
