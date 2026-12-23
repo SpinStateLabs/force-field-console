@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  STATES, apply, decide, decideEvent, gatewayAnswer, type EstateRecord, type EstateState, type Input,
+  ROWS, STATES, apply, decide, decideEvent, gatewayAnswer, type EstateRecord, type EstateState, type Input,
 } from "../../../worker-service/src/lifetime/index.ts";
 import { NOW, base, fakePorts, fixture, fromFixture, rec, recordedStopNotice } from "./helpers";
 
@@ -263,6 +263,24 @@ describe("vendored C4 fixture cases", () => {
       for (const k of ["stop_reason", "stopped_at", "destroy_after", "dispute_open"]) if (k in x) expect((d.next as never)[k]).toBe(x[k]);
       if (x.notices_cleared) { expect(d.next.notice_t14_sent_at).toBeNull(); expect(d.next.notice_t1_sent_at).toBeNull(); }
       if (x.then) expect((await apply(d, fakePorts(), c.now)).record.state).toBe(x.then);
+    });
+  }
+});
+
+describe("trialing is not a grant (ADR-0161 GR1)", () => {
+  const grantStates = [...new Set(ROWS.filter((r) => r.events.includes("grant")).flatMap((r) => r.from))];
+  it("the table has at least one grant row", () => { expect(grantStates.length).toBeGreaterThan(0); });
+  for (const state of grantStates) {
+    it(`${state} x trialing: no change, no machine start or resume, plus an alert`, async () => {
+      const e = stoppedBase(state);
+      const d = decide(e, rec("trialing"), NOW);
+      expect(d.row).toBeNull();
+      expect({ ...d.next, record: null }).toEqual({ ...e, record: null });
+      expect(d.effects.filter((x) => x.kind !== "requestNotice")).toEqual([]);
+      expect(d.alerts.length).toBeGreaterThan(0);
+      const ports = fakePorts();
+      await apply(d, ports, NOW);
+      expect(ports.calls.filter((c) => c.startsWith("startMachine") || c === "remint")).toEqual([]);
     });
   }
 });
