@@ -1,0 +1,58 @@
+{
+  "canonical_record": "{\"audience\":\"console\",\"expires_at\":1800000700,\"feature_flags\":{\"custom_address\":false},\"issued_at\":1799999700,\"key_id\":\"ff-active-1\",\"meters\":{\"requests_per_min\":60},\"mode\":\"live\",\"organisation_id\":\"org-0001\",\"plan\":\"test-plan\",\"product\":\"test-product\",\"schema_version\":1,\"seats\":5,\"sequence\":11,\"source\":\"stripe\",\"status\":\"active\",\"term\":{\"end\":null,\"start\":1799999000}}",
+  "context": {
+    "audience": "console",
+    "audiences": {
+      "console": {
+        "products": [
+          "test-addon",
+          "test-product"
+        ],
+        "standalone": false,
+        "trial_products": [
+          "test-addon"
+        ]
+      },
+      "cost-optimizer": {
+        "products": [
+          "cost-optimizer"
+        ],
+        "standalone": true,
+        "trial_products": []
+      },
+      "notifyr": {
+        "products": [
+          "test-product"
+        ],
+        "standalone": false,
+        "trial_products": []
+      }
+    },
+    "fresh_pull": true,
+    "max_grant_window": 3600,
+    "mode": "live",
+    "now": 1800000000,
+    "organisation_id": "org-0001",
+    "pins_schema_version": 2,
+    "skew": 60,
+    "store": {
+      "body_sha256": "7752510a4c74f22eee4aaf036e788b3146129968ad893e83f46b95ffe3e286af",
+      "issued_at": 1799999800,
+      "restored": false,
+      "sequence": 10
+    }
+  },
+  "description": "Higher sequence but issue time older than the stored one is refused.",
+  "expect": {
+    "accept": false,
+    "code": "issue_time_older"
+  },
+  "keys": {
+    "ff-active-1": "9c83b0ff93c7598d20772427963a85c485588f1778bfeb6383d171222070f3d7",
+    "ff-standby-1": "7b02d51f4b6894e78e0722331c7cd03d89d3710b1a04c59736154d3f7b493bd1"
+  },
+  "name": "issue_time_older",
+  "schema_version": 1,
+  "vector_version": 5,
+  "wire_text": "{\"record\":{\"audience\":\"console\",\"expires_at\":1800000700,\"feature_flags\":{\"custom_address\":false},\"issued_at\":1799999700,\"key_id\":\"ff-active-1\",\"meters\":{\"requests_per_min\":60},\"mode\":\"live\",\"organisation_id\":\"org-0001\",\"plan\":\"test-plan\",\"product\":\"test-product\",\"schema_version\":1,\"seats\":5,\"sequence\":11,\"source\":\"stripe\",\"status\":\"active\",\"term\":{\"end\":null,\"start\":1799999000}},\"signature\":\"Arjys5NuWPDaSiTHyzBc9dKMjplTiSiGGdlESIwJWHBs7V6m-dfaVy3GN5B47Fgo5fkYSCNm_M4D51jYmsSFAQ\"}"
+}

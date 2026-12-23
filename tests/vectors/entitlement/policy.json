@@ -1,0 +1,34 @@
+{
+  "audiences": {
+    "console": {
+      "products": [
+        "test-addon",
+        "test-product"
+      ],
+      "standalone": false,
+      "trial_products": [
+        "test-addon"
+      ]
+    },
+    "cost-optimizer": {
+      "products": [
+        "cost-optimizer"
+      ],
+      "standalone": true,
+      "trial_products": []
+    },
+    "notifyr": {
+      "products": [
+        "test-product"
+      ],
+      "standalone": false,
+      "trial_products": []
+    }
+  },
+  "ceiling": 7200,
+  "max_grant_window": 3600,
+  "pins_version": 1,
+  "schema_version": 2,
+  "skew": 60,
+  "skew_ceiling": 600
+}
