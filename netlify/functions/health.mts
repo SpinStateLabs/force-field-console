@@ -7,6 +7,7 @@
 import type { Context, Config } from "@netlify/functions";
 import { env, portalStore, storeScope } from "../../src/lib/store";
 import { SIGNUP_VAR, signupOpen } from "../../src/lib/signup";
+import { ENTITLEMENT_VAR, recordEnforced } from "../../src/lib/paid";
 import { checkoutOpen, sharedPriceIds, stripeConfig } from "../../src/lib/stripe";
 import { BILLING_FLAGS_KEY, TEST_MODE_PROVISIONING_VAR } from "../../src/lib/billing";
 import { flyConfig } from "../../src/lib/fly";
@@ -100,6 +101,8 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       store_scope: storeScope(),
       // true only when the registration setting is "open" (src/lib/signup.ts).
       signup_open: signupOpen(env(SIGNUP_VAR)),
+      // true only when the entitlement-record setting is "enforce" (src/lib/paid.ts).
+      entitlement_enforced: recordEnforced(env(ENTITLEMENT_VAR)),
       version: PORTAL_VERSION,
       // The commit this deploy was built from (a hex SHA, or "unknown"); lets a release or rollback be checked from outside.
       commit: deployCommit(env("COMMIT_REF")),
