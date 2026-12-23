@@ -9,9 +9,9 @@
 // accounts may be created, this decides what EXISTING accounts may use. Turning it on cuts off every account that
 // holds no record, so it must never happen as a side effect of opening or closing registration.
 import { entitlementConfig, readStanding, type Standing } from "./entitlement-store";
-import { env } from "./store";
-import { effectiveTier } from "./stripe";
-import { organisationId, type Tier, type User } from "./users";
+import { env, portalStore } from "./store";
+import { TEST_MODE_PROVISIONING_VAR, effectiveTier } from "./stripe";
+import { getUserById, organisationId, type Tier, type User } from "./users";
 
 export const ENTITLEMENT_VAR = "ENTITLEMENT_RECORD";
 
@@ -41,4 +41,56 @@ export async function accessFor(user: User, now: Date = new Date()): Promise<Acc
   if (!enforced()) return { allowed: true, tier: effectiveTier(user), standing: null };
   const standing = await readStanding(entitlementConfig(), organisationId(user), now);
   return { allowed: standing.state === "entitled", tier: standing.tier ?? "sandbox", standing };
+}
+
+// --- may run an estate ---------------------------------------------------------------------------------------------
+
+/** "entitlement_trace/<user id>": the decisions taken for an account's estate, each with the record sequence. */
+export const TRACE_PREFIX = "entitlement_trace/";
+export const MAX_TRACE = 100;
+export type Decision = { at: string; action: string; allowed: boolean; state: Standing["state"]; sequence: number | null };
+
+/** Every decision goes to the log; the stored trace gains a line when the answer for that action changes. */
+async function trace(userId: string, d: Decision): Promise<void> {
+  console.log("entitlement_decision", JSON.stringify({ user_id: userId, ...d }));
+  const store = await portalStore();
+  const key = TRACE_PREFIX + userId;
+  for (let i = 0; i < 8; i++) {
+    const read = await store.getWithEtag(key);
+    const lines = (read?.data?.decisions ?? []) as Decision[];
+    const last = [...lines].reverse().find((l) => l.action === d.action);
+    if (last && last.allowed === d.allowed && last.state === d.state && last.sequence === d.sequence) return;
+    const next = { decisions: [...lines, d].slice(-MAX_TRACE) };
+    if (read ? await store.setJSONIfMatch(key, next, read.etag) : await store.setJSONIfNew(key, next)) return;
+  }
+  throw new Error("the decision trace kept changing; nothing was decided");
+}
+
+export async function standingOf(userId: string, now: Date = new Date()): Promise<Standing> {
+  const user = await getUserById(userId);
+  if (!user) return { state: "none", tier: null, estate: false, sequence: null };
+  return readStanding(entitlementConfig(), organisationId(user), now);
+}
+
+/**
+ * Only for the switch on: may something be created or started for this account's estate now? A current record that
+ * includes an estate, and nothing else. A test-mode configuration spends nothing unless the test-mode opt-in is set.
+ * The decision is traced before it is returned; a trace that cannot be written throws.
+ */
+export async function mayRunEstate(userId: string, action: string, now: Date = new Date()): Promise<boolean> {
+  const standing = await standingOf(userId, now);
+  const spend = entitlementConfig()?.mode === "live" || env(TEST_MODE_PROVISIONING_VAR) === "true";
+  const allowed = standing.state === "entitled" && standing.estate && spend;
+  await trace(userId, { at: now.toISOString(), action, allowed, state: standing.state, sequence: standing.sequence });
+  return allowed;
+}
+
+/** Why the record orders this account's estate stopped; null when it does not (nothing reliable never stops one). */
+export function stopReason(s: Standing): string | null {
+  if (s.state === "dormant" || s.state === "hold" || s.state === "ended") return s.state;
+  return s.state === "entitled" && !s.estate ? "no estate in the plan" : null;
+}
+
+export async function traceStop(userId: string, standing: Standing, now: Date): Promise<void> {
+  await trace(userId, { at: now.toISOString(), action: "stop", allowed: false, state: standing.state, sequence: standing.sequence });
 }
