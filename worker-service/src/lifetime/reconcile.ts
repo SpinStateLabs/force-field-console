@@ -91,15 +91,28 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<Sweep> {
   return (deps.serial ?? sweepSerial).run(() => sweepAll(deps));
 }
 
-/** The wall clock as integer epoch seconds, not below `floor` nor the sweeper's stored high-water mark; else null.
- *  A clock that is unset, in milliseconds, fractional or going backwards stamps nothing and starts no effect. */
+/** meta row: the highest wall time this reconciler has accepted. Its own key, because this clock is not checked against a
+ *  time reference: a wrong time here must not move the sweeper's verified mark. */
+export const RECONCILE_HIGH_WATER_KEY = "reconcile_high_water";
+
+/** The wall clock as integer epoch seconds, not below `floor` nor either stored high-water mark (the sweeper's, or this
+ *  reconciler's own, which it raises here before anything acts on the time); else null.
+ *  A clock that is unset, in milliseconds, fractional or going backwards stamps nothing and starts no effect; nor does
+ *  one whose mark cannot be read or written. Without the lease nothing acts, so the mark is not written. */
 function checkedNow(deps: ReconcileDeps, floor: number): number | null {
-  let now: number;
-  try { now = deps.nowS(); } catch { return null; }
-  if (!Number.isSafeInteger(now) || now < 0 || now > MAX_EPOCH_S || now < floor) return null;
-  const row = deps.db.prepare("SELECT v FROM meta WHERE k = ?").get(HIGH_WATER_KEY);
-  const highWater = row ? Number(row.v) : 0;
-  return Number.isSafeInteger(highWater) && now >= highWater ? now : null;
+  try {
+    const now = deps.nowS();
+    if (!Number.isSafeInteger(now) || now < 0 || now > MAX_EPOCH_S || now < floor) return null;
+    for (const key of [HIGH_WATER_KEY, RECONCILE_HIGH_WATER_KEY]) {
+      const row = deps.db.prepare("SELECT v FROM meta WHERE k = ?").get(key);
+      const highWater = row ? Number(row.v) : 0;
+      if (!Number.isSafeInteger(highWater) || now < highWater) return null;
+    }
+    if (leaseHeld(deps.lease)) {
+      deps.db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").run(RECONCILE_HIGH_WATER_KEY, String(now));
+    }
+    return now;
+  } catch { return null; }
 }
 
 async function sweepAll(deps: ReconcileDeps): Promise<Sweep> {
@@ -107,7 +120,7 @@ async function sweepAll(deps: ReconcileDeps): Promise<Sweep> {
   const timeoutMs = deps.portTimeoutMs ?? PORT_TIMEOUT_MS;
   const start = checkedNow(deps, 0);
   if (start === null) {
-    deps.alert("clock refused: the wall clock is unset, invalid or behind the high-water mark; no estate acted on");
+    deps.alert("clock refused: the wall clock is unset, invalid or behind a high-water mark, or the mark is unusable; no estate acted on");
     out.skipped = "clock";
     await reassertGateways(deps, timeoutMs);
     return out;

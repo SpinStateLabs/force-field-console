@@ -365,9 +365,11 @@ compressed clock) is met only as a rehearsal against fakes here; the live walk i
   not move the store sequence. Within a process the wall clock is checked against the boot clock; a skew refusal
   (`clock_skew`) is not re-baselined and repeats until the two agree again. To recover, correct the host clock; a
   restart is accepted only if the corrected clock agrees with the time reference. The lifetime reconciler has no time
-  reference of its own: it acts only on integer epoch seconds that are not below the sweeper's stored high-water mark
-  nor below an earlier read in the same sweep; otherwise it alerts and acts on nothing (the gateway re-send still runs).
-  A forward jump is not detected there.
+  reference of its own: it acts only on integer epoch seconds that are not below the sweeper's stored high-water mark,
+  its own (`reconcile_high_water`, raised on every time it accepts under the lease, so it works with the sweeper off and
+  across restarts) nor an earlier read in the same sweep; otherwise it alerts and acts on nothing (the gateway re-send
+  still runs). A forward jump is not detected there. Its mark is separate so that an unverified time never moves the
+  sweeper's. The first sweep on a store with neither mark has nothing to compare with.
 - **Alerts.** A stop notice or ready assertion that keeps failing is asked for every sweep and alerted once (again
   after a restart, or for a new stop). An estate made ready before `ready_asserted` was recorded is not asserted again.
 - **Ports.** Each port call, in both loops, is bounded (30 s by default; the export job 1 h; both chosen values). The
@@ -380,7 +382,8 @@ compressed clock) is met only as a rehearsal against fakes here; the live walk i
   - A late machine stop arriving after the machine was started again is not detected.
   - A store restored from a backup would re-send answers from old records. The restore wiring must hold the re-send
     until the fresh record pull (ADR-0170 T2).
-  - A high-water mark stored from a wrong time needs operator correction.
+  - A high-water mark stored from a wrong time needs operator correction. After a forward jump the reconciler refuses
+    every sweep, alerting each time, until the clock passes `reconcile_high_water` or an operator corrects that row.
 
 | Owed | Owner |
 |---|---|
