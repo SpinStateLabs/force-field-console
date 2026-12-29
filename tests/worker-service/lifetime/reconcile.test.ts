@@ -211,3 +211,67 @@ describe("the reconciler's wall clock is checked before any effect (fail closed)
     expect((await reconcileOnce(r.deps)).estates[0]!.outcome).toBe("row_8");
   });
 });
+
+// Sweeper off (the default): nothing but the reconciler itself can record how far its clock had got.
+describe("a clock behind an earlier reconciler sweep is refused with the sweeper off", () => {
+  const BACK = NOW - 10 * 86_400;
+  const effects = (calls: string[]) => calls.filter((c) => c === "stopMachine" || c === "addonsDormant" || c === "notice");
+  const mark = (k: string) => db.prepare("SELECT v FROM meta WHERE k = ?").get(k)?.v;
+  const behind = async () => {
+    const r = rig({ input: rec("unpaid"), nowS: () => BACK });
+    const s = await reconcileOnce(r.deps);
+    expect(s.skipped).toBe("clock");
+    expect(effects(r.ports.calls)).toEqual([]);
+    expect(stored()).toMatchObject({ state: "running", stopped_at: null, destroy_after: null });
+    expect(audit()).toEqual([]);
+    expect(r.alerts.join()).toMatch(/clock refused/);
+  };
+
+  it("two sweeps, the second 10 days behind: no stop, no early dates, alerted; a good clock then stops on time", async () => {
+    put();
+    expect((await reconcileOnce(rig().deps)).skipped).toBeUndefined(); // nothing to do, but the clock was accepted
+    await behind();
+    await reconcileOnce(rig({ input: rec("unpaid") }).deps);
+    expect(stored()).toMatchObject({ state: "stopped", stopped_at: NOW, destroy_after: NOW + 7_776_000 });
+  });
+
+  it("the same across a restart", async () => {
+    put();
+    await reconcileOnce(rig().deps);
+    db.close();
+    db = openStore(join(t.dir, "w.sqlite"));
+    await behind();
+  });
+
+  it("a time first reached part-way through a sweep counts too", async () => {
+    put();
+    const reads = [BACK - 60, NOW]; // sweep start, then the estate
+    await reconcileOnce(rig({ nowS: () => reads.shift() ?? NOW }).deps);
+    await behind();
+  });
+
+  it("the reconciler's unverified time never moves the sweeper's own mark", async () => {
+    put();
+    await reconcileOnce(rig().deps);
+    expect(mark("sweep_high_water")).toBeUndefined();
+    expect(mark("reconcile_high_water")).toBe(String(NOW));
+  });
+
+  it("without the lease the mark is not written", async () => {
+    put();
+    await reconcileOnce(rig({ leaseHeld: false }).deps);
+    expect(mark("reconcile_high_water")).toBeUndefined();
+  });
+
+  it("a mark that cannot be written or read refuses the sweep", async () => {
+    put();
+    db.exec("CREATE TRIGGER boom BEFORE INSERT ON meta BEGIN SELECT RAISE(ABORT, 'boom'); END");
+    const r = rig({ input: rec("unpaid") });
+    expect((await reconcileOnce(r.deps)).skipped).toBe("clock");
+    expect(effects(r.ports.calls)).toEqual([]);
+    db.exec("DROP TRIGGER boom");
+    db.prepare("INSERT INTO meta (k, v) VALUES ('reconcile_high_water', 'x')").run();
+    expect((await reconcileOnce(rig({ input: rec("unpaid") }).deps)).skipped).toBe("clock");
+    expect(stored().state).toBe("running");
+  });
+});
