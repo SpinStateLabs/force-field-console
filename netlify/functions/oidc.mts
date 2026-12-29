@@ -56,8 +56,8 @@ export default async (req: Request, context: Context): Promise<Response> => {
   }
 };
 
-/** What the person is told: the neutral code for a subject locked out by the first claimant (the true reason is logged). */
-const outward = (code: string) => (code === "claim_subject_locked" ? "key_unknown" : code);
+/** What the person is told: the neutral code for a subject locked out by the first claimant, or for damaged claim state (the true reason is logged). */
+const outward = (code: string) => (code === "claim_subject_locked" || code === "claim_state_unreadable" ? "key_unknown" : code);
 
 async function afterSignIn(req: Request, r: { issuer: string; subject: string; prelogin: { claim?: { user_id: string; key_hash: string; session_hash: string } } }, clearPre: string): Promise<Response> {
   const claim = r.prelogin.claim;

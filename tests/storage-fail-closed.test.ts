@@ -125,6 +125,14 @@ describe("callers refuse when storage does not confirm", () => {
     await expect(takeAttempt("login", "203.0.113.7", "a@example.com")).rejects.toBeInstanceOf(StorageWriteError);
   });
 
+  it("registration writes no record and no pointer", async () => {
+    blobs.failConditional = 500;
+    await expect(createUser("a@example.com", "sufficiently-long-pass")).rejects.toBeInstanceOf(StorageWriteError);
+    const store = await portalStore();
+    expect((await store.list({ prefix: "users/" })).blobs).toEqual([]);
+    expect((await store.list({ prefix: "uid/" })).blobs).toEqual([]);
+  });
+
   it("sign-in does not proceed", async () => {
     await createUser("a@example.com", "sufficiently-long-pass");
     blobs.failConditional = 403;

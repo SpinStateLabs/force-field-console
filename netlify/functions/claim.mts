@@ -14,7 +14,8 @@ function json(status: number, body: unknown, headers?: Record<string, string>): 
 }
 const refuse = (status: number, code: string) => {
   console.error("claim refused", code); // the code only: no key, hash, address or subject
-  return json(status, { error: { code, message: "Claim refused: " + code } });
+  const shown = code === "claim_state_unreadable" ? "key_unknown" : code; // damaged state is not told to the caller
+  return json(status, { error: { code: shown, message: "Claim refused: " + shown } });
 };
 
 export default async (req: Request, context: Context): Promise<Response> => {
