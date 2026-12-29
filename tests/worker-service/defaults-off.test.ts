@@ -127,6 +127,60 @@ describe("(a) start() with only the required env", () => {
   });
 });
 
+// The production settings held in this repository: the worker's fly.toml [env] block, and the Netlify site's
+// netlify.toml and functions. Secrets and values set outside the repository are not visible here.
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+function flyEnv(): Record<string, string> {
+  const toml = readFileSync(join(ROOT, "worker-service/fly.toml"), "utf8");
+  const block = toml.split(/^\[env\]\s*$/m)[1]?.split(/^\[/m)[0] ?? "";
+  const env: Record<string, string> = {};
+  for (const line of block.split("\n")) {
+    const m = /^\s*([A-Z0-9_]+)\s*=\s*"([^"]*)"\s*$/.exec(line);
+    if (m) env[m[1]!] = m[2]!;
+  }
+  return env;
+}
+
+describe("(a2) the production settings in this repository keep everything off", () => {
+  it("fly.toml [env] sets no switch, and every gate is off for it", () => {
+    const env = flyEnv();
+    expect(Object.keys(env).length).toBeGreaterThan(0); // the block was found and parsed
+    for (const [name, gate] of Object.entries(SWITCHES)) {
+      expect(env[name], name).toBeUndefined();
+      expect(gate(env), name).toBe(false);
+    }
+    expect(Object.values(env)).not.toContain("on");
+  });
+
+  it("start() with exactly the fly.toml [env] values plus the two keys does what it does with the minimum", async () => {
+    // Only the store path and the health address are moved to a temp file and loopback; every other value is fly.toml's.
+    const env = { ...flyEnv(), ...required() };
+    seeded(env.WORKER_STORE_PATH);
+    const before = dump(env.WORKER_STORE_PATH);
+    const out = await startAndWait(env);
+    expect(seen.calls).toEqual(ALLOWED_AT_START);
+    expect(out.fetches).toBe(0);
+    const { audit_log: a0, ...rest0 } = before;
+    const { audit_log: a1, ...rest1 } = dump(env.WORKER_STORE_PATH);
+    expect(rest1).toEqual(rest0);
+    expect((a1 as { kind: string }[]).slice(a0!.length).map((r) => r.kind)).toEqual(["start"]);
+  });
+
+  it("no Netlify function or netlify.toml reaches the worker line's Console modules or its switches", () => {
+    const fresh = ["org-estate", "job-signer", "estate-migration", "estate-records-cli"];
+    const dir = join(ROOT, "netlify/functions");
+    const texts = [readFileSync(join(ROOT, "netlify.toml"), "utf8"),
+      ...readdirSync(dir, { recursive: true }).map(String).filter((f) => /\.(m?[jt]s)$/.test(f))
+        .map((f) => readFileSync(join(dir, f), "utf8"))];
+    expect(texts.length).toBeGreaterThan(1);
+    for (const t of texts) {
+      for (const m of fresh) expect(t, m).not.toMatch(new RegExp(`lib/${m}`));
+      for (const s of Object.keys(SWITCHES)) expect(t, s).not.toContain(s);
+      expect(t).not.toContain("worker-service/");
+    }
+  });
+});
+
 describe("(b) each switch: off for every value but the exact \"on\", and its entry point then does nothing", () => {
   it.each(Object.keys(SWITCHES))("%s gate", (name) => {
     const gate = SWITCHES[name as keyof typeof SWITCHES];
