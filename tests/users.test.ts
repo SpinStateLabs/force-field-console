@@ -327,6 +327,18 @@ describe("users", () => {
       expect(canonicalEmail(asGiven).length).toBe(264);
       expect(isAcceptableEmail(asGiven)).toBe(false);
     });
+
+    it("applies the 254 bound to the address as typed, even when NFC brings it back within 254", async () => {
+      // A decomposed "e" + U+0301 is two code units as typed and one in the stored (NFC) form.
+      const tail = "@" + "b".repeat(254 - 10 - 1 - ".example".length) + ".example";
+      const asGiven = "e\u0301".repeat(10) + tail;
+      expect(asGiven.length).toBe(264);
+      expect(canonicalEmail(asGiven).length).toBe(254);
+      expect(isAcceptableEmail(asGiven)).toBe(false);
+      await expect(createUser(asGiven, GOOD_PASSWORD)).rejects.toBeInstanceOf(BadEmail);
+      // The same address typed precomposed fits.
+      expect(isAcceptableEmail(asGiven.normalize("NFC"))).toBe(true);
+    });
   });
 });
 

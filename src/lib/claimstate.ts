@@ -7,6 +7,7 @@
 
 import { createHash } from "node:crypto";
 import { env, portalStore } from "./store";
+import { isUnreadable, noteUnreadable, readBlob, type RevocationFeed, type UnreadableBlob, type UnreadableKey } from "./claimaudit";
 
 /** The ONE form of a subject outside a session: sha256(issuer + "\n" + subject). Seat rows, markers and every event use it. */
 export const subjectHash = (issuer: string, subject: string): string => createHash("sha256").update(issuer + "\n" + subject).digest("hex");
@@ -42,8 +43,30 @@ export function claimPendingTtlS(): number | null {
   return n >= CLAIM_TTL_MIN_S && n <= CLAIM_TTL_MAX_S ? n : null;
 }
 
-export async function getClaim(userId: string): Promise<ClaimMarker | null> {
-  return ((await (await portalStore()).get(claimKey(userId), { type: "json" })) as ClaimMarker | null) ?? null;
+/** The ONE reader of `claims/<uid>` and `claim_subject/<uid>`: null when absent, `UnreadableBlob` when damaged. Never emits. */
+async function readClaimBlob<T>(key: string, kind: UnreadableKey): Promise<T | UnreadableBlob | null> {
+  const b = await readBlob(key);
+  if (!b.exists) return null;
+  return b.unreadable ? { unreadable: true, key: kind, rawSha: b.rawSha! } : (b.obj as T);
+}
+
+/** An unreadable marker is an ACTIVE claim for every caller, never "no claim". */
+export const getClaim = (userId: string) => readClaimBlob<ClaimMarker>(claimKey(userId), "claims");
+
+/** `getClaim`, reporting an unreadable marker (alert line, capped outbox event) before returning it. */
+export async function getClaimAudited(userId: string, feed?: RevocationFeed, now?: Date): Promise<ClaimMarker | UnreadableBlob | null> {
+  const m = await getClaim(userId);
+  if (isUnreadable(m)) await noteUnreadable(m, userId, feed, now);
+  return m;
+}
+
+export type SubjectRecord = { issuer?: string; subject_hash: string; at?: string };
+
+/** The first-claimant record, reporting an unreadable one before returning it. */
+export async function getSubjectRecordAudited(userId: string, feed?: RevocationFeed, now?: Date): Promise<SubjectRecord | UnreadableBlob | null> {
+  const r = await readClaimBlob<SubjectRecord>(claimSubjectKey(userId), "claim_subject");
+  if (isUnreadable(r)) await noteUnreadable(r, userId, feed, now);
+  return r;
 }
 
 export function pendingExpired(m: ClaimMarker, now: Date): boolean {
@@ -57,8 +80,8 @@ export function pendingExpired(m: ClaimMarker, now: Date): boolean {
  * binds until it has been processed under the lock (audit line written, seat freed, marker deleted): legacy access
  * reopens only after that (src/lib/claim.ts processLapsedClaim). `now` is kept for callers' signatures.
  */
-export async function activeClaim(userId: string, _now: Date = new Date()): Promise<ClaimMarker | null> {
-  return getClaim(userId);
+export async function activeClaim(userId: string, _now: Date = new Date(), feed?: RevocationFeed): Promise<ClaimMarker | UnreadableBlob | null> {
+  return getClaimAudited(userId, feed);
 }
 
 /** First-claimant priority (coordinator ruling 2026-12-20, N2): who opened the first claim on the account. */

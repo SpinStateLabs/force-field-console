@@ -11,6 +11,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { portalStore } from "./store";
 import { activeClaim, subjectHash } from "./claimstate";
+import { isUnreadable, type RevocationFeed } from "./claimaudit";
 import { SESSION_COOKIE, cookieValues, hostCookie, clearHostCookie } from "./cookies";
 
 export const SESSION_TTL_S = 604800; // 7 days, as the JWT it replaces
@@ -61,12 +62,12 @@ export async function issueSession(
 
 export type SessionCheck =
   | { ok: true; userId: string; sid: string; record: SessionRecord }
-  | { ok: false; reason: "no_cookie" | "ambiguous_cookie" | "unknown" | "expired" | "revoked" | "claimed" | "csrf" };
+  | { ok: false; reason: "no_cookie" | "ambiguous_cookie" | "unknown" | "expired" | "revoked" | "claimed" | "claim_state_unreadable" | "csrf" };
 
 const SAFE = new Set(["GET", "HEAD", "OPTIONS"]);
 
 /** Resolve a request to its session. Fails closed on any doubt. */
-export async function checkSession(req: Request, now: Date = new Date()): Promise<SessionCheck> {
+export async function checkSession(req: Request, now: Date = new Date(), feed?: RevocationFeed): Promise<SessionCheck> {
   const values = cookieValues(req.headers.get("cookie"), SESSION_COOKIE);
   if (values.length === 0 || !values[0]) return { ok: false, reason: "no_cookie" };
   // Two cookies of this name cannot both be ours (a sibling host planting one): refuse the request.
@@ -83,7 +84,11 @@ export async function checkSession(req: Request, now: Date = new Date()): Promis
   }
   // A legacy password session ends the moment its account has an active claim (pending or done): one made in the
   // pending window must not survive the claim (fix round F1).
-  if (rec.via === "legacy_password" && (await activeClaim(rec.user_id, now))) return { ok: false, reason: "claimed" };
+  // An unreadable marker is an active claim too.
+  if (rec.via === "legacy_password") {
+    const claim = await activeClaim(rec.user_id, now, feed);
+    if (claim) return { ok: false, reason: isUnreadable(claim) ? "claim_state_unreadable" : "claimed" };
+  }
   if (!SAFE.has(req.method.toUpperCase())) {
     const sent = req.headers.get(CSRF_HEADER) ?? "";
     const a = Buffer.from(sent);

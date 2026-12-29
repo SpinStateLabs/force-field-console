@@ -6,7 +6,8 @@
 import type { Context, Config } from "@netlify/functions";
 import { createUser, verifyUser, BadEmail, WeakPassword, EmailTaken } from "../../src/lib/users";
 import { issueSession, sessionCookie, clearSessionCookie, revokeSession, csrfFor, checkSession } from "../../src/lib/session";
-import { getClaim, pendingExpired } from "../../src/lib/claimstate";
+import { getClaimAudited, pendingExpired } from "../../src/lib/claimstate";
+import { isUnreadable } from "../../src/lib/claimaudit";
 import { processLapsedClaim } from "../../src/lib/claim";
 import { withUserLock, LockBusyError } from "../../src/lib/locks";
 import { effectiveTier } from "../../src/lib/stripe";
@@ -108,13 +109,14 @@ export default async (req: Request, context: Context): Promise<Response> => {
     // answer is the one a wrong password gets, so it tells nothing; the log keeps the true reason. A LAPSED pending claim
     // reopens login only after it has been processed under the lock (audit event written, seat freed, marker deleted); if
     // the audit cannot be written, access stays closed. Only a correct password reaches this (it may answer 503).
-    const m = await getClaim(user.id);
+    // An UNREADABLE marker is an active claim: no lapse is known, so login stays closed.
+    const m = await getClaimAudited(user.id);
     if (m) {
       let reopened = false;
-      const lapsed = pendingExpired(m, new Date());
+      const lapsed = !isUnreadable(m) && pendingExpired(m, new Date());
       if (lapsed) {
         try {
-          reopened = (await processLapsedClaim(user.id)) && !(await getClaim(user.id));
+          reopened = (await processLapsedClaim(user.id)) && !(await getClaimAudited(user.id));
         } catch (e) {
           if (e instanceof LockBusyError) return busy();
           throw e;
@@ -129,7 +131,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
     try {
       token = await withUserLock(user.id, async () => {
         // Re-checked inside the account lock: a claim that started meanwhile ends legacy sign-in (fix round F1).
-        if (await getClaim(user.id)) return null;
+        if (await getClaimAudited(user.id)) return null;
         return issueSession(user.id);
       });
     } catch (e) {
