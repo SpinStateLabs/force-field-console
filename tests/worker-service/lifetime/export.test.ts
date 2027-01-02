@@ -7,13 +7,13 @@ import {
   STATES, apply, decide, loadEstate, putEstate, reconcileOnce, type EstateRecord, type EstateState, type Input, type StopReason,
 } from "../../../worker-service/src/lifetime/index.ts";
 import { tempDir } from "../helpers";
-import { NOW, base, fakePorts, rec } from "./helpers";
+import { NOW, base, fakePorts, rec , recordedStopNotice } from "./helpers";
 
 const REQ: Input = { type: "export_request" };
 const CTX = { exportWindowLimit: 2 };
 const stopped = (over: Partial<EstateRecord> = {}): EstateRecord => base({
   state: "stopped", stop_reason: "failed_renewal", stopped_at: NOW - 1000, destroy_after: NOW - 1000 + 7_776_000,
-  notice_stop_sent_at: NOW - 1000, notice_t14_sent_at: 7, notice_t1_sent_at: 8, dispute_open: false,
+  notice_stop_sent_at: NOW - 1000, ...recordedStopNotice(), notice_t14_sent_at: 7, notice_t1_sent_at: 8, dispute_open: false,
   record: { sequence: 10, issued_at: 1_800_000_000, status: "past_due", expires_at: null }, ...over,
 });
 
@@ -198,25 +198,25 @@ describe("sweeper replay and export through reconcileOnce", () => {
     const e = stopped(); putEstate(db, e, new Date(NOW * 1000));
     const p0 = fakePorts();
     expect((await reconcileOnce(deps(p0, REQ, { exportWindowLimit: 0 }))).estates[0]!.outcome).toBe("no_change"); // invalid limit
-    expect(ops(p0)).toEqual([]);
+    expect(ops(p0)).toEqual(["gateway:stopped:failed_renewal"]) /* only the stored answer, re-sent */;
     const lim = {}; // unset: the T5 floor of 1
     const a = fakePorts();
     expect((await reconcileOnce(deps(a, REQ, lim))).estates[0]!.outcome).toBe("row_12");
-    expect(ops(a)).toEqual([]); // persisted, no machine call yet
+    expect(ops(a)).toEqual(["gateway:stopped:failed_renewal"]); // persisted, no machine call yet
     expect(loadEstate(db, e.estate_id)).toMatchObject({ state: "export-only", window_record_sequence: 10, export_windows_used: 1 });
     const b = fakePorts();
     expect((await reconcileOnce(deps(b, { type: "none" }, lim))).estates[0]!.outcome).toBe("row_12a");
-    expect(ops(b)).toEqual(["startMachine:export-only", "exportJob"]);
+    expect(ops(b)).toEqual(["startMachine:export-only", "exportJob", "gateway:stopped:failed_renewal"]);
     expect(loadEstate(db, e.estate_id)).toMatchObject({ state: "export-only", export_started_at: NOW, export_done_at: NOW });
     const c = fakePorts();
     expect((await reconcileOnce(deps(c, { type: "none" }, lim))).estates[0]!.outcome).toBe("row_12b");
-    expect(ops(c)).toEqual(["stopMachine"]);
+    expect(ops(c)).toEqual(["stopMachine", "gateway:stopped:failed_renewal"]);
     expect(loadEstate(db, e.estate_id)).toMatchObject({ state: "stopped", export_windows_used: 1, export_started_at: null, window_record_sequence: null,
       stopped_at: e.stopped_at, destroy_after: e.destroy_after });
     const d = fakePorts();
     await reconcileOnce(deps(d, REQ, lim)); // limit reached
-    expect(ops(d)).toEqual([]);
-    expect([a, b, c, d].some((x) => x.calls.some((y) => /remint|gateway|notice/.test(y)))).toBe(false);
+    expect(ops(d)).toEqual(["gateway:stopped:failed_renewal"]);
+    expect([a, b, c, d].some((x) => x.calls.some((y) => /remint|gateway:open|notice/.test(y)))).toBe(false);
   });
 
   it("lease lost before the start marker: nothing written, no machine call", async () => {
@@ -234,7 +234,7 @@ describe("sweeper replay and export through reconcileOnce", () => {
     db.exec("CREATE TRIGGER boom BEFORE INSERT ON audit_log WHEN NEW.kind = 'lifetime_transition' BEGIN SELECT RAISE(ABORT, 'boom'); END");
     const p = fakePorts();
     expect((await reconcileOnce(deps(p, { type: "none" }))).estates[0]!.outcome).toBe("write_failed");
-    expect(ops(p)).toEqual([]);
+    expect(ops(p)).toEqual(["gateway:stopped:failed_renewal"]);
     db.exec("DROP TRIGGER boom");
   });
 
@@ -248,14 +248,14 @@ describe("sweeper replay and export through reconcileOnce", () => {
     db.exec("DROP TRIGGER boom");
     const mid = loadEstate(db, e.estate_id)!;
     expect(body).toBe("write_failed");
-    expect(crashed.calls.filter((c) => c !== "leaseHeld")).toEqual(["startMachine:export-only", "exportJob"]); // machine was started
+    expect(crashed.calls.filter((c) => c !== "leaseHeld")).toEqual(["startMachine:export-only", "exportJob", "gateway:stopped:failed_renewal"]); // machine was started
     expect(mid).toMatchObject({ state: "export-only", export_started_at: NOW }); expect(mid.export_done_at ?? null).toBeNull(); // started, not done
     // simulate restart: only the stop may run, the gateway stays closed
     const after = fakePorts();
     for (let i = 0; i < 3; i++) await reconcileOnce(deps(after, { type: "none" }));
     expect(loadEstate(db, e.estate_id)).toMatchObject({ state: "stopped", export_started_at: null, window_record_sequence: null });
     expect(ops(after).filter((c) => c === "stopMachine").length).toBeGreaterThanOrEqual(1);
-    expect(after.calls.join()).not.toMatch(/remint|gateway|notice|startMachine:normal/);
+    expect(after.calls.join()).not.toMatch(/remint|gateway:open|notice|startMachine:normal/);
   });
 
   it("a crash found after the machine started but before the done write is ended by 12b even with no new record", async () => {
@@ -263,7 +263,7 @@ describe("sweeper replay and export through reconcileOnce", () => {
     putEstate(db, e, new Date(NOW * 1000));
     const p = fakePorts();
     expect((await reconcileOnce(deps(p, { type: "none" }))).estates[0]!.outcome).toBe("row_12b");
-    expect(ops(p)).toEqual(["stopMachine"]);
+    expect(ops(p)).toEqual(["stopMachine", "gateway:stopped:failed_renewal"]);
     expect(loadEstate(db, e.estate_id)!.state).toBe("stopped");
   });
 
@@ -271,7 +271,7 @@ describe("sweeper replay and export through reconcileOnce", () => {
     const e = stopped({ state: "export-only", window_record_sequence: 10, profile: "defence-shield" });
     putEstate(db, e, new Date(NOW * 1000));
     const p = fakePorts(); await reconcileOnce(deps(p, { type: "none" }));
-    expect(ops(p)).toEqual(["stopMachine"]);
+    expect(ops(p)).toEqual(["stopMachine", "gateway:stopped:failed_renewal"]);
   });
 
   it("re-stop is retried: a failing stopMachine persists nothing, alerts, and the next sweep ends the window", async () => {

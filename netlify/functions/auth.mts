@@ -10,7 +10,7 @@ import { getClaimAudited, pendingExpired } from "../../src/lib/claimstate";
 import { isUnreadable } from "../../src/lib/claimaudit";
 import { processLapsedClaim } from "../../src/lib/claim";
 import { withUserLock, LockBusyError } from "../../src/lib/locks";
-import { effectiveTier } from "../../src/lib/stripe";
+import { accessFor } from "../../src/lib/paid";
 import { takeAttempt } from "../../src/lib/authlimit";
 import { env } from "../../src/lib/store";
 import { SIGNUP_VAR, signupOpen } from "../../src/lib/signup";
@@ -84,7 +84,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
     try {
       const user = await createUser(email, password);
       const token = await issueSession(user.id);
-      return json(201, { email: user.email, tier: user.tier, csrf_token: await csrfFor(token) }, { "set-cookie": sessionCookie(token) });
+      return json(201, { email: user.email, tier: (await accessFor(user)).tier, csrf_token: await csrfFor(token) }, { "set-cookie": sessionCookie(token) });
     } catch (e) {
       if (e instanceof BadEmail) {
         return err(400, "bad_email", "That does not look like a valid email address.");
@@ -142,7 +142,7 @@ export default async (req: Request, context: Context): Promise<Response> => {
       console.error("login refused", "account_claimed", "claimed");
       return err(401, "invalid_credentials", "Email or password is incorrect.");
     }
-    return json(200, { email: user.email, tier: effectiveTier(user), csrf_token: await csrfFor(token) }, { "set-cookie": sessionCookie(token) });
+    return json(200, { email: user.email, tier: (await accessFor(user)).tier, csrf_token: await csrfFor(token) }, { "set-cookie": sessionCookie(token) });
   }
 
   return err(404, "not_found", "Unknown auth endpoint.");

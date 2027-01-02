@@ -15,6 +15,8 @@ import { flyHeld, isGrantingUser, retryPendingSuspend } from "../../src/lib/bill
 import { portalStore } from "../../src/lib/store";
 import { renewalDue } from "../../src/lib/renewal";
 import { kickWorker } from "../../src/lib/worker";
+import { enforced, mayRunEstate } from "../../src/lib/paid";
+import { reconcileFromRecords, refreshFromFeed } from "../../src/lib/entitlement-estates";
 
 const BUDGET_MS = 20000;
 const HEALTH_START_BY_MS = 6000;
@@ -22,11 +24,22 @@ const LOCK_STALE_MS = 2 * 60_000; // a user lock held this long is not a normal 
 
 export default async (_req: Request): Promise<Response> => {
   const started = Date.now();
+  // With the entitlement record enforced: take in new records first (also where nothing can be provisioned).
+  const byRecord = enforced();
+  if (byRecord) await refreshFromFeed(new Date());
   const fly = flyClientOrNull();
   if (!fly) {
     return new Response(JSON.stringify({ ok: true, skipped: "provisioning not configured" }), { status: 200 });
   }
   const now = new Date();
+  // Then stop what the records stop and queue what they grant, before the estates are read for the rest of the tick.
+  if (byRecord) await reconcileFromRecords(fly, now, started + BUDGET_MS);
+  /** May this account's machine be started or resumed? A held (test-mode) grant never starts one. */
+  const mayStart = async (userId: string, action: string): Promise<boolean> => {
+    if (byRecord) return mayRunEstate(userId, action, now);
+    const u = await getUserById(userId);
+    return isGrantingUser(u) && !flyHeld(u);
+  };
   const estates = await listEstates();
   const stuckSuspends = estates.filter((e) => e.suspend_pending);
   // A test-held record (Stripe test-mode grant) is never driven: no advance, no worker kick (review r1 C2).
@@ -45,8 +58,7 @@ export default async (_req: Request): Promise<Response> => {
     await Promise.all(
       checkable.map(async (e) => {
         try {
-          const owner = await getUserById(e.user_id);
-          if (!isGrantingUser(owner) || flyHeld(owner)) return; // a test-mode grant never starts a machine
+          if (!(await mayStart(e.user_id, "start"))) return; // a test-mode grant never starts a machine
           const m = await fly.getMachine(e.app, e.machine_id!, 8000);
           if (m && m.state === "stopped") {
             machineStopped += 1;
@@ -79,8 +91,7 @@ export default async (_req: Request): Promise<Response> => {
   const work: typeof estates = [];
   for (const e of estates) {
     if (!e.suspend_pending && !e.resume_pending && e.status !== "suspended") continue;
-    const u = await getUserById(e.user_id);
-    if (isGrantingUser(u) && !flyHeld(u)) { // a held (test-mode) user is never resumed; its pending stop is still retried below
+    if (await mayStart(e.user_id, "resume")) { // a held (test-mode) user is never resumed; its pending stop is still retried below
       if (e.resume_pending?.failed) failedResumes += 1;
       if (retryDue(e.resume_pending, now)) work.push(e);
     } else if (e.suspend_pending || e.resume_pending) {
@@ -128,7 +139,7 @@ export default async (_req: Request): Promise<Response> => {
   for (const e of estates) {
     if (e.status !== "error") continue;
     try {
-      if (!isGrantingUser(await getUserById(e.user_id))) continue;
+      if (byRecord ? !(await mayRunEstate(e.user_id, "auto_retry", now)) : !isGrantingUser(await getUserById(e.user_id))) continue;
       provisionFailed += 1;
       if (provisionRetryDue(e, now) && Date.now() - started <= BUDGET_MS && (await autoRetryFailedEstate(e, now))) bump("provision_auto_retry");
     } catch (err: any) {

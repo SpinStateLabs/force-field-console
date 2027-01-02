@@ -2,11 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   ROWS, STATES, apply, decide, decideEvent, gatewayAnswer, type EstateRecord, type EstateState, type Input,
 } from "../../../worker-service/src/lifetime/index.ts";
-import { NOW, base, fakePorts, fixture, fromFixture, rec } from "./helpers";
+import { NOW, base, fakePorts, fixture, fromFixture, rec, recordedStopNotice } from "./helpers";
 
 const stoppedBase = (state: EstateState): EstateRecord => base({
   state, stop_reason: state === "running" || state === "provisioning" ? null : "failed_renewal",
-  stopped_at: 1_800_500_000, destroy_after: 1_800_500_000 + 7_776_000, notice_stop_sent_at: 1_800_500_000,
+  stopped_at: 1_800_500_000, destroy_after: 1_800_500_000 + 7_776_000, notice_stop_sent_at: 1_800_500_000, ...recordedStopNotice(),
   window_record_sequence: state === "export-only" ? 5 : null,
   record: { sequence: 10, issued_at: 1_800_000_000, status: "past_due", expires_at: null },
 });

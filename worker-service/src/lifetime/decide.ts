@@ -1,16 +1,36 @@
 // Pure decision core (ADR-0170 T2, T3). No I/O; the executor is apply.ts.
 import { eventOfStatus, findRow, type Row } from "./table.ts";
 import {
-  HOLD_SECONDS, PROFILES, type Ctx, type Decision, type Effect, type EstateRecord, type EventKind,
+  HOLD_SECONDS, PROFILES, SANDBOX_SECONDS, TEMPLATE_SANDBOX_EXPIRED, type NoticeAccepted, type Ctx, type Decision, type Effect, type EstateRecord, type EventKind,
   type Input, type RecordInForce, type StopReason,
 } from "./types.ts";
 
-const STOPPED_LIKE = ["stopped", "destroy-eligible", "awaiting-protected-act"];
+export const STOPPED_LIKE = ["stopped", "destroy-eligible", "awaiting-protected-act"];
 
 export function gatewayAnswer(e: EstateRecord): string | null {
   // T13 / W4:578: "stopped, reason" while stopped, export-only or resuming (also destroy-eligible, awaiting: still stopped).
-  return [...STOPPED_LIKE, "export-only", "resuming"].includes(e.state) && e.stop_reason
-    ? `stopped, ${e.stop_reason}` : null;
+  // C4 section 2 (W4:589): an expired Sandbox answers "expired, upgrade to resume".
+  if (![...STOPPED_LIKE, "export-only", "resuming"].includes(e.state) || !e.stop_reason) return null;
+  return e.stop_reason === "expired" ? "expired, upgrade to resume" : `stopped, ${e.stop_reason}`;
+}
+
+/** C4 section 0 correction 5: a notice is recorded sent only when the stamp AND the mail sender's accepted record for
+ *  the request that was made are both stored. A stamp alone counts as unsent. */
+export function noticeRecorded(e: EstateRecord, notice: "stop" | "export_window"): boolean {
+  const stamp = notice === "stop" ? e.notice_stop_sent_at : e.notice_export_window_sent_at;
+  const accepted = notice === "stop" ? e.notice_stop_accepted : e.notice_export_window_accepted;
+  const requestId = notice === "stop" ? e.notice_stop_request_id : e.notice_export_window_request_id;
+  return stamp !== null && !!requestId && accepted?.request_id === requestId;
+}
+
+/** The template of the stop notice: only an `expired` stop has one; null leaves the choice to the mail adapter. */
+export const stopNoticeTemplate = (reason: StopReason | null): string | null =>
+  reason === "expired" ? TEMPLATE_SANDBOX_EXPIRED : null;
+
+/** Does the sender's record answer this request? With no template asked, the expiry template is never accepted. */
+export function acceptedMatches(a: NoticeAccepted, requestId: string, templateId: string | null): boolean {
+  return a.request_id === requestId &&
+    (templateId === null ? !!a.template_id && a.template_id !== TEMPLATE_SANDBOX_EXPIRED : a.template_id === templateId);
 }
 
 const isInt = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n);
@@ -52,6 +72,7 @@ function stopWrite(e: EstateRecord, reason: StopReason, now: number): EstateReco
     ...e, state: "stopped", stop_reason: reason, stopped_at: now,
     destroy_after: reason === "dispute" ? null : now + HOLD_SECONDS,
     notice_t14_sent_at: null, notice_t1_sent_at: null, notice_stop_sent_at: null, // same write (T7)
+    notice_stop_accepted: null, notice_stop_request_id: null, stop_intent: null,
     dispute_open: reason === "dispute", window_record_sequence: null, pending_stop_reason: null,
     export_windows_used: 0, // a new hold: the T5 count restarts
     export_started_at: null, export_done_at: null,
@@ -65,9 +86,12 @@ const REASON_OF: Partial<Record<EventKind, StopReason>> = {
 // T5 stop reasons that allow an export-only start (never `dispute`).
 const EXPORT_REASONS: readonly StopReason[] = ["expired", "failed_renewal", "reversed_payment", "capture_failed", "dispute_lost"];
 
-function guardPasses(row: Row, e: EstateRecord, replay: boolean, rec: RecordInForce | null, ctx: Ctx): boolean {
+function guardPasses(row: Row, e: EstateRecord, replay: boolean, rec: RecordInForce | null, ctx: Ctx, now: number): boolean {
   switch (row.guard) {
     case "none": return true;
+    case "sandbox_expired": // row 7: the stored T4 timers only, and only if they agree with each other
+      return e.profile === "sandbox" && isInt(e.ready_at) && isInt(e.expires_at) &&
+        e.expires_at === e.ready_at + SANDBOX_SECONDS && now >= e.expires_at;
     case "no_dispute_and_not_replayed_expiry":
       // T12: never resume under an open dispute. A standing granting record must not undo a timer stop (`expired`):
       // that resume needs a NEW higher record.
@@ -93,7 +117,7 @@ const STOP_EFFECTS = (reason: StopReason): Effect[] => [
 /** Table step once the event is known. Exported so a test can drive row 9 (unreachable from a record, OPEN-6). */
 export function decideEvent(e: EstateRecord, kind: EventKind, rec: RecordInForce | null, replay: boolean, now: number, ctx: Ctx = {}): Decision {
   const row = findRow(e.state, kind);
-  if (!row || !guardPasses(row, e, replay, rec, ctx)) return noChange(e);
+  if (!row || !guardPasses(row, e, replay, rec, ctx, now)) return noChange(e);
   // T6 / ADR-0174 TR2b: a Sandbox resumes only on an Individual-or-higher subscription. The record carries no plan,
   // so any grant cannot be told from one: refused with an alert until the record says (fail closed; C-W4-30 owns row 6).
   if (row.action === "resume" && e.profile === "sandbox") {
@@ -103,6 +127,8 @@ export function decideEvent(e: EstateRecord, kind: EventKind, rec: RecordInForce
   switch (row.action) {
     case "stop": // rows 8, 9, 8b
       return { prev: e, next: stopWrite(e, reason!, now), effects: STOP_EFFECTS(reason!), alerts: [], row: row.id };
+    case "expire": // row 7
+      return { prev: e, next: stopWrite(e, "expired", now), effects: STOP_EFFECTS("expired"), alerts: [], row: row.id };
     case "dispute": { // row 10
       const wasStopped = STOPPED_LIKE.includes(e.state);
       if (e.state === "stopped" && e.stop_reason === "dispute" && e.dispute_open) return noChange(e); // one-shot: no re-clear
@@ -179,8 +205,8 @@ function decideCore(estate: EstateRecord, input: Input, now: number, ctx: Ctx): 
     d = decideEvent(estate, kind, watermark ?? estate.record, replay, now, ctx);
     if (watermark) d = { ...d, next: { ...d.next, record: watermark } };
   }
-  // One-shot stop notice (T7): requested while the stamp is unset on a stopped estate, never once stamped.
-  if (d.next.state === "stopped" && d.next.stop_reason && d.next.notice_stop_sent_at === null &&
+  // One-shot stop notice (T7): requested while it is not recorded sent on a stopped estate, never once it is.
+  if (d.next.state === "stopped" && d.next.stop_reason && !noticeRecorded(d.next, "stop") &&
       !d.effects.some((x) => x.kind === "requestNotice")) {
     d = { ...d, effects: [...d.effects, { kind: "requestNotice", notice: "stop" }] };
   }

@@ -70,6 +70,8 @@ netlify dev
 | `STRIPE_PRICE_SOVEREIGN` | For billing | Stripe Price id billed for Estate. |
 | `STRIPE_PRICE_OPERATOR_ACCEPTED` / `STRIPE_PRICE_SOVEREIGN_ACCEPTED` | No | Further Price ids (comma separated) that map to the tier, e.g. the old Price after a price change or another interval. Never used for Checkout. An id listed for both tiers (sale or accepted) maps to neither: billing stays on, one `ALERT price_config_shared` line is logged, `/api/health` shows `price_config_shared: true`, and Checkout answers `501` for a tier whose own sale Price is shared, until the variables are fixed. |
 | `STRIPE_TEST_MODE_PROVISIONING` | No (default off) | Only the exact value `true` lets a Stripe **test-mode** event (`livemode: false`) provision, resume or start a Fly estate. Unset (or any other value): a test-mode grant sets the tier but queues the estate as `pending_manual` with `test_hold`, which is never promoted, and makes no Fly call; an event whose `livemode` is missing or not a boolean is held the same way even with the opt-in. A later live-mode grant releases the hold. An existing estate that is not yet running (`pending_manual`, `provisioning`, `error`) is held as well; an estate that is already `ready` keeps its maintenance (renewal, image upgrade, health read) but is never started or resumed by a test-mode grant, and a pending suspension is still carried out. |
+| `ENTITLEMENT_RECORD` | No (default off) | Only `enforce` (any case) takes tier and estate entitlement from a signed record instead of the billing fields. Read [docs/entitlement-record.md](docs/entitlement-record.md) before setting it: without a record feed and configuration every account is refused. |
+| `ENTITLEMENT_CONFIG` | With `ENTITLEMENT_RECORD=enforce` | Public keys, time limits and the plan map of the record, as one JSON value (same document). |
 | `FLY_API_TOKEN` | For provisioning | Org-scoped Fly token (apps, volumes, machines, IPs, secrets). Provisioning is configured only when this, `FLY_ORG_SLUG`, `FLY_ESTATE_IMAGE` and `ESTATE_SECRET_MASTER` are all set. |
 | `FLY_ORG_SLUG` | For provisioning | The Fly organization that owns customer estates. |
 | `FLY_ESTATE_IMAGE` | For provisioning | The estate image to launch, e.g. `registry.fly.io/force-field-sandbox:<label>` — a label that was smoked and deployed on the sandbox first. Changing it (and redeploying) starts the rollout to existing estates, one per tick. |
@@ -232,6 +234,27 @@ netlify dev
   marker was unreadable such a record was written or kept binding, and the reset writes no `done` marker that would void it.
 - Owed (not built): the account plane's signed revocation feed (the outbox is a local stub); organisation and seat from the
   account plane.
+
+## Organisation-keyed estate records (C-W4-18)
+
+`src/lib/org-estate.ts` is the estate record keyed by organisation id (`org_estates/<organisation id>`), with the fields
+of the C4 contract. A record that does not validate, a missing or unknown `profile` included, is refused. The running
+app does not use it yet: legacy `estates/<user id>` records stay the ones in force, and where an organisation id comes
+from is not built (C-W2-11).
+
+- Count: `CONTEXT=production npx vite-node scripts/estate-records.ts count` (read-only, counts only). `gate_met` is
+  false while a migrated record's legacy record is gone or no longer matches it (`drift`), or while two organisation
+  records share an estate id, while two audit rows name the same legacy record, or while any organisation record or
+  audit row cannot be read. It is also false while two organisation records share a host, or a record and its audit row
+  do not pair.
+- Run one `--apply` at a time. Two concurrent runs can write records that conflict; `count` reports them, but recovery
+  is manual, because no tool here removes records.
+- Migrate: `... estate-records.ts migrate --mapping <file.json>` is a dry run; `--apply` writes each organisation record
+  and one audit row, and leaves the legacy record as it is. The mapping gives, per user id, `organisation_id`,
+  `estate_id`, `profile` and `display_name`. A record with no mapping, or one that is not a settled `ready` estate, is
+  refused. A migrated record is a copy taken at that moment: run `migrate` again to see whether the legacy one moved on.
+- The migrated `export.state`, `purchase_key` and `host` values are provisional: they follow the provisioning work that
+  is not merged yet, and the contract leaves `export.state` open.
 
 ## Deploy (Netlify)
 

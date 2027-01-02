@@ -1,0 +1,14 @@
+# Secret-scan configuration: the default rules, plus one narrow exception.
+# A change to this file changes what the secret-scan job judges: read it by hand before merging.
+[extend]
+useDefault = true
+
+# The shared entitlement-record test vectors list each file's SHA-256 digest under the file's name. Names such as
+# "08-wrong_key.json" make the generic rule read a digest as a key. Only a bare 64-hex digest, only in that one
+# index file, is exempt: any other value there is still scanned.
+[[allowlists]]
+description = "SHA-256 file digests in the entitlement test-vector index"
+condition = "AND"
+paths = ['''^tests/vectors/entitlement/index\.json$''']
+regexTarget = "secret"
+regexes = ['''^[0-9a-f]{64}$''']

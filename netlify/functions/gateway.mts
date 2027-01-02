@@ -7,7 +7,7 @@ import type { Context, Config } from "@netlify/functions";
 import { env } from "../../src/lib/store";
 import { lookupKey } from "../../src/lib/keys";
 import { checkRateLimit } from "../../src/lib/ratelimit";
-import { effectiveTier } from "../../src/lib/stripe";
+import { accessFor } from "../../src/lib/paid";
 import { getEstate, resolveRoute } from "../../src/lib/estates";
 import { estateOrigin } from "../../src/lib/fly";
 import {
@@ -60,8 +60,14 @@ export default async (req: Request, _context: Context): Promise<Response> => {
   }
   const { user, ref } = found;
 
+  // --- Entitlement (src/lib/paid.ts). With the record switch off every account passes and keeps its tier. ---
+  const access = await accessFor(user);
+  if (!access.allowed) {
+    return err(403, "no_entitlement", "This account has no current entitlement; the gateway refuses its keys.");
+  }
+
   // --- Rate limit (Declared, approximate fixed windows — not an Enforced hard cap). ---
-  const rl = await checkRateLimit(ref.hash, effectiveTier(user));
+  const rl = await checkRateLimit(ref.hash, access.tier);
   if (!rl.allowed) {
     const retryAfter = String(rl.retry_after_s ?? 60);
     return err(
@@ -75,6 +81,9 @@ export default async (req: Request, _context: Context): Promise<Response> => {
   // --- Tenant routing: a ready dedicated estate, else a refusal. There is no shared route (C-W0-15): an account
   // with no estate record, a queued one, a released one, or a provisioning / suspended / failed one is refused
   // honestly rather than served from a shared origin (which would mix the tenant's data). ---
+  if (access.standing && !access.standing.estate) {
+    return err(403, "no_estate_entitlement", "This account's current entitlement includes no dedicated estate.");
+  }
   const estate = await getEstate(user.id);
   const route = resolveRoute(user, estate);
   if (route.kind === "refuse") {
