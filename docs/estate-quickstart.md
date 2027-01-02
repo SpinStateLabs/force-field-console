@@ -54,9 +54,7 @@ curl -s -X POST "$FF/delegation/tokens" -H "x-api-key: $FF_KEY" -H "content-type
 
 The answer carries `token_id`; keep it with the agent. Refusals are explicit: `403 D.grantor` (not on
 the roster, inactive, or a scope you may not delegate), `422 D.scope` (outside the agent's manifest),
-`403` on a TTL past your ceiling. Every mint and revoke is a signed ledger event.
-
-Revoke: `POST $FF/delegation/tokens/<token_id>/revoke`.
+`403` on a TTL past your ceiling. Every mint is a signed ledger event. A token ends at its TTL. To end one earlier, ask Spin State Labs: revocation is an operator action on the estate.
 
 ## 3. Check an action before taking it
 
@@ -139,14 +137,13 @@ The console's gateway forwards only these calls, to your own ready dedicated est
 - With a ready estate, any other path answers `404` and a listed path with another method answers `405`.
 - The query string of a listed call is forwarded with it.
 
-In the table, `<token_id>` is the `token_id` a mint answered and `<name>` is a preset name.
+Token revocation is an operator action and is not offered here. In the table, `<name>` is a preset name.
 
 | Method | Path (after `/api/v1`) |
 |---|---|
 | POST | `/registry/agents` |
 | GET | `/registry/agents` |
 | POST | `/delegation/tokens` |
-| POST | `/delegation/tokens/<token_id>/revoke` |
 | POST | `/sentinel/check` |
 | POST | `/gateway/v1/messages` |
 | GET | `/gateway/presets` |

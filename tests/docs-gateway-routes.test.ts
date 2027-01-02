@@ -23,10 +23,8 @@ function tableRows(): [string, string][] {
     });
 }
 
-/** A sample concrete path for a documented path ("<name>" and "<token_id>" filled in). */
-// Built at run time so that no key-shaped literal sits in the source (the secret scan reads every commit).
-const TOKEN = ["0b8f9c2e", "5a1d", "4e6b", "9c3a", "2f7d8e1a4b60"].join("-");
-const sample = (p: string) => p.replace("<name>", "audit").replace("<token_id>", TOKEN);
+/** A sample concrete path for a table path ("<name>" filled in). */
+const sample = (p: string) => p.replace("<name>", "audit");
 
 describe("docs: the route table matches the gateway", () => {
   it("lists one row per allowed route, with the same method", () => {
@@ -40,6 +38,10 @@ describe("docs: the route table matches the gateway", () => {
       expect(rows.some(([m, p]) => m === r.method && r.pattern.test(sample(p))), r.docs).toBe(true);
     }
   });
+
+  it("offers no revoke call", () => {
+    expect(guide).not.toMatch(/\/revoke/);
+  });
 });
 
 describe("setup steps: every offered call is forwarded", () => {
@@ -47,7 +49,7 @@ describe("setup steps: every offered call is forwarded", () => {
     let seen = 0;
     for (const step of STEPS as any[]) {
       for (const c of step.commands ?? []) {
-        for (const src of [c.sh ?? "", c.ps ?? ""].map(sample)) {
+        for (const src of [c.sh ?? "", c.ps ?? ""]) {
           for (const m of src.matchAll(/(?:-X (POST|GET) )?"\$(?:env:)?FF(\/[a-z0-9/._-]+)/g)) {
             const method = m[1] ?? "GET";
             const path = m[2].split("?")[0];
