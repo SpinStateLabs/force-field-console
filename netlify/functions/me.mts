@@ -6,6 +6,7 @@ import { checkSession } from "../../src/lib/session";
 import { getUserById } from "../../src/lib/users";
 import { TIERS } from "../../src/lib/tiers";
 import { effectiveTier } from "../../src/lib/stripe";
+import { accessFor } from "../../src/lib/paid";
 import { getEstate } from "../../src/lib/estates";
 
 function err(status: number, code: string, message: string): Response {
@@ -26,7 +27,8 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     return err(401, "unauthenticated", "Sign in to access this endpoint.");
   }
 
-  const usable = effectiveTier(user);
+  const access = await accessFor(user);
+  const usable = access.tier;
   const tier = TIERS[usable];
   const estate = await getEstate(user.id);
   return new Response(
@@ -40,12 +42,14 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       billing: user.billing
         ? {
             status: user.billing.status,
-            tier: effectiveTier({ tier: user.billing.tier, billing: user.billing }),
+            tier: access.standing ? usable : effectiveTier({ tier: user.billing.tier, billing: user.billing }),
             current_period_end: user.billing.current_period_end,
             has_customer: Boolean(user.billing.customer_id),
           }
         : null,
       estate: estate ? { status: estate.status, url: estate.url, step: estate.step } : null,
+      // Present only while the entitlement record is enforced.
+      ...(access.standing ? { entitlement: { state: access.standing.state, access: access.allowed, estate: access.standing.estate } } : {}),
     }),
     { status: 200, headers: { "content-type": "application/json" } },
   );

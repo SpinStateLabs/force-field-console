@@ -28,6 +28,7 @@
 import { EstateError, clearConfigWrite, estateKey, newAppName, releasedEstateKey, type Estate } from "./estates";
 import { FlyError, type FlyClient } from "./fly";
 import { withUserLock } from "./locks";
+import { enforced, standingOf, stopReason } from "./paid";
 import { portalStore } from "./store";
 import { GRANTING_STATUSES } from "./stripe";
 import { getUserById, type User } from "./users";
@@ -85,7 +86,13 @@ export async function releaseSuspendedEstate(userId: string, fly: FlyClient | nu
 
     const user = await getUserById(userId);
     if (!user) throw new EstateError(404, "no_user", "The account could not be read.");
-    const blocked = billingBlocksRelease(user);
+    // With the entitlement record enforced, a release needs a verified record that removes the estate; the stored tier
+    // is not read. A subscription Stripe still runs keeps refusing either way.
+    let blocked: string | null;
+    if (enforced()) {
+      const standing = await standingOf(userId, now);
+      blocked = stopReason(standing) ? billingBlocksRelease({ ...user, tier: "sandbox" }) : `the entitlement record is ${standing.state}`;
+    } else blocked = billingBlocksRelease(user);
     if (blocked) {
       throw new EstateError(409, "billing_active", `Billing is still active on this account (${blocked}); the estate cannot be released. Cancel the subscription first, or reactivate it to resume the estate.`);
     }

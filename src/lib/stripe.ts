@@ -325,6 +325,9 @@ export function signPayload(rawBody: string, secret: string, tS: number): string
   return `t=${tS},v1=${v1}`;
 }
 
+/** Opt-in for Fly provisioning on Stripe TEST-mode events. Only the exact value "true" enables it; default off. */
+export const TEST_MODE_PROVISIONING_VAR = "STRIPE_TEST_MODE_PROVISIONING";
+
 /** Setting used by our own billing test runs; it is not set on the public site. */
 export const TEST_CHECKOUT_VAR = "STRIPE_TEST_CHECKOUT";
 

@@ -100,6 +100,14 @@ export function canonicalEmail(email: string): string {
   return email.trim().toLowerCase().normalize("NFC");
 }
 
+/**
+ * The organisation an account's entitlement record is issued to. The Console has no organisation model, so it is the
+ * account id; records must be issued under that id (docs/entitlement-record.md).
+ */
+export function organisationId(user: Pick<User, "id">): string {
+  return user.id;
+}
+
 function keyOf(normalized: string): string {
   return "users/" + createHash("sha256").update(normalized).digest("hex");
 }

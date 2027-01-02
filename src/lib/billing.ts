@@ -21,12 +21,14 @@ import {
   subscriptionPeriodEnd,
   subscriptionPriceId,
   tierForPrice,
+  TEST_MODE_PROVISIONING_VAR,
   type FetchLike,
   type StripeConfig,
   type StripeSubscription,
 } from "./stripe";
 import { getEstate, holdForTestMode, markResumePending, queueEstate, recordResumeFailure, recordReverifyFailure, releaseTestHold, resumeEstate, reverifyBackoffUntil, reviveEstate, settleConfigWrite, suspendEstate, type Estate } from "./estates";
 import type { FlyClient } from "./fly";
+import { enforced, mayRunEstate } from "./paid";
 
 export type WebhookDeps = {
   cfg: StripeConfig;
@@ -42,8 +44,7 @@ export type WebhookDeps = {
   livemode?: boolean;
 };
 
-/** Opt-in for Fly provisioning on Stripe TEST-mode events. Only the exact value "true" enables it; default off. */
-export const TEST_MODE_PROVISIONING_VAR = "STRIPE_TEST_MODE_PROVISIONING";
+export { TEST_MODE_PROVISIONING_VAR } from "./stripe";
 
 /**
  * A Stripe test-mode event must never cause Fly spend unless explicitly opted in. livemode true: allowed.
@@ -377,6 +378,9 @@ export async function applySubscription(user: User, sub: StripeSubscription, dep
   await store.setJSON("stripe_customers/" + sub.customer, { user_id: user.id });
 
   if (keep) return tier; // the estate stays exactly as it is: nothing queued, resumed or suspended on an unknown price
+  // With the entitlement record enforced, a Stripe event only keeps the billing mirror: the record decides what is
+  // queued, started or stopped (src/lib/entitlement-estates.ts).
+  if (enforced()) return tier;
 
   // Fly calls that stay INLINE in the webhook (Netlify's function limit is unverified; one Fly call was
   // observed at ~20 s, so nothing slow may sit between the event and a persisted decision):
@@ -445,8 +449,9 @@ export async function retryPendingSuspend(
     const u = await getUserById(userId);
     // A grant from a held test-mode event never starts or resumes a machine; nothing to do until a live grant. A
     // suspension still pending for that estate is NOT skipped (review r1 C3): it falls through to the stop below.
-    if (isGrantingUser(u) && flyHeld(u) && !fresh.suspend_pending) return { outcome: "cleared" as const, estate: fresh };
-    if (isGrantingUser(u) && !flyHeld(u)) {
+    const byRecord = enforced();
+    if (!byRecord && isGrantingUser(u) && flyHeld(u) && !fresh.suspend_pending) return { outcome: "cleared" as const, estate: fresh };
+    if (byRecord ? await mayRunEstate(userId, "resume", now) : isGrantingUser(u) && !flyHeld(u)) {
       try {
         if (fresh.status === "suspended") await resumeEstate(fresh, fly, now);
         else await reviveEstate(fresh, fly, now);
@@ -459,7 +464,9 @@ export async function retryPendingSuspend(
       return { outcome: stored?.status === "ready" ? ("resumed" as const) : ("resume_failed" as const), estate: stored };
     }
     if (fresh.resume_pending && !fresh.suspend_pending) {
-      // the customer stopped paying while a resume was still queued: the resume intent is stale
+      // the customer stopped paying while a resume was still queued: the resume intent is stale. With the record
+      // switch on, a failed decision (storage or trace error) also lands here and clears the queued resume; that fails
+      // closed, and a later tick resumes a suspended estate once the record reads as granting again.
       fresh.resume_pending = null;
       if (fresh.health && /^resume (pending|failed)/.test(fresh.health.note)) fresh.health = null;
       await saveEstate(fresh, now, { owns: ["resume_pending", "health"] as any });

@@ -20,6 +20,7 @@ import { estateSigner, isSafeIdentityText } from "./signer";
 import { env, portalStore } from "./store";
 import type { User } from "./users";
 import { withUserLock } from "./locks";
+import { enforced, mayRunEstate } from "./paid";
 import { FlyError, estateMachineConfig, estateOrigin, flyConfig, withAutostart, type FetchLike, type FlyClient, type MachineConfig } from "./fly";
 
 export type EstateStatus = "pending_manual" | "provisioning" | "ready" | "suspended" | "error";
@@ -572,6 +573,11 @@ export async function advanceEstate(
 
   if (e.test_hold) {
     return { estate: e, outcome: "idle", note: "held: queued by a Stripe test-mode grant; a live-mode grant releases it" };
+  }
+  // With the entitlement record enforced, nothing is created for an account without a current record that includes an
+  // estate (src/lib/paid.ts). This is the one driver of every provisioning step.
+  if ((e.status === "pending_manual" || e.status === "provisioning") && fly && cfg && enforced() && !(await mayRunEstate(e.user_id, "advance:" + e.step, now))) {
+    return { estate: e, outcome: "idle", note: "held: the entitlement record does not allow provisioning" };
   }
   if (e.status === "pending_manual" && fly && cfg) {
     e.status = "provisioning";
